@@ -113,6 +113,7 @@ fn audit_action(method: &Method, path: &str) -> String {
         "prepare-assignment",
         "prepare-image",
         "remote-desktop",
+        "restart-manager",
         "set-default",
         "system-info",
         "test-connection",
@@ -289,7 +290,10 @@ fn user_request_is_allowed(method: &Method, path: &str) -> bool {
     // Users may operate the system and manage resources, but cannot remove
     // data or change the server's settings.
     !matches!(method, &Method::DELETE)
-        && path != "/api/services/install"
+        && !matches!(
+            path,
+            "/api/services/install" | "/api/system/restart-manager"
+        )
         && !(path.starts_with("/api/clients/") && path.ends_with("/chap/rotate"))
         && !(path == "/api/system/settings" && matches!(method, &Method::PUT | &Method::PATCH))
 }
@@ -397,6 +401,13 @@ mod tests {
             &Method::PATCH,
             "/api/system/settings"
         ));
+    }
+
+    #[test]
+    fn manager_restart_is_admin_only() {
+        let path = "/api/system/restart-manager";
+        assert!(!is_public_endpoint(&Method::POST, path));
+        assert!(!user_request_is_allowed(&Method::POST, path));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import RestartManagerButton from "@/components/RestartManagerButton";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/ui";
 import { useAppStore } from "@/store/useAppStore";
@@ -44,6 +45,7 @@ export default function Dashboard() {
     <div className="flex flex-col gap-5">
       <PageHeader
         title="Dashboard"
+        actions={<RestartManagerButton />}
         description="Clients, storage, and the services behind every boot."
       />
       <MetricsCard />

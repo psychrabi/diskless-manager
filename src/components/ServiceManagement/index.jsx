@@ -1,3 +1,4 @@
+import RestartManagerButton from "@/components/RestartManagerButton";
 import { PlayCircle, StopCircle } from "lucide-react";
 import { useCallback, useState } from "react";
 import { useShallow } from "zustand/shallow";
@@ -97,6 +98,7 @@ const ServiceManagement = () => {
         description="Every daemon behind boot, storage, and file sharing — with live control."
         actions={
           <>
+            <RestartManagerButton />
             <Button
               icon={PlayCircle}
               variant="success"

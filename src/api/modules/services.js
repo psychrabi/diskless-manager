@@ -42,6 +42,10 @@ export async function stopAllServices() {
   return apiRequest("/api/services/all/stop", { method: "POST" });
 }
 
+export async function restartManager() {
+  return apiRequest("/api/system/restart-manager", { method: "POST" });
+}
+
 export async function restartAllServices() {
   return apiRequest("/api/services/all/restart", { method: "POST" });
 }

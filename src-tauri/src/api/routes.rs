@@ -58,8 +58,8 @@ use crate::api::handlers::{
     },
     services::{
         configure_service, disable_service_boot, enable_service_boot, get_service_config,
-        get_service_status, install_service, list_services, restart_all_services, restart_service,
-        start_all_services, start_service, stop_all_services, stop_service,
+        get_service_status, install_service, list_services, restart_all_services, restart_manager,
+        restart_service, start_all_services, start_service, stop_all_services, stop_service,
     },
     setup::{complete_setup, get_setup_status},
     ssh::{execute_ssh_command, get_windows_system_info, test_ssh_connection},
@@ -476,6 +476,7 @@ fn system_routes() -> Router<AppState> {
         .route("/api/services/all/start", post(start_all_services))
         .route("/api/services/all/stop", post(stop_all_services))
         .route("/api/services/all/restart", post(restart_all_services))
+        .route("/api/system/restart-manager", post(restart_manager))
         .route("/api/services/{name}/config", get(get_service_config))
         .route("/api/services/{name}/configure", post(configure_service))
         .route("/api/services/install", post(install_service))

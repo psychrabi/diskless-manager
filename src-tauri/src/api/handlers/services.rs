@@ -1,6 +1,7 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
+    response::IntoResponse,
     Extension, Json,
 };
 use serde_json::Value;
@@ -191,6 +192,41 @@ pub async fn restart_service(
     })?;
     let response = format!("Service {} restarted", name);
     Ok(Json(response))
+}
+
+/// Queue a systemd restart without waiting for this HTTP server to exit.
+pub async fn restart_manager(State(state): State<AppState>) -> impl IntoResponse {
+    use crate::api::error::api_error;
+
+    let Ok(_guard) = state.client_mutations.try_lock() else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "Client storage is busy. Retry after the current operation finishes.",
+            Value::Null,
+        )
+        .into_response();
+    };
+    if let Err(error) = crate::services::run_sudo_command([
+        "systemctl",
+        "--no-block",
+        "restart",
+        "diskless-manager.service",
+    ])
+    .await
+    {
+        tracing::error!(%error, "Failed to queue Diskless Manager restart");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to request a Diskless Manager restart through systemd.",
+            Value::Null,
+        )
+        .into_response();
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json("Diskless Manager restart requested"),
+    )
+        .into_response()
 }
 
 /// Persist a service for start on boot without changing its running state.
