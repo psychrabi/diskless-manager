@@ -58,7 +58,8 @@ struct FakeImageBackend {
 }
 
 impl ImageBackend for FakeImageBackend {
-    fn validate_unmounted(&self, _: &str) -> anyhow::Result<()> {
+    fn validate_unmounted(&self, name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(self.exists(name)?, "volume device does not exist");
         anyhow::ensure!(
             !self.mounted.load(Ordering::SeqCst),
             "injected mounted client volume"
@@ -679,8 +680,13 @@ async fn interactive_iso_creates_target_before_verifying_readonly_file_lun() {
 }
 
 #[tokio::test]
-async fn missing_winpe_prerequisite_fails_before_creating_session_or_draft() {
+async fn missing_writeback_does_not_block_factory_prerequisite_checks() {
     let fixture = fixture().await;
+    sqlx::query("UPDATE clients SET snapshot = 'installed', writeback = 'diskless/writeback-disk/PC001-disk' WHERE id = ?")
+        .bind(&fixture.client_id)
+        .execute(&fixture.state.db_pool)
+        .await
+        .expect("record missing writeback");
     let (status, error) = fixture
         .management(
             "POST",

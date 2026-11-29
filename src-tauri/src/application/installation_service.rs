@@ -415,6 +415,7 @@ impl InstallationService {
         );
         let client = self.client(&session.client_id).await?;
         self.ensure_offline(&client).await?;
+        self.ensure_assigned_volume_unmounted(&client).await?;
         self.repository
             .assign_published_image(&session.id, &image.name)
             .await?;
@@ -453,6 +454,10 @@ impl InstallationService {
             "client has an unfinished installation session; close recovery before retrying"
         );
         self.ensure_offline(&client).await?;
+        // Factory preparation only uses the draft volume and its own target.
+        if request.recipe == "interactive" {
+            self.ensure_assigned_volume_unmounted(&client).await?;
+        }
         let media_id = if request.media_id.is_empty() {
             client
                 .installer_media_id
@@ -781,6 +786,18 @@ impl InstallationService {
             "client must be powered off before preparing or closing installation"
         );
         let iqn = c.target_iqn.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if let Some(iqn) = iqn.as_deref().filter(|iqn| !iqn.trim().is_empty()) {
+                ensure!(
+                    !crate::infrastructure::iscsi::target_has_active_sessions(iqn)?,
+                    "client has active iSCSI sessions; power it off first"
+                );
+            }
+            Ok(())
+        })
+        .await?
+    }
+    async fn ensure_assigned_volume_unmounted(&self, c: &Client) -> Result<()> {
         let storage = self.state.application.storage.clone();
         let dataset = if c
             .snapshot
@@ -795,19 +812,10 @@ impl InstallationService {
         } else {
             c.master.clone()
         };
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(iqn) = iqn.as_deref().filter(|iqn| !iqn.trim().is_empty()) {
-                ensure!(
-                    !crate::infrastructure::iscsi::target_has_active_sessions(iqn)?,
-                    "client has active iSCSI sessions; power it off first"
-                );
-            }
-            if !dataset.trim().is_empty() && dataset != "pending" {
-                storage.validate_unmounted(&dataset)?;
-            }
-            Ok(())
-        })
-        .await?
+        if dataset.trim().is_empty() || dataset == "pending" {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || storage.validate_unmounted(&dataset)).await?
     }
     /// The managed volume's virtual size is exactly what LIO exports for the LUN, so it
     /// identifies the installation disk without depending on a local device node.
@@ -1313,6 +1321,9 @@ impl InstallationService {
             .context("installation session does not exist")?;
         let client = self.client(&s.client_id).await?;
         self.ensure_offline(&client).await?;
+        if s.legacy || s.kind != "factory" {
+            self.ensure_assigned_volume_unmounted(&client).await?;
+        }
         if s.state == "saving" {
             self.repository.refresh_save_deadline(id).await?;
         } else {
@@ -1352,6 +1363,9 @@ impl InstallationService {
             ensure!(matches!(s.state.as_str(), "manual" | "failed" | "cancelled" | "verification_failed" | "recovery_required"), "installation must be stopped before cleanup");
             let c = service.client(&s.client_id).await?;
             service.ensure_offline(&c).await?;
+            if s.legacy || s.kind != "factory" {
+                service.ensure_assigned_volume_unmounted(&c).await?;
+            }
             if s.legacy {
                 return service.repository.transition(&s, "completed", 100, "Legacy session archived after offline recovery; no storage cleanup was performed").await;
             }
