@@ -316,7 +316,9 @@ pub async fn delete_image(
              * - clone has snapshots
              * - image is marked as default
              */
-            if message.contains("while dependent snapshots or clones exist") {
+            if message.contains("while dependent snapshots or clones exist")
+                || message.contains("while clients are assigned to it")
+            {
                 return Err(image_api_error(StatusCode::CONFLICT, message));
             }
 

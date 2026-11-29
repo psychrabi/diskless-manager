@@ -265,16 +265,26 @@ impl AppState {
             Self::ensure_column(pool, "images", "kind", "TEXT NOT NULL DEFAULT 'master'").await?;
             Self::ensure_column(pool, "images", "source_snapshot", "TEXT").await?;
         }
-        // Migration 0011 rebuilds boot-test rows and reads clients.snapshot.
-        // Older unversioned databases can have clients before that column was
-        // introduced, so add it before the migration runner reaches 0011.
+        // Legacy tables may lack the columns read by migration 0011's boot-test
+        // rebuild and migration 0038's Super-save metadata repair.
         let clients_exist: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'clients'",
         )
         .fetch_one(pool)
         .await?;
         if clients_exist != 0 {
-            Self::ensure_column(pool, "clients", "snapshot", "TEXT").await?;
+            for (column, definition) in [
+                ("snapshot", "TEXT"),
+                ("writeback", "TEXT"),
+                ("block_device", "TEXT"),
+                ("block_store", "TEXT"),
+                ("target_iqn", "TEXT"),
+                ("mode", "TEXT DEFAULT 'read-only'"),
+                ("pxe_mode", "TEXT DEFAULT 'uefi'"),
+                ("use_game_disk", "INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                Self::ensure_column(pool, "clients", column, definition).await?;
+            }
         }
         Ok(())
     }

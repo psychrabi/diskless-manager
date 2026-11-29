@@ -1792,7 +1792,7 @@ async fn update_client_assignment(
     // ------------------------------------------------------------------------
 
     if !is_unprovisioned_enrollment(&existing_client) {
-        let current_storage = storage_from_client(&state.config, &settings, &existing_client)
+        let mut current_storage = storage_from_client(&state.config, &settings, &existing_client)
             .await
             .map_err(|error| {
                 (
@@ -1803,6 +1803,44 @@ async fn update_client_assignment(
                     }),
                 )
             })?;
+
+        if let Some(dataset) = existing_client.writeback.as_deref().filter(|value| {
+            current_storage.owns_dataset()
+                && !value.is_empty()
+                && *value != current_storage.dataset()
+        }) {
+            crate::validation::validate_managed_dataset(
+                dataset,
+                &crate::config::get_zpool_name(&state.config),
+            )
+            .map_err(|error| {
+                (
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        status: 409,
+                        error: format!("Invalid persisted client writeback: {error}"),
+                    }),
+                )
+            })?;
+            if dataset == existing_client.master {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        status: 409,
+                        error: "Client writeback cannot be its master image".into(),
+                    }),
+                ));
+            }
+            current_storage.volume.block_device = format!("/dev/zvol/{dataset}").into();
+            current_storage.volume.dataset = dataset.to_owned();
+        }
+        if let Some(backstore) = existing_client
+            .block_store
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            current_storage.volume.backstore = backstore.to_owned();
+        }
 
         // Refuse to rebuild storage under an active session; tearing down its LUN corrupts it.
         let sessions =

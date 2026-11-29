@@ -1509,6 +1509,17 @@ impl ImageService {
         Ok(image)
     }
 
+    /// ZFS promotion moves the internal save snapshot to the published dataset.
+    pub(crate) fn remove_promoted_super_snapshot(&self, dataset: &str, suffix: &str) -> Result<()> {
+        let snapshot = format!("super-save-{suffix}");
+        if self.backend.exists(&format!("{dataset}@{snapshot}"))? {
+            self.backend
+                .destroy_snapshot(dataset, &snapshot)
+                .context("failed to remove the internal Super save snapshot")?;
+        }
+        Ok(())
+    }
+
     pub async fn delete(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
         self.run_blocking(move |service| {
@@ -1552,7 +1563,7 @@ impl ImageService {
         // its revision references must not keep the record alive, and there is
         // nothing left to destroy (ZFS fails on a snapshot that is already gone).
         let storage_missing = !self.backend.exists(&storage_name)?;
-        let (transaction, _) = self
+        let (mut transaction, _) = self
             .repository
             .begin_delete(&image.id, storage_missing)
             .await?;
@@ -1564,7 +1575,11 @@ impl ImageService {
                         .context("snapshot storage name has no parent")?;
                     self.backend.destroy_snapshot(parent, snapshot)
                 }
-                ImageKind::Master | ImageKind::Clone => self.backend.destroy(&storage_name),
+                ImageKind::Master | ImageKind::Clone => {
+                    self.cleanup_legacy_super_snapshot(&storage_name, &mut transaction)
+                        .await?;
+                    self.backend.destroy(&storage_name)
+                }
             }
             .with_context(|| format!("failed to delete image '{}'", storage_name))?;
         }
@@ -1574,6 +1589,54 @@ impl ImageService {
             .context("failed to remove image metadata after storage deletion")?;
 
         Ok(())
+    }
+
+    async fn cleanup_legacy_super_snapshot(
+        &self,
+        dataset: &str,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ) -> Result<()> {
+        let Some((parent, name)) = dataset.rsplit_once('/') else {
+            return Ok(());
+        };
+        let Some(suffix) = name.strip_prefix("super-revision-") else {
+            return Ok(());
+        };
+        if !self
+            .backend
+            .exists(&format!("{dataset}@super-save-{suffix}"))?
+        {
+            return Ok(());
+        }
+        let working: Option<String> = sqlx::query_scalar(
+            "SELECT working_clone FROM super_sessions WHERE state = 'completed' AND replace(id, '-', '') = ?",
+        )
+        .bind(suffix)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let Some(working) = working.filter(|working| {
+            working
+                .rsplit_once('/')
+                .is_some_and(|(working_parent, _)| working_parent == parent)
+        }) else {
+            return Ok(());
+        };
+        let assigned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM clients WHERE master = ? OR writeback = ?)",
+        )
+        .bind(dataset)
+        .bind(dataset)
+        .fetch_one(&mut **transaction)
+        .await?;
+        anyhow::ensure!(
+            !assigned,
+            "cannot delete image '{dataset}' while clients are assigned to it"
+        );
+        anyhow::ensure!(
+            !self.backend.exists(&working)?,
+            "cannot delete image '{dataset}' while dependent snapshots or clones exist"
+        );
+        self.remove_promoted_super_snapshot(dataset, suffix)
     }
 
     pub async fn set_default(&self, id_or_name: &str) -> Result<Image> {

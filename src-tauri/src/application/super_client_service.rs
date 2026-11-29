@@ -1170,20 +1170,12 @@ impl SuperClientService {
             client.block_store = Some(format!("super_saved_{}", session.id.replace('-', "")));
         }
 
-        let mut normal = self.normal_spec(&client).await?;
-        if save {
-            normal.dataset = client
-                .writeback
-                .clone()
-                .context("saved client writeback is missing")?;
-            normal.backstore = client
-                .block_store
-                .clone()
-                .context("saved client backstore is missing")?;
-        }
-        self.storage
+        let normal = self.normal_spec(&client).await?;
+        let storage = self
+            .storage
             .ensure_client_storage_for_boot(&normal)
             .context("failed to rebuild normal client storage")?;
+        client.block_device = Some(storage.volume.block_device.to_string_lossy().into_owned());
         anyhow::ensure!(
             self.storage.reconcile_client_storage(&normal)?.state
                 == crate::domain::storage::StorageState::Ready,
@@ -1213,6 +1205,10 @@ impl SuperClientService {
                 .delete(&working.id)
                 .await
                 .context("failed to remove session-owned working clone")?;
+        }
+        if save {
+            self.images
+                .remove_promoted_super_snapshot(&client.master, &session.id.replace('-', ""))?;
         }
         self.remove_session_origin_snapshot(session).await?;
         Ok(())
@@ -1411,7 +1407,16 @@ mod tests {
             Ok(())
         }
         fn promote_clone(&self, name: &str) -> Result<()> {
-            self.origins.lock().unwrap().remove(name);
+            let mut origins = self.origins.lock().unwrap();
+            if let Some(origin) = origins.remove(name) {
+                let (source, snapshot) = origin.rsplit_once('@').unwrap();
+                let moved = format!("{name}@{snapshot}");
+                let mut snapshots = self.snapshots.lock().unwrap();
+                if snapshots.remove(&origin) {
+                    snapshots.insert(moved.clone());
+                    origins.insert(source.to_owned(), moved);
+                }
+            }
             Ok(())
         }
         fn create_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
@@ -2903,12 +2908,77 @@ mod tests {
         let updated = clients.find_by_id(&client.id).await.unwrap().unwrap();
         let unchanged = clients.find_by_id(&other.id).await.unwrap().unwrap();
         assert!(updated.master.contains("super-revision-session1"));
+        assert!(!backend
+            .exists(&format!("{}@super-save-session1", updated.master))
+            .unwrap());
+
         assert_ne!(updated.writeback, client.writeback);
+        let expected_device = format!("/dev/zvol/{}", updated.writeback.as_deref().unwrap());
+        assert_eq!(
+            updated.block_device.as_deref(),
+            Some(expected_device.as_str())
+        );
+        sqlx::query("UPDATE clients SET block_device = '/dev/zvol/stale' WHERE id IN (?, ?)")
+            .bind(client.id.as_str())
+            .bind(other.id.as_str())
+            .execute(sessions.pool())
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/0038_repair_super_save_block_device.sql"
+        ))
+        .execute(sessions.pool())
+        .await
+        .unwrap();
+        let repaired = clients.find_by_id(&client.id).await.unwrap().unwrap();
+        assert_eq!(
+            repaired.block_device.as_deref(),
+            Some(expected_device.as_str())
+        );
+        let unrelated = clients.find_by_id(&other.id).await.unwrap().unwrap();
+        assert_eq!(unrelated.block_device.as_deref(), Some("/dev/zvol/stale"));
         assert_eq!(unchanged.master, other.master);
         assert_eq!(unchanged.writeback, other.writeback);
         assert_eq!(backend.origins.lock().unwrap().get(&updated.master), None);
         assert!(sessions.list_incomplete().await.unwrap().is_empty());
         assert_eq!(iscsi.seen_lun_counts.lock().unwrap().last(), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn deleting_an_old_super_revision_removes_only_its_internal_save_snapshot() {
+        let (service, clients, sessions, backend, _, client, _root) = fixture().await;
+        backend
+            .datasets
+            .lock()
+            .unwrap()
+            .insert("pool/super-working-session1".into());
+        sessions
+            .insert(&active_session(&client, SuperSessionState::Active))
+            .await
+            .unwrap();
+        service.save(client.id.as_str()).await.unwrap();
+
+        let revision = service
+            .images
+            .get("pool/super-revision-session1")
+            .await
+            .unwrap();
+        let published = service.images.snapshots(&revision.id).await.unwrap();
+        assert_eq!(published.len(), 1);
+        service.images.delete(&published[0].id).await.unwrap();
+        backend
+            .create_snapshot(&revision.name, "super-save-session1")
+            .unwrap();
+        let internal = format!("{}@super-save-session1", revision.name);
+
+        let error = service.images.delete(&revision.id).await.unwrap_err();
+        assert!(format!("{error:#}").contains("while clients are assigned"));
+        assert!(backend.exists(&internal).unwrap());
+
+        clients.update(&client).await.unwrap();
+        service.images.delete(&revision.id).await.unwrap();
+        assert!(!backend.exists(&internal).unwrap());
+        assert!(!backend.exists(&revision.name).unwrap());
     }
 
     #[tokio::test]
