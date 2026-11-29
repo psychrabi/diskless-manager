@@ -283,6 +283,16 @@ pub struct WindowsBootArmConfig {
     pub stabilize_nic_driver_defaults: bool,
 }
 
+impl WindowsBootArmConfig {
+    pub(super) fn expected_nic_groups(&self) -> &[Vec<String>] {
+        if self.expected_boot_nic_groups.is_empty() {
+            std::slice::from_ref(&self.expected_boot_nic_ids)
+        } else {
+            &self.expected_boot_nic_groups
+        }
+    }
+}
+
 impl Default for WindowsBootArmConfig {
     fn default() -> Self {
         Self {
@@ -1504,12 +1514,7 @@ fn classify_boot_nic_bindings(
     existing: &BTreeSet<String>,
     drivers: &BTreeSet<String>,
 ) -> Vec<BootNicBindingReport> {
-    let legacy_group = std::slice::from_ref(&config.expected_boot_nic_ids);
-    let groups = if config.expected_boot_nic_groups.is_empty() {
-        legacy_group
-    } else {
-        &config.expected_boot_nic_groups
-    };
+    let groups = config.expected_nic_groups();
     // Without a driver-package mapping there is no service to attribute to a
     // hardware ID. For a single group the selected NIC services are the only
     // candidates; a shared image stays unclassified rather than claiming one

@@ -153,32 +153,106 @@ pub fn associated_service_names_for_architecture(
 
 #[cfg(test)]
 fn boot_service_profiles(path: &Path) -> Result<Vec<InfBootService>> {
-    boot_service_profiles_impl(path, None)
+    boot_service_profiles_impl(path, None, &[])
 }
 
-/// Parse boot profiles only from service sections applicable to `architecture`.
+/// Parse boot profiles for the selected architecture and the best matching
+/// INF models for each observed boot NIC, when model IDs are available.
 pub fn boot_service_profiles_for_architecture(
     path: &Path,
     architecture: &str,
+    hardware_id_groups: &[Vec<String>],
 ) -> Result<Vec<InfBootService>> {
-    boot_service_profiles_impl(path, Some(architecture))
+    boot_service_profiles_impl(path, Some(architecture), hardware_id_groups)
 }
 
 fn boot_service_profiles_impl(
     path: &Path,
     architecture: Option<&str>,
+    hardware_id_groups: &[Vec<String>],
 ) -> Result<Vec<InfBootService>> {
     let text = decode_inf_bytes(&fs::read(path)?);
     let sections = parse_sections(&text);
     let strings = collect_strings(&sections);
     let mut profiles = BTreeMap::new();
-    let service_sections = match architecture {
+    let mut service_sections = match architecture {
         Some(architecture) => service_sections_for_architecture(&sections, architecture)?,
         None => sections
             .values()
             .filter(|section| section.name.to_ascii_lowercase().ends_with(".services"))
             .collect(),
     };
+    if let Some(architecture) = architecture.filter(|_| !hardware_id_groups.is_empty()) {
+        let target = architecture_token(architecture)?;
+        let mut models = Vec::new();
+        for model in discover_model_sections(&sections, &strings) {
+            if model
+                .split('.')
+                .any(|part| matches!(part, "ntamd64" | "ntx86" | "ntarm64") && part != target)
+            {
+                continue;
+            }
+            for (_, value) in sections[&model]
+                .lines
+                .iter()
+                .filter_map(|line| split_assignment(line))
+            {
+                let mut fields = split_csv(value)
+                    .into_iter()
+                    .map(|field| expand_tokens(&field, &strings));
+                if let Some(install) = fields.next() {
+                    models.push((
+                        install.to_ascii_lowercase(),
+                        fields
+                            .map(|id| normalize_device_id(&id))
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+            }
+        }
+        let mut matched_installs = BTreeSet::new();
+        for group in hardware_id_groups {
+            let ids: Vec<_> = group.iter().map(|id| normalize_device_id(id)).collect();
+            let mut best = None;
+            let mut matches = BTreeSet::new();
+            for (install, model_ids) in &models {
+                for (index, model_id) in model_ids.iter().enumerate() {
+                    if !looks_like_device_id(model_id)
+                        || !ids.iter().any(|id| {
+                            id == model_id
+                                || id
+                                    .strip_prefix(model_id)
+                                    .is_some_and(|tail| tail.starts_with('&'))
+                        })
+                    {
+                        continue;
+                    }
+                    let rank = (index == 0, model_id.matches('&').count());
+                    if Some(rank) > best {
+                        matches.clear();
+                        best = Some(rank);
+                    }
+                    if best == Some(rank) {
+                        matches.insert(install.as_str());
+                    }
+                }
+            }
+            matched_installs.extend(matches);
+        }
+        if !matched_installs.is_empty() {
+            service_sections.retain(|section| {
+                let name = section.name.to_ascii_lowercase();
+                matched_installs.iter().any(|install| {
+                    name.strip_prefix(*install)
+                        .is_some_and(|tail| tail == ".services" || tail.starts_with(".nt"))
+                })
+            });
+            anyhow::ensure!(
+                !service_sections.is_empty(),
+                "matched NIC model has no supported service section"
+            );
+        }
+    }
     for section in service_sections {
         let associated = section
             .lines
@@ -237,6 +311,24 @@ fn boot_service_profiles_impl(
                 let value = expand_tokens(value, &strings);
                 if key == "addreg" {
                     reg_sections.extend(split_csv(&value));
+                } else if key == "delreg" {
+                    // Reflection creates a missing service, so old parameter values are absent.
+                    for section in split_csv(&value) {
+                        let entries = sections
+                            .get(&section.to_ascii_lowercase())
+                            .context("service DelReg section not found")?;
+                        anyhow::ensure!(
+                            entries.lines.iter().all(|line| {
+                                let fields = split_csv(line);
+                                fields.len() == 3
+                                    && fields[0].eq_ignore_ascii_case("HKR")
+                                    && expand_tokens(&fields[1], &strings)
+                                        .eq_ignore_ascii_case("Parameters")
+                                    && !expand_tokens(&fields[2], &strings).is_empty()
+                            }),
+                            "unsupported service DelReg entries for {name}"
+                        );
+                    }
                 } else if let Some(old) = values.insert(key.clone(), value.clone()) {
                     if old != value {
                         bail!("conflicting service directive {key} for {name}");
@@ -1016,7 +1108,7 @@ ServiceBinary=%13%\legacy.sys
             vec!["LegacyNic"]
         );
         assert_eq!(
-            boot_service_profiles_for_architecture(&inf, "x64")
+            boot_service_profiles_for_architecture(&inf, "x64", &[])
                 .unwrap()
                 .iter()
                 .map(|profile| profile.name.as_str())
@@ -1056,7 +1148,7 @@ ServiceBinary=%13%\arch.sys
         // An unrelated model must not disappear just because another has an
         // architecture-specific section: choosing a single service is unsafe.
         assert!(associated_service_names_for_architecture(&inf, "x64").is_err());
-        let profiles = boot_service_profiles_for_architecture(&inf, "x64").unwrap();
+        let profiles = boot_service_profiles_for_architecture(&inf, "x64", &[]).unwrap();
         assert_eq!(
             profiles
                 .iter()
@@ -1115,6 +1207,81 @@ HKR,,TypesSupported,0x10001,7
             assert!(boot_service_profiles(&inf).is_err(), "{to}");
         }
     }
+    #[test]
+    fn creates_missing_nic_service_with_parameter_cleanup_directives() {
+        let dir = tempfile::tempdir().unwrap();
+        let inf = dir.path().join("nic.inf");
+        let content = r"
+[Device.Services]
+AddService=Nic,2,Service
+[Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\nic.sys
+DelReg=OldParameters
+AddReg=Parameters
+[OldParameters]
+HKR,Parameters,Mode
+[Parameters]
+HKR,Parameters,Mode,0x10001,1
+";
+        fs::write(&inf, content).unwrap();
+        assert_eq!(
+            boot_service_profiles(&inf).unwrap()[0].parameters,
+            vec![(
+                "Parameters".into(),
+                "Mode".into(),
+                InfServiceValue::Dword(1)
+            )]
+        );
+        for invalid in ["HKLM,Parameters,Mode", "HKR,Parameters", "HKR,,Start"] {
+            fs::write(&inf, content.replace("HKR,Parameters,Mode", invalid)).unwrap();
+            assert!(boot_service_profiles(&inf).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn boot_nic_model_selects_its_own_service_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let inf = dir.path().join("nic.inf");
+        fs::write(
+            &inf,
+            r"
+[Manufacturer]
+Vendor=Models,NTamd64
+[Models.NTamd64]
+Generic=Basic,PCI\VEN_10EC&DEV_8168
+Specific=Custom,PCI\VEN_10EC&DEV_8168&SUBSYS_123410EC
+[Basic.NT.Services]
+AddService=Nic,2,DefaultService
+[Custom.NT.Services]
+AddService=Nic,2,CustomService
+[DefaultService]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\nic.sys
+[CustomService]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\nic.sys
+AddReg=Settings
+[Settings]
+HKR,Parameters,Mode,0x10001,1
+",
+        )
+        .unwrap();
+        let generic = vec![r"PCI\VEN_10EC&DEV_8168".into()];
+        let specific = vec![r"PCI\VEN_10EC&DEV_8168&SUBSYS_123410EC&REV_01".into()];
+        let profiles =
+            boot_service_profiles_for_architecture(&inf, "x64", std::slice::from_ref(&specific))
+                .unwrap();
+        assert_eq!(profiles[0].parameters.len(), 1);
+        assert!(boot_service_profiles_for_architecture(&inf, "x64", &[specific, generic]).is_err());
+    }
+
     #[test]
     fn preserves_repeated_addreg_and_rejects_unhandled_service_requirements() {
         let dir = tempfile::tempdir().unwrap();

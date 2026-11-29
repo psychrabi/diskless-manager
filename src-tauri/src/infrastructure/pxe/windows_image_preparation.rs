@@ -145,6 +145,7 @@ impl WindowsImagePreparer {
                 recursive: request.recursive,
                 selected: &selected_services,
                 architecture,
+                boot_nic_groups: request.boot_arm.expected_nic_groups(),
                 allow_dirty_hive: request.boot_arm.allow_dirty_hive,
             })?;
             let boot_arm = self
@@ -249,6 +250,7 @@ impl WindowsImagePreparer {
             recursive: request.recursive,
             selected: &selected,
             architecture,
+            boot_nic_groups: request.boot_arm.expected_nic_groups(),
             allow_dirty_hive: request.boot_arm.allow_dirty_hive,
         })?;
         let boot_arm = self.boot_armer.arm_with_profiles(
@@ -505,6 +507,7 @@ struct MissingServiceProfileRequest<'a> {
     recursive: bool,
     selected: &'a [String],
     architecture: &'a str,
+    boot_nic_groups: &'a [Vec<String>],
     allow_dirty_hive: bool,
 }
 
@@ -519,6 +522,7 @@ fn missing_service_profiles(
         recursive,
         selected,
         architecture,
+        boot_nic_groups,
         allow_dirty_hive,
     } = request;
     let inventory = armer.inspect_with_policy(hive, selected, allow_dirty_hive)?;
@@ -547,7 +551,9 @@ fn missing_service_profiles(
         {
             continue;
         }
-        for mut profile in boot_service_profiles_for_architecture(&inf, architecture)? {
+        for mut profile in
+            boot_service_profiles_for_architecture(&inf, architecture, boot_nic_groups)?
+        {
             if !missing.contains(&profile.name.to_ascii_lowercase()) {
                 continue;
             }
@@ -812,6 +818,7 @@ mod tests {
             recursive: true,
             selected: &[],
             architecture: "x64",
+            boot_nic_groups: &[],
             allow_dirty_hive: false,
         })
         .unwrap_err();
@@ -824,6 +831,7 @@ mod tests {
             recursive: true,
             selected: &[],
             architecture: "x64",
+            boot_nic_groups: &[],
             allow_dirty_hive: true,
         })
         .unwrap_err();

@@ -449,7 +449,7 @@ fn service_binary_present(
     metadata: &WindowsInfMetadata,
     architecture: &str,
 ) -> bool {
-    let binaries = boot_service_profiles_for_architecture(inf_path, architecture)
+    let binaries = boot_service_profiles_for_architecture(inf_path, architecture, &[])
         .map(|profiles| {
             profiles
                 .into_iter()
