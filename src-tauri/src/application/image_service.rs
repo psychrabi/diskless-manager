@@ -293,7 +293,10 @@ impl ImageService {
             );
         }
         let missing = !self.backend.exists(&storage_name)?;
-        let (transaction, _) = self.repository.begin_delete(&image.id, missing).await?;
+        let (transaction, _) = self
+            .repository
+            .begin_delete(&image.id, missing, &[])
+            .await?;
         if !missing {
             let destroyed = if image.kind == ImageKind::Snapshot {
                 let (parent, snapshot) = storage_name
@@ -1544,28 +1547,48 @@ impl ImageService {
                 let parent = self.get(parent_id).await?;
                 format!("{}@{}", parent.name, image.name)
             }
-            ImageKind::Master | ImageKind::Clone => {
-                let children = self.repository.list().await?;
-                if children
-                    .iter()
-                    .any(|candidate| candidate.parent_id.as_deref() == Some(&image.id))
-                {
+            ImageKind::Master | ImageKind::Clone => image.name.clone(),
+        };
+        let storage_missing = !self.backend.exists(&storage_name)?;
+
+        // A live dependent still protects its parent. When the parent's storage
+        // is already gone, only metadata can remain; prune dependants whose own
+        // storage is gone too so a failed servicing attempt cannot block cleanup.
+        let mut stale_children = Vec::new();
+        if image.kind != ImageKind::Snapshot {
+            for child in self
+                .repository
+                .list()
+                .await?
+                .into_iter()
+                .filter(|candidate| candidate.parent_id.as_deref() == Some(&image.id))
+            {
+                if !storage_missing {
                     bail!(
                         "cannot delete image '{}' while dependent snapshots or clones exist",
                         image.name
                     );
                 }
-                image.name.clone()
+                let child_storage = match child.kind {
+                    ImageKind::Snapshot => format!("{}@{}", image.name, child.name),
+                    ImageKind::Master | ImageKind::Clone => child.name.clone(),
+                };
+                if self.backend.exists(&child_storage)? {
+                    bail!(
+                        "cannot delete image '{}' while dependent snapshots or clones exist",
+                        image.name
+                    );
+                }
+                stale_children.push(child.id);
             }
-        };
+        }
 
         // An image whose storage already vanished can never be used again, so
         // its revision references must not keep the record alive, and there is
         // nothing left to destroy (ZFS fails on a snapshot that is already gone).
-        let storage_missing = !self.backend.exists(&storage_name)?;
         let (mut transaction, _) = self
             .repository
-            .begin_delete(&image.id, storage_missing)
+            .begin_delete(&image.id, storage_missing, &stale_children)
             .await?;
         if !storage_missing {
             match image.kind {
@@ -2803,6 +2826,41 @@ mod storage_presence_tests {
             .unwrap_err()
             .to_string()
             .contains("dependent"));
+        assert_eq!(service.repository.list().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn missing_parent_storage_prunes_stale_dependent_metadata() {
+        let service = service(&[], false).await;
+        service
+            .repository
+            .insert(&image("master", "pool/image", None))
+            .await
+            .unwrap();
+        let mut clone = image("clone", "pool/clone", Some("master"));
+        clone.kind = ImageKind::Clone;
+        service.repository.insert(&clone).await.unwrap();
+
+        service.delete("master").await.unwrap();
+
+        assert!(service.repository.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_parent_storage_still_blocks_a_live_dependent_clone() {
+        let service = service(&["pool/clone"], false).await;
+        service
+            .repository
+            .insert(&image("master", "pool/image", None))
+            .await
+            .unwrap();
+        let mut clone = image("clone", "pool/clone", Some("master"));
+        clone.kind = ImageKind::Clone;
+        service.repository.insert(&clone).await.unwrap();
+
+        let error = service.delete("master").await.unwrap_err();
+
+        assert!(error.to_string().contains("dependent"), "{error:#}");
         assert_eq!(service.repository.list().await.unwrap().len(), 2);
     }
 

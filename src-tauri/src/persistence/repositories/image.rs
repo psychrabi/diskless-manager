@@ -228,7 +228,7 @@ impl ImageRepository {
     }
 
     pub async fn delete(&self, id: &str) -> Result<bool> {
-        let (transaction, deleted) = self.begin_delete(id, false).await?;
+        let (transaction, deleted) = self.begin_delete(id, false, &[]).await?;
         transaction.commit().await?;
         Ok(deleted)
     }
@@ -307,16 +307,33 @@ impl ImageRepository {
     /// Stage metadata removal before destroying storage. Keep the transaction open
     /// until storage succeeds so constraints cannot fail after destructive work.
     /// Dropping it on failure restores the image and its boot-test references.
+    /// `stale_children` are dependants whose storage is already gone; they are
+    /// removed in the same transaction as their parent.
     pub async fn begin_delete(
         &self,
         id: &str,
         prune_missing_storage_revisions: bool,
+        stale_children: &[String],
     ) -> Result<(sqlx::Transaction<'static, sqlx::Sqlite>, bool)> {
         let mut transaction = self.pool.begin().await?;
+        for child in stale_children {
+            Self::delete_in_transaction(&mut transaction, child, true).await?;
+        }
+        let deleted =
+            Self::delete_in_transaction(&mut transaction, id, prune_missing_storage_revisions)
+                .await?;
+        Ok((transaction, deleted))
+    }
+
+    async fn delete_in_transaction(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+        prune_missing_storage_revisions: bool,
+    ) -> Result<bool> {
         // Preserve historical test results when their candidate image is removed.
         sqlx::query("UPDATE windows_revision_boot_tests SET candidate_image_id = NULL WHERE candidate_image_id = ?")
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
         if prune_missing_storage_revisions {
             // The storage is already gone, so no revision can be built from or
@@ -327,35 +344,35 @@ impl ImageRepository {
                 "DELETE FROM windows_revision_boot_tests WHERE revision_id IN (SELECT id FROM windows_image_driver_revisions WHERE source_image_id = ?)",
             )
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
             sqlx::query("DELETE FROM windows_image_driver_revisions WHERE source_image_id = ?")
                 .bind(id)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await?;
             sqlx::query(
                 "UPDATE windows_image_driver_revisions SET status = 'failed', revision_image_id = NULL, updated_at = ? WHERE revision_image_id = ? AND status != 'failed'",
             )
             .bind(Utc::now().to_rfc3339())
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
             // If the underlying disk is gone, Super sessions that only exist to
             // reference it cannot be preserved; detach or drop them so the
             // metadata can be removed.
             sqlx::query("DELETE FROM super_sessions WHERE prior_image_id = ?")
                 .bind(id)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await?;
         }
         let sessions: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM super_sessions WHERE prior_image_id = ?")
                 .bind(id)
-                .fetch_one(&mut *transaction)
+                .fetch_one(&mut **transaction)
                 .await?;
         let result = sqlx::query("DELETE FROM images WHERE id = ?")
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await
             .map_err(|error| {
                 if matches!(&error, sqlx::Error::Database(error) if error.is_foreign_key_violation()) {
@@ -370,7 +387,7 @@ impl ImageRepository {
                     error.into()
                 }
             })?;
-        Ok((transaction, result.rows_affected() > 0))
+        Ok(result.rows_affected() > 0)
     }
 
     pub async fn clear_default(&self) -> Result<()> {
@@ -680,9 +697,9 @@ mod delete_missing_storage_tests {
         .unwrap();
 
         // While storage exists the reference must still block the delete.
-        assert!(repo.begin_delete("img", false).await.is_err());
+        assert!(repo.begin_delete("img", false, &[]).await.is_err());
 
-        let (transaction, deleted) = repo.begin_delete("img", true).await.unwrap();
+        let (transaction, deleted) = repo.begin_delete("img", true, &[]).await.unwrap();
         assert!(deleted);
         transaction.commit().await.unwrap();
         assert!(repo.get("img").await.unwrap().is_none());
