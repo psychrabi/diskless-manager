@@ -12,7 +12,6 @@ import CreateImageModal from "./CreateImageModal";
 import { ImagesList } from "./ImagesList";
 import WindowsServicingModal from "./WindowsServicingModal";
 import LinuxImageBuilderModal from "./LinuxImageBuilderModal";
-import { DriverCatalog } from "./DriverCatalog";
 
 const ImageManagement = () => {
   // Use a more specific selector to ensure re-renders
@@ -184,7 +183,6 @@ const ImageManagement = () => {
           onChanged={() => Promise.all([fetchMasters(), fetchImages()])}
         />
       )}
-      {user?.role === "admin" && <DriverCatalog />}
     </div>
   );
 };

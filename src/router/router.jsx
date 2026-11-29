@@ -10,6 +10,7 @@ const Adminlayout = lazy(() => import("@/components/layouts/AdminLayout"));
 const ClientManagement = lazy(() => import("@/components/ClientManagement"));
 const PendingRecovery = lazy(() => import("@/components/PendingRecovery"));
 const ImageManagement = lazy(() => import("@/components/ImageManagement"));
+const NetworkDrivers = lazy(() => import("@/components/NetworkDrivers"));
 const InstallerMedia = lazy(() => import("@/components/InstallerMedia"));
 const ClientProvisioning = lazy(() => import("@/components/ClientProvisioning"));
 const Dashboard = lazy(() => import("@/components/Dashboard"));
@@ -87,6 +88,10 @@ export const router = createBrowserRouter([
       {
         path: "/images",
         element: <ImageManagement />,
+      },
+      {
+        path: "/network-drivers",
+        element: <NetworkDrivers />,
       },
       {
         path: "/installer-media",

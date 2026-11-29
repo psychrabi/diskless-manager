@@ -80,6 +80,21 @@ describe("sidebar-07 workspace", () => {
     expect(logout).toHaveBeenCalledOnce();
   });
 
+  it("orders the infrastructure links and shows Network Drivers to admins", () => {
+    const { unmount } = render(<Workspace />);
+    expect(screen.queryByRole("link", { name: "Network Drivers" })).not.toBeInTheDocument();
+    unmount();
+
+    authState.role = "admin";
+    render(<Workspace />);
+    authState.role = "user";
+    const nav = within(screen.getByRole("navigation", { name: "Main navigation" }));
+    expect(nav.getAllByRole("link").slice(1, 7).map((link) => link.textContent)).toEqual([
+      "Clients", "Images", "Disks", "Image factory", "Pending Recovery", "Network Drivers",
+    ]);
+    expect(nav.getByRole("link", { name: "Network Drivers" })).toHaveAttribute("href", "/network-drivers");
+  });
+
   it("shows Installer Media only in the admin navigation", () => {
     const { unmount } = render(<Workspace />);
     expect(screen.queryByRole("link", { name: "Installer Media" })).not.toBeInTheDocument();
