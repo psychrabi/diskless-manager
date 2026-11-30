@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 
-use super::StorageService;
+use super::{image_service::ImageService, StorageService};
 
 fn boot_reservation(
     client: &Client,
@@ -77,6 +77,7 @@ fn private_candidate_source(spec: &ClientStorageSpec, client: &Client, snapshot:
 pub struct ProvisioningService {
     storage: Arc<StorageService>,
     clients: ClientRepository,
+    images: ImageService,
     boot: Arc<dyn BootReservationPublisher>,
 }
 
@@ -84,11 +85,13 @@ impl ProvisioningService {
     pub fn new(
         storage: Arc<StorageService>,
         clients: ClientRepository,
+        images: ImageService,
         boot: Arc<dyn BootReservationPublisher>,
     ) -> Self {
         Self {
             storage,
             clients,
+            images,
             boot,
         }
     }
@@ -236,6 +239,12 @@ impl ProvisioningService {
             bail!("client IP address already exists: {}", client.ip);
         }
 
+        let _master_guard = match &storage_spec.source {
+            StorageSource::ExistingVolume(dataset) => {
+                Some(self.images.lock_direct_assignment(dataset).await?)
+            }
+            _ => None,
+        };
         storage_spec.client_id = client.id.to_string();
         let storage = self
             .storage
@@ -594,7 +603,10 @@ mod tests {
         ));
         let service = ProvisioningService::new(
             storage,
-            ClientRepository::new(pool),
+            ClientRepository::new(pool.clone()),
+            ImageService::new(
+                crate::persistence::repositories::image::ImageRepository::new(pool.clone()),
+            ),
             Arc::new(UnexpectedBootPublisher),
         );
         let request = CreateClient {
@@ -660,6 +672,9 @@ mod tests {
                 Arc::new(UnexpectedIscsi),
             )),
             ClientRepository::new(pool.clone()),
+            ImageService::new(
+                crate::persistence::repositories::image::ImageRepository::new(pool.clone()),
+            ),
             Arc::new(UnexpectedBootPublisher),
         );
         let (request, spec) = request_and_spec();
@@ -685,8 +700,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         sqlx::query(
-            "CREATE TABLE clients (name TEXT NOT NULL, mac TEXT NOT NULL, ip TEXT NOT NULL)",
+            "CREATE TRIGGER reject_client BEFORE INSERT ON clients
+             BEGIN SELECT RAISE(FAIL, 'client persistence failed'); END",
         )
         .execute(&pool)
         .await
@@ -700,7 +717,10 @@ mod tests {
         ));
         let service = ProvisioningService::new(
             storage,
-            ClientRepository::new(pool),
+            ClientRepository::new(pool.clone()),
+            ImageService::new(
+                crate::persistence::repositories::image::ImageRepository::new(pool.clone()),
+            ),
             Arc::new(RecordingBootPublisher {
                 published: boot_published.clone(),
                 removed: boot_removed.clone(),
@@ -711,7 +731,7 @@ mod tests {
         let error = service
             .create_client(request, spec, "192.168.1.250")
             .await
-            .expect_err("incomplete persistence schema must fail");
+            .expect_err("client insert must fail");
 
         assert!(error.to_string().contains("failed to persist"));
         assert!(boot_published.load(Ordering::SeqCst));
@@ -734,6 +754,9 @@ mod tests {
                 Arc::new(RecordingIscsi(Arc::new(AtomicBool::new(false)))),
             )),
             ClientRepository::new(pool.clone()),
+            ImageService::new(
+                crate::persistence::repositories::image::ImageRepository::new(pool.clone()),
+            ),
             Arc::new(RecordingBootPublisher {
                 published: Arc::new(AtomicBool::new(false)),
                 removed: Arc::new(AtomicBool::new(false)),
@@ -776,6 +799,9 @@ mod tests {
                 Arc::new(RecordingIscsi(removed.clone())),
             )),
             ClientRepository::new(pool.clone()),
+            ImageService::new(
+                crate::persistence::repositories::image::ImageRepository::new(pool.clone()),
+            ),
             Arc::new(RecordingBootPublisher {
                 published: Arc::new(AtomicBool::new(false)),
                 removed: boot_removed.clone(),

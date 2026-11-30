@@ -271,10 +271,22 @@ pub async fn ensure_client_boot_ready(
                     ),
                     None => None,
                 };
-                spec.dataset = session.working_clone.clone();
-                spec.source = crate::domain::storage::StorageSource::ExistingVolume(
-                    session.working_clone.clone(),
-                );
+                if let Some((master, checkpoint)) = session.master_checkpoint() {
+                    anyhow::ensure!(
+                        master == client.master,
+                        "Super Client master assignment changed"
+                    );
+                    let (master, checkpoint) = (master.to_owned(), checkpoint.to_owned());
+                    let images = state.application.images.clone();
+                    let exists = tokio::task::spawn_blocking(move || {
+                        images.has_super_checkpoint(&master, &checkpoint)
+                    })
+                    .await??;
+                    anyhow::ensure!(exists, "Super checkpoint is missing");
+                }
+                spec.dataset = session.boot_dataset().to_owned();
+                spec.source =
+                    crate::domain::storage::StorageSource::ExistingVolume(spec.dataset.clone());
                 spec.backstore =
                     crate::application::StorageService::super_session_working_backstore(
                         &session.working_clone,

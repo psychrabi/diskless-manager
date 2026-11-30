@@ -33,12 +33,7 @@ async fn image_reserved(state: &AppState, image_id: &str) -> anyhow::Result<bool
 }
 
 fn image_service(state: &AppState) -> ImageService {
-    ImageService::with_backend(
-        ImageRepository::new(state.db_pool.clone()),
-        std::sync::Arc::new(crate::infrastructure::image::ZfsImageBackend::with_config(
-            state.config.clone(),
-        )),
-    )
+    state.application.images.clone()
 }
 
 fn images_to_snapshots(images: &[Image], parent_id: &str) -> Vec<crate::types::image::Snapshot> {

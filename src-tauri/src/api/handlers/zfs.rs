@@ -336,6 +336,29 @@ pub async fn delete_dataset(
         }
     }
 
+    let guard = state.application.images.lock_master_mutations().await;
+    match state
+        .application
+        .images
+        .super_reserves_dataset(&dataset)
+        .await
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"message": "Dataset is reserved for Super Client"})),
+            );
+        }
+        Err(error) => {
+            tracing::error!(%error, "Failed to check Super Client dataset reservation");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"message": "Could not check dataset reservation"})),
+            );
+        }
+    }
+
     let mut cmd = Command::new("sudo");
     cmd.args(["-n", "zfs", "destroy"]);
 
@@ -345,7 +368,14 @@ pub async fn delete_dataset(
 
     cmd.arg(&dataset);
 
-    match cmd.output() {
+    let output = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        cmd.output()
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(|result| result);
+    match output {
         Ok(output) if output.status.success() => (
             StatusCode::OK,
             Json(serde_json::json!({

@@ -12,7 +12,7 @@ use serde::Serialize;
 use std::process::Command;
 
 use crate::{
-    application::image_service::ImageService,
+    application::image_service::{ImageService, SuperMasterAssignmentReserved},
     core::client::{Client, ClientManager, CreateClientRequest, UpdateClientRequest},
     domain::storage::{ClientStorage, ClientStorageSpec, StorageSource, StorageVolume},
     persistence::repositories::image::ImageRepository,
@@ -636,6 +636,9 @@ pub async fn create_client(
         .create_client(create, storage_spec, &settings.dhcp.next_server_ip)
         .await
         .map_err(|error| {
+            if error.is::<SuperMasterAssignmentReserved>() {
+                return client_master_reservation_conflict();
+            }
             error!("Failed to create client '{}': {:#}", request.name, error);
 
             (
@@ -885,15 +888,29 @@ pub async fn update_client(
     // Normal client update
     // ========================================================================
 
-    update_client_assignment(
-        state,
-        manager,
-        id,
-        existing_client,
-        request,
-        installer_media,
-    )
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let _client_guard = _client_guard;
+        runtime.block_on(update_client_assignment(
+            state,
+            manager,
+            id,
+            existing_client,
+            request,
+            installer_media,
+        ))
+    })
     .await
+    .map_err(|error| {
+        tracing::error!(%error, "Client assignment worker failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                status: 500,
+                error: "Client assignment worker failed".into(),
+            }),
+        )
+    })?
 }
 
 async fn wake_client(client: &Client) -> UpdateClientResult {
@@ -1516,6 +1533,16 @@ async fn reset_client_clean(state: &AppState, client: &Client) -> UpdateClientRe
     Ok(Json(client.clone()))
 }
 
+fn client_master_reservation_conflict() -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::CONFLICT,
+        Json(ErrorResponse {
+            status: 409,
+            error: SuperMasterAssignmentReserved.to_string(),
+        }),
+    )
+}
+
 async fn update_client_assignment(
     state: AppState,
     manager: ClientManager,
@@ -1558,6 +1585,37 @@ async fn update_client_assignment(
     let existing_game_flag = existing_client.use_game_disk.unwrap_or(false);
     let boot_changed = storage_configuration_changed(&existing_client, &request);
     let game_changed = game_configuration_changed(existing_game_flag, &stored_game_disks, &request);
+    let _master_guard = if boot_changed
+        && !request
+            .snapshot
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+    {
+        let master = request.master.as_deref().unwrap_or(&existing_client.master);
+        Some(
+            state
+                .application
+                .images
+                .lock_direct_assignment(master)
+                .await
+                .map_err(|error| {
+                    if error.is::<SuperMasterAssignmentReserved>() {
+                        client_master_reservation_conflict()
+                    } else {
+                        tracing::error!(%error, "Could not check direct master reservation");
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ErrorResponse {
+                                status: 500,
+                                error: "Could not check master image availability".into(),
+                            }),
+                        )
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
 
     // CHAP: resolve once for every path below. Generation is idempotent
     // (read-first), so resolving on every update is cheap and keeps all

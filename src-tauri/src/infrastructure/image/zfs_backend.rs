@@ -298,6 +298,12 @@ impl ImageBackend for ZfsImageBackend {
         self.snapshots.rollback(dataset, snapshot)
     }
 
+    fn rollback_latest_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
+        self.command
+            .execute(["zfs", "rollback", &format!("{dataset}@{snapshot}")])
+            .context("failed to roll back the Super checkpoint without pruning newer snapshots")
+    }
+
     fn resize(&self, name: &str, size_gb: u64) -> Result<()> {
         self.volumes.resize(name, &format!("{}G", size_gb))
     }

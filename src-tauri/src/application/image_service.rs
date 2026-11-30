@@ -18,12 +18,17 @@ use crate::{
     validation::validate_zfs_name,
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("Master image is reserved for Super Client. Select a snapshot to boot this image.")]
+pub(crate) struct SuperMasterAssignmentReserved;
+
 /// Image orchestration: run synchronous storage work on blocking workers,
 /// using the existing runtime for database awaits.
 #[derive(Clone)]
 pub struct ImageService {
     repository: ImageRepository,
     backend: Arc<dyn ImageBackend>,
+    master_mutations: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A unit of storage orchestration that may block and still awaits the
@@ -56,6 +61,7 @@ impl ImageService {
         Self {
             repository,
             backend: Arc::new(ZfsImageBackend::new()),
+            master_mutations: Default::default(),
         }
     }
 
@@ -63,7 +69,28 @@ impl ImageService {
         Self {
             repository,
             backend,
+            master_mutations: Default::default(),
         }
+    }
+
+    pub(crate) async fn lock_master_mutations(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.master_mutations.clone().lock_owned().await
+    }
+
+    pub(crate) async fn lock_direct_assignment(
+        &self,
+        dataset: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.lock_master_mutations().await;
+        anyhow::ensure!(
+            !self.super_reserves_dataset(dataset).await?,
+            SuperMasterAssignmentReserved
+        );
+        Ok(guard)
+    }
+
+    pub(crate) async fn super_reserves_dataset(&self, dataset: &str) -> Result<bool> {
+        self.repository.super_reserves_dataset(dataset).await
     }
 
     /// Run a storage job on the blocking pool while database awaits inside it
@@ -404,11 +431,21 @@ impl ImageService {
         .await
     }
 
+    async fn ensure_not_super_master(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.repository.has_super_master_reservation(id).await?,
+            "Master image is reserved for Super Client"
+        );
+        Ok(())
+    }
+
     async fn rename_blocking(&self, id: &str, new_name: &str) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         validate_zfs_name(new_name)?;
 
         let mut image = self.get(id).await?;
         ensure_public_image(&image)?;
+        self.ensure_not_super_master(&image.id).await?;
 
         if image.parent_id.is_some() {
             bail!("snapshots cannot be renamed as images");
@@ -778,7 +815,9 @@ impl ImageService {
         prune_newer_snapshots: bool,
         expected_newer_snapshots: &[String],
     ) -> Result<usize> {
+        let _guard = self.lock_master_mutations().await;
         let master = self.get(master_id_or_name).await?;
+        self.ensure_not_super_master(&master.id).await?;
 
         if master.kind == ImageKind::Snapshot {
             bail!("cannot rollback a snapshot");
@@ -979,11 +1018,13 @@ impl ImageService {
     }
 
     async fn resize_blocking(&self, id: &str, new_size_gb: u64) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         if new_size_gb == 0 {
             bail!("image size must be greater than zero");
         }
 
         let mut image = self.get(id).await?;
+        self.ensure_not_super_master(&image.id).await?;
         ensure_public_image(&image)?;
 
         if new_size_gb < image.size_gb {
@@ -1423,9 +1464,11 @@ impl ImageService {
         snapshot_name: &str,
         allow_draft: bool,
     ) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         validate_zfs_name(snapshot_name)?;
 
         let source = self.get(id).await?;
+        self.ensure_not_super_master(&source.id).await?;
         if !allow_draft {
             ensure_public_image(&source)?;
         }
@@ -1472,6 +1515,24 @@ impl ImageService {
 
         self.backend.create_snapshot(&source.name, snapshot_name)?;
 
+        match self
+            .record_snapshot(&source, snapshot_name, allow_draft)
+            .await
+        {
+            Ok(image) => Ok(image),
+            Err(error) => {
+                let _ = self.backend.destroy_snapshot(&source.name, snapshot_name);
+                Err(error).context("failed to persist snapshot metadata")
+            }
+        }
+    }
+
+    async fn record_snapshot(
+        &self,
+        source: &Image,
+        snapshot_name: &str,
+        allow_draft: bool,
+    ) -> Result<Image> {
         let image = Image {
             id: Uuid::new_v4().to_string(),
 
@@ -1511,13 +1572,55 @@ impl ImageService {
             updated_at: Utc::now(),
         };
 
-        if let Err(error) = self.repository.insert(&image).await {
-            let _ = self.backend.destroy_snapshot(&source.name, snapshot_name);
-
-            return Err(error).context("failed to persist snapshot metadata");
-        }
-
+        self.repository.insert(&image).await?;
         Ok(image)
+    }
+
+    pub(crate) fn ensure_super_checkpoint(&self, dataset: &str, name: &str) -> Result<()> {
+        self.backend.create_snapshot(dataset, name)
+    }
+
+    pub(crate) fn has_super_checkpoint(&self, dataset: &str, name: &str) -> Result<bool> {
+        self.backend.exists(&format!("{dataset}@{name}"))
+    }
+
+    pub(crate) fn remove_super_checkpoint(&self, dataset: &str, name: &str) -> Result<()> {
+        if self.has_super_checkpoint(dataset, name)? {
+            self.backend.destroy_snapshot(dataset, name)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback_super_checkpoint(&self, dataset: &str, name: &str) -> Result<()> {
+        self.backend.rollback_latest_snapshot(dataset, name)
+    }
+
+    /// Retry publication after a successful ZFS rename even if the catalog insert failed.
+    pub(crate) async fn publish_super_checkpoint(
+        &self,
+        image: &Image,
+        checkpoint: &str,
+        name: &str,
+    ) -> Result<()> {
+        let from = format!("{}@{checkpoint}", image.name);
+        let to = format!("{}@{name}", image.name);
+        if self.backend.exists(&from)? {
+            anyhow::ensure!(
+                !self.backend.exists(&to)?,
+                "restore point name is already in use"
+            );
+            self.backend.rename(&from, &to)?;
+        }
+        anyhow::ensure!(self.backend.exists(&to)?, "Super checkpoint is missing");
+        if !self
+            .snapshots(&image.id)
+            .await?
+            .iter()
+            .any(|s| s.name == name)
+        {
+            self.record_snapshot(image, name, false).await?;
+        }
+        Ok(())
     }
 
     /// ZFS promotion moves the internal save snapshot to the published dataset.
@@ -1540,8 +1643,11 @@ impl ImageService {
     }
 
     async fn delete_blocking(&self, id: &str) -> Result<()> {
+        let _guard = self.lock_master_mutations().await;
         let image = self.get(id).await?;
         ensure_public_image(&image)?;
+        self.ensure_not_super_master(image.parent_id.as_deref().unwrap_or(&image.id))
+            .await?;
 
         if image.is_default && self.backend.exists(&image.name)? {
             bail!("cannot delete the default image");
@@ -1712,6 +1818,7 @@ impl ImageService {
     }
 
     async fn import_existing_images_blocking(&self) -> Result<ImportScanResult> {
+        let _guard = self.lock_master_mutations().await;
         use crate::infrastructure::zfs::{ZfsCommand, ZfsDatasetOperations, ZfsSnapshotOperations};
 
         let parent = self.backend.image_parent()?;
@@ -1739,6 +1846,16 @@ impl ImageService {
             // Client disks and other datasets live elsewhere and are not images.
             if !is_volume || !volume.name.starts_with(&format!("{}/", parent)) {
                 continue;
+            }
+
+            if let Some(image) = tracked.iter().find(|image| image.name == volume.name) {
+                if self
+                    .repository
+                    .has_super_master_reservation(&image.id)
+                    .await?
+                {
+                    continue;
+                }
             }
 
             let parent_children = listed

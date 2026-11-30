@@ -350,6 +350,21 @@ pub struct SuperSession {
     pub updated_at: DateTime<Utc>,
 }
 
+impl SuperSession {
+    /// Direct sessions keep a unique working identifier for the iSCSI backstore.
+    /// Their actual backing dataset is the master named in the checkpoint.
+    pub(crate) fn master_checkpoint(&self) -> Option<(&str, &str)> {
+        let (dataset, snapshot) = self.working_origin_snapshot.as_deref()?.rsplit_once('@')?;
+        (snapshot == format!("pre-super-{}", self.id.replace('-', "")))
+            .then_some((dataset, snapshot))
+    }
+
+    pub(crate) fn boot_dataset(&self) -> &str {
+        self.master_checkpoint()
+            .map_or(self.working_clone.as_str(), |(dataset, _)| dataset)
+    }
+}
+
 #[derive(Clone)]
 pub struct SuperSessionRepository {
     pool: SqlitePool,
@@ -370,6 +385,16 @@ type SuperSessionRow = (
     String,
 );
 
+#[derive(Debug, thiserror::Error)]
+#[error("Another client already has an unfinished Super Client session for this image")]
+pub(crate) struct SuperImageReserved;
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Another client boots this master directly. Assign it a snapshot before starting Super Client"
+)]
+pub(crate) struct SuperMasterShared;
+
 impl SuperSessionRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
@@ -379,14 +404,108 @@ impl SuperSessionRepository {
         &self.pool
     }
 
+    /// Reserve the image in the same SQLite write that creates the session.
+    /// Existing overlapping sessions remain recoverable, but block new entries.
     pub async fn insert(&self, session: &SuperSession) -> Result<()> {
-        sqlx::query("INSERT INTO super_sessions (id, client_id, prior_image_id, prior_snapshot, working_origin_snapshot, working_clone, installer_media_id, verification_only, state, resume_state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(&session.id).bind(&session.client_id).bind(&session.prior_image_id).bind(&session.prior_snapshot)
-            .bind(&session.working_origin_snapshot).bind(&session.working_clone).bind(&session.installer_media_id)
-            .bind(i64::from(session.verification_only)).bind(session.state.as_str())
-            .bind(session.resume_state.map(SuperSessionState::as_str))
-            .bind(session.created_at.to_rfc3339()).bind(session.updated_at.to_rfc3339())
-            .execute(&self.pool).await.context("failed to insert Super-session")?;
+        let result = sqlx::query(
+            "INSERT INTO super_sessions
+                (id, client_id, prior_image_id, prior_snapshot, working_origin_snapshot,
+                 working_clone, installer_media_id, verification_only, state, resume_state,
+                 created_at, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+             WHERE ?9 = 'completed' OR (
+                NOT EXISTS (
+                    SELECT 1 FROM super_sessions
+                    WHERE prior_image_id = ?3 AND state != 'completed' AND client_id != ?2
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM clients
+                    WHERE id != ?2 AND lower(trim(mode)) = 'super'
+                      AND master = (SELECT name FROM images WHERE id = ?3)
+                )
+                AND (NOT ?13 OR NOT EXISTS (
+                    SELECT 1 FROM clients
+                    WHERE id != ?2 AND trim(coalesce(snapshot, '')) = ''
+                      AND master = (SELECT name FROM images WHERE id = ?3)
+                ))
+             )",
+        )
+        .bind(&session.id)
+        .bind(&session.client_id)
+        .bind(&session.prior_image_id)
+        .bind(&session.prior_snapshot)
+        .bind(&session.working_origin_snapshot)
+        .bind(&session.working_clone)
+        .bind(&session.installer_media_id)
+        .bind(i64::from(session.verification_only))
+        .bind(session.state.as_str())
+        .bind(session.resume_state.map(SuperSessionState::as_str))
+        .bind(session.created_at.to_rfc3339())
+        .bind(session.updated_at.to_rfc3339())
+        .bind(session.master_checkpoint().is_some())
+        .execute(&self.pool)
+        .await
+        .context("failed to insert Super-session")?;
+        if result.rows_affected() == 0 {
+            if let Some((dataset, _)) = session.master_checkpoint() {
+                self.ensure_exclusive_master(&session.client_id, dataset)
+                    .await?;
+            }
+            return Err(SuperImageReserved.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn ensure_exclusive_master(
+        &self,
+        client_id: &str,
+        dataset: &str,
+    ) -> Result<()> {
+        let shared: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM clients
+             WHERE id != ? AND master = ? AND trim(coalesce(snapshot, '')) = '')",
+        )
+        .bind(client_id)
+        .bind(dataset)
+        .fetch_one(&self.pool)
+        .await?;
+        anyhow::ensure!(!shared, SuperMasterShared);
+        Ok(())
+    }
+
+    pub(crate) async fn begin_checkpoint_save(&self, id: &str, name: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE super_sessions SET state = 'saving', undo_snapshot_name = ?, updated_at = ?
+             WHERE id = ? AND state = 'active'",
+        )
+        .bind(name)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn checkpoint_progress(&self, id: &str) -> Result<(Option<String>, bool)> {
+        Ok(sqlx::query_as(
+            "SELECT undo_snapshot_name, checkpoint_rolled_back FROM super_sessions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn record_checkpoint_rollback(&self, id: &str) -> Result<()> {
+        let result = sqlx::query(
+            "UPDATE super_sessions SET checkpoint_rolled_back = 1 WHERE id = ? AND state = 'discarding'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "Super Client discard state changed"
+        );
         Ok(())
     }
 

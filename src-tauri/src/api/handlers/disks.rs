@@ -72,7 +72,7 @@ pub async fn list_disks(State(_state): State<AppState>) -> Result<Json<Vec<Strin
 
 pub async fn rename_disk(
     Path(name): Path<String>,
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Json(request): Json<RenameDiskRequest>,
 ) -> Result<Json<DatasetOperationResponse>, StatusCode> {
     // Validate that the path parameter matches the request
@@ -80,10 +80,27 @@ pub async fn rename_disk(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    match crate::disks::rename_zfs_dataset(&request.old_name, &request.new_name) {
+    let guard = state.application.images.lock_master_mutations().await;
+    if state
+        .application
+        .images
+        .super_reserves_dataset(&name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let renamed_to = request.new_name.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        crate::disks::rename_zfs_dataset(&request.old_name, &request.new_name)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match result {
         Ok(message) => Ok(Json(DatasetOperationResponse::success(
             &message,
-            Some(&request.new_name),
+            Some(&renamed_to),
         ))),
         Err(e) => Ok(Json(DatasetOperationResponse::error(&e.to_string()))),
     }

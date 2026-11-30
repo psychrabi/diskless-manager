@@ -1,5 +1,6 @@
 use crate::persistence::repositories::client;
 use axum::{
+    body::Bytes,
     extract::{Multipart, Path, State},
     http::StatusCode,
     Extension, Json,
@@ -15,7 +16,7 @@ use crate::{
     application::super_client_service::SuperSessionConflict,
     domain::ClientId,
     persistence::repositories::installer_media::{
-        BootVerification, InstallerMedia, InstallerMediaType,
+        BootVerification, InstallerMedia, InstallerMediaType, SuperImageReserved, SuperMasterShared,
     },
     state::AppState,
     types::Claims,
@@ -45,12 +46,25 @@ fn windows_safety_failure(error: &anyhow::Error) -> bool {
 }
 
 fn safe_error(error: &anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
-    if let Some(conflict) = error.downcast_ref::<SuperSessionConflict>() {
+    let conflict = error
+        .downcast_ref::<SuperSessionConflict>()
+        .map(ToString::to_string)
+        .or_else(|| {
+            error
+                .downcast_ref::<SuperImageReserved>()
+                .map(ToString::to_string)
+        });
+    let conflict = conflict.or_else(|| {
+        error
+            .downcast_ref::<SuperMasterShared>()
+            .map(ToString::to_string)
+    });
+    if let Some(conflict) = conflict {
         return (
             StatusCode::CONFLICT,
             Json(ErrorResponse {
                 status: StatusCode::CONFLICT.as_u16(),
-                error: conflict.to_string(),
+                error: conflict,
             }),
         );
     }
@@ -563,7 +577,7 @@ pub async fn super_status(
             )
         })?;
     let value = if let Some(s) = session {
-        json!({"id":s.id,"client_id":s.client_id,"prior_image_id":s.prior_image_id,"prior_snapshot":s.prior_snapshot,"installer_media_id":s.installer_media_id,"verification_only":s.verification_only,"state":format!("{:?}",s.state).to_lowercase(),"resume_state":s.resume_state.map(|state| state.as_str()),"created_at":s.created_at,"updated_at":s.updated_at})
+        json!({"id":s.id,"client_id":s.client_id,"prior_image_id":s.prior_image_id,"prior_snapshot":s.prior_snapshot,"installer_media_id":s.installer_media_id,"verification_only":s.verification_only,"direct_master":s.master_checkpoint().is_some(),"state":format!("{:?}",s.state).to_lowercase(),"resume_state":s.resume_state.map(|state| state.as_str()),"created_at":s.created_at,"updated_at":s.updated_at})
     } else {
         Value::Null
     };
@@ -588,16 +602,37 @@ pub async fn enter_super(
     admin(&claims)?;
     state.super_client_service().await.enter(&id, req.verification_only, req.confirmed).await.map(|s| Json(json!({"id":s.id,"client_id":s.client_id,"state":format!("{:?}",s.state).to_lowercase(),"verification_only":s.verification_only}))).map_err(|e| safe_error(&e))
 }
+#[derive(Deserialize)]
+struct SaveSuperRequest {
+    undo_snapshot_name: String,
+}
+
 pub async fn save_super(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     admin(&claims)?;
+    // Existing callers send an empty body with the JSON content type.
+    let undo_name = if body.is_empty() {
+        None
+    } else {
+        let request: SaveSuperRequest = serde_json::from_slice(&body).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    status: 400,
+                    error: "Expected an undo_snapshot_name in the request body".into(),
+                }),
+            )
+        })?;
+        Some(request.undo_snapshot_name)
+    };
     state
         .super_client_service()
         .await
-        .save(&id)
+        .save(&id, undo_name)
         .await
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| safe_error(&e))

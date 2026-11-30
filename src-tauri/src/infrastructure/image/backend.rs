@@ -78,6 +78,11 @@ pub trait ImageBackend: Send + Sync {
 
     fn rollback_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()>;
 
+    /// Roll back only if no newer snapshots need to be removed.
+    fn rollback_latest_snapshot(&self, _dataset: &str, _snapshot: &str) -> Result<()> {
+        anyhow::bail!("non-pruning snapshot rollback is unavailable")
+    }
+
     fn resize(&self, name: &str, size_gb: u64) -> Result<()>;
 
     fn import_raw(&self, source: &Path, destination: &str, size_bytes: u64) -> Result<()>;

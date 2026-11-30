@@ -92,8 +92,12 @@ impl ApplicationServices {
         let linux_image_builder = LinuxImageBuilderService::new(images.clone());
         let clients = ClientRepository::new(pool);
         let client_service = ClientService::new(clients.clone());
-        let provisioning =
-            ProvisioningService::new(storage.clone(), clients.clone(), Arc::new(IscDhcpPublisher));
+        let provisioning = ProvisioningService::new(
+            storage.clone(),
+            clients.clone(),
+            images.clone(),
+            Arc::new(IscDhcpPublisher),
+        );
         let nvmeof_boot = NvmeOfBootService::new(clients.clone(), super_sessions.clone());
 
         Self {

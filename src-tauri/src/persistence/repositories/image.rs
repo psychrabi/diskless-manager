@@ -243,6 +243,28 @@ impl ImageRepository {
         Ok(exists != 0)
     }
 
+    pub(crate) async fn has_super_master_reservation(&self, image_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM super_master_reservations WHERE prior_image_id = ?)",
+        )
+        .bind(image_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn super_reserves_dataset(&self, dataset: &str) -> Result<bool> {
+        let dataset = dataset
+            .split_once('@')
+            .map_or(dataset, |(parent, _)| parent);
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM super_master_reservations
+             WHERE dataset = ?1 OR substr(dataset, 1, length(?1) + 1) = ?1 || '/')",
+        )
+        .bind(dataset)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn assigned_client_targets(&self, image_name: &str) -> Result<Vec<String>> {
         Ok(sqlx::query_scalar(
             "SELECT target_iqn FROM clients WHERE master = ? AND target_iqn IS NOT NULL AND target_iqn != ''",
