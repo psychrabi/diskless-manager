@@ -185,9 +185,8 @@ pub async fn read_config_db(pool: &sqlx::SqlitePool) -> anyhow::Result<AppConfig
     let mut config = AppConfig::default();
 
     // Fetch all configuration keys from app_config
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM app_config")
-        .fetch_all(pool)
-        .await?;
+    let rows: Vec<(String, String)> =
+        crate::persistence::repositories::configuration::configuration_rows(pool).await?;
 
     let mut settings_map = serde_json::Map::new();
 

@@ -3,6 +3,8 @@ use crate::infrastructure::pxe::{
     normalize_hardware_ids as normalize_report_ids, DriverInjectionStatus,
     NetworkDriverInjectionPlugin, NetworkDriverPackage,
 };
+use crate::persistence::repositories::client;
+use crate::persistence::repositories::windows_hardware;
 use crate::state::AppState;
 use crate::types::Claims;
 use axum::{
@@ -297,26 +299,21 @@ pub async fn submit_report(
     };
 
     let reported_at = chrono::Utc::now().to_rfc3339();
-    sqlx::query(
-        r#"INSERT INTO windows_driver_reports
-        (client_id, windows_version, architecture, boot_nic_ids, package_ids, peer_address, reported_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(client_id) DO UPDATE SET
-            windows_version = excluded.windows_version,
-            architecture = excluded.architecture,
-            boot_nic_ids = excluded.boot_nic_ids,
-            package_ids = excluded.package_ids,
-            peer_address = excluded.peer_address,
-            reported_at = excluded.reported_at"#,
+    windows_hardware::upsert_driver_report(
+        &state.db_pool,
+        windows_hardware::DriverReport {
+            client_id: client.id.as_ref(),
+            windows_version: report.windows_version.trim(),
+            architecture: report.architecture.trim(),
+            boot_nic_ids: &serde_json::to_string(&boot_nic_ids).unwrap_or_default(),
+            package_ids: &serde_json::to_string(
+                &package_id.clone().into_iter().collect::<Vec<_>>(),
+            )
+            .unwrap_or_default(),
+            peer_address: &peer.ip().to_string(),
+            reported_at: &reported_at,
+        },
     )
-    .bind(client.id.to_string())
-    .bind(report.windows_version.trim())
-    .bind(report.architecture.trim())
-    .bind(serde_json::to_string(&boot_nic_ids).unwrap_or_default())
-    .bind(serde_json::to_string(&package_id.clone().into_iter().collect::<Vec<_>>()).unwrap_or_default())
-    .bind(peer.ip().to_string())
-    .bind(&reported_at)
-    .execute(&state.db_pool)
     .await
     .map_err(|e| internal_message(e.to_string()))?;
 
@@ -405,12 +402,9 @@ async fn resolve_report_client(
     };
 
     let by_target = if let Some(target_iqn) = target_iqn {
-        let client_ids: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM clients WHERE target_iqn = ?")
-                .bind(target_iqn)
-                .fetch_all(&state.db_pool)
-                .await
-                .map_err(|e| internal_message(e.to_string()))?;
+        let client_ids: Vec<String> = client::ids_by_target_iqn(&state.db_pool, target_iqn)
+            .await
+            .map_err(|e| internal_message(e.to_string()))?;
         match client_ids.as_slice() {
             [] => {
                 return Err((

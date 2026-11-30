@@ -1,4 +1,6 @@
 //! Application-only backups. Restoration is applied before opening application state.
+use crate::persistence::repositories::sqlite_maintenance;
+use crate::persistence::repositories::user;
 use crate::{state::AppState, types::Claims};
 use axum::{
     body::Bytes,
@@ -137,10 +139,7 @@ async fn create_bundle(
     let snapshot = tempfile::tempdir()?;
     let db_path = snapshot.path().join("diskless.db");
     // SQLite includes committed WAL transactions in this consistent snapshot.
-    sqlx::query("VACUUM INTO ?")
-        .bind(db_path.to_string_lossy().as_ref())
-        .execute(pool)
-        .await?;
+    sqlite_maintenance::snapshot(pool, db_path.to_string_lossy().as_ref()).await?;
     let mut files = BTreeMap::new();
     files.insert("diskless.db".into(), BASE64.encode(read_bounded(&db_path)?));
     files.insert("jwt-secret".into(), BASE64.encode(secret));
@@ -217,23 +216,24 @@ async fn validate_bundle(
     }
     let pool = open_db(&checked.path().join("diskless.db"), false).await?;
     let result = async {
-        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
-            .fetch_one(&pool)
-            .await?;
+        let integrity: String = sqlite_maintenance::integrity_check(&pool).await?;
         anyhow::ensure!(integrity == "ok", "Backup database failed integrity check");
         // Checks migration checksums and rejects databases from a newer release.
         MIGRATOR.run(&pool).await?;
         // Migration history does not prove that required tables/columns still exist.
-        let reference = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await?;
-        MIGRATOR.run(&reference).await?;
-        let schema = "SELECT t.name, c.name FROM sqlite_schema t JOIN pragma_table_info(t.name) c WHERE t.type = 'table'";
-        let required: Vec<(String, String)> = sqlx::query_as(schema).fetch_all(&reference).await?;
-        reference.close().await;
-        let actual: Vec<(String, String)> = sqlx::query_as(schema).fetch_all(&pool).await?;
-        anyhow::ensure!(required.iter().all(|column| actual.contains(column)), "Backup database is missing required tables or columns");
-        let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-            .fetch_one(&pool)
+        let reference = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
             .await?;
+        MIGRATOR.run(&reference).await?;
+        let required = sqlite_maintenance::schema_columns(&reference).await?;
+        reference.close().await;
+        let actual = sqlite_maintenance::schema_columns(&pool).await?;
+        anyhow::ensure!(
+            required.iter().all(|column| actual.contains(column)),
+            "Backup database is missing required tables or columns"
+        );
+        let admins: i64 = user::count_admins(&pool).await?;
         anyhow::ensure!(admins > 0, "Backup must contain an administrator");
         Ok::<_, anyhow::Error>(())
     }
@@ -303,10 +303,7 @@ async fn try_apply_pending_restore(dir: &Path) -> anyhow::Result<()> {
     // A new random generation prevents tokens from either installation surviving restore.
     let version = (u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into()?)
         & ((1u64 << 62) - 1)) as i64;
-    let result = sqlx::query("UPDATE users SET session_version = ?")
-        .bind(version)
-        .execute(&restored)
-        .await;
+    let result = user::reset_session_versions(&restored, version).await;
     restored.close().await;
     result?;
     save_safety_snapshot(dir, configured.as_deref()).await?;

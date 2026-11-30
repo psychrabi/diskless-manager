@@ -1,3 +1,4 @@
+use crate::persistence::repositories::client;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -117,63 +118,14 @@ pub async fn list_clients(
                 error = %error,
                 "strict client decoding failed; serving legacy client rows"
             );
-            let rows = sqlx::query_scalar::<_, String>(
-                r#"
-                SELECT json_object(
-                    'id', id,
-                    'name', name,
-                    'mac', mac,
-                    'ip', ip,
-                    'master', master,
-                    'enabled', json(CASE WHEN enabled <> 0 THEN 'true' ELSE 'false' END),
-                    'created_at', created_at,
-                    'updated_at', updated_at,
-                    'snapshot', snapshot,
-                    'block_store', block_store,
-                    'target_iqn', target_iqn,
-                    'writeback', writeback,
-                    'last_modified', last_modified,
-                    'block_device', block_device,
-                    'status', status,
-                    'mode', mode,
-                    'pxe_mode', pxe_mode,
-                    'keep_writeback', json(CASE
-                        WHEN keep_writeback IS NULL THEN 'null'
-                        WHEN keep_writeback <> 0 THEN 'true'
-                        ELSE 'false' END),
-                    'use_game_disk', json(CASE
-                        WHEN use_game_disk IS NULL THEN 'null'
-                        WHEN use_game_disk <> 0 THEN 'true'
-                        ELSE 'false' END),
-                    'installer_media_id', installer_media_id,
-                    'chap_enabled', json(CASE
-                        WHEN chap_enabled IS NULL THEN 'null'
-                        WHEN chap_enabled <> 0 THEN 'true'
-                        ELSE 'false' END),
-                    'legacy_super_state', CASE
-                        WHEN EXISTS (SELECT 1 FROM legacy_super_exits e WHERE e.client_id = clients.id) THEN 'recovery_required'
-                        WHEN EXISTS (SELECT 1 FROM super_sessions s WHERE s.client_id = clients.id AND s.state != 'completed') THEN NULL
-                        WHEN clients.mode = 'super' THEN 'legacy'
-                        ELSE NULL END,
-                    'legacy_super_snapshot', (SELECT selected_snapshot FROM legacy_super_exits e WHERE e.client_id = clients.id),
-                    'game_disks', json(COALESCE((
-                        SELECT json_group_array(master_dataset)
-                        FROM client_game_disks
-                        WHERE client_id = clients.id
-                    ), '[]'))
-                )
-                FROM clients
-                ORDER BY name
-                "#,
-            )
-            .fetch_all(&state.db_pool)
-            .await
-            .map_err(|error| {
-                tracing::error!(error = %error, "failed to read raw client rows");
-                ClientApiError {
-                    error: "Failed to load clients".to_string(),
-                }
-            })?;
+            let rows = client::legacy_client_rows(&state.db_pool)
+                .await
+                .map_err(|error| {
+                    tracing::error!(error = %error, "failed to read raw client rows");
+                    ClientApiError {
+                        error: "Failed to load clients".to_string(),
+                    }
+                })?;
             let clients = rows
                 .into_iter()
                 .map(|row| {

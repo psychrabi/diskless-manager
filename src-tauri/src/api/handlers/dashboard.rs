@@ -1,3 +1,4 @@
+use crate::persistence::repositories::{client, image};
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,13 +25,7 @@ pub struct ClientOverviewResponse {
 pub async fn get_default_image(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    // Query the database for the default image
-    match sqlx::query_as::<_, (String, String)>(
-        "SELECT name, path FROM images WHERE is_default = 1 LIMIT 1",
-    )
-    .fetch_optional(&state.db_pool)
-    .await
-    {
+    match image::default_image_location(&state.db_pool).await {
         Ok(Some((name, path))) => {
             // Now get ZFS info for this image
             let output = Command::new("zfs")
@@ -83,21 +78,17 @@ pub async fn get_default_image(
 pub async fn get_client_overview(
     State(state): State<AppState>,
 ) -> Result<Json<ClientOverviewResponse>, StatusCode> {
-    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM clients")
-        .fetch_one(&state.db_pool)
-        .await
-        .unwrap_or((0,));
+    let total = client::count_clients(&state.db_pool).await.unwrap_or(0);
 
-    let online: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM clients WHERE status = 'Online'")
-        .fetch_one(&state.db_pool)
+    let online = client::count_online_clients(&state.db_pool)
         .await
-        .unwrap_or((0,));
+        .unwrap_or(0);
 
-    let offline = total.0 - online.0;
+    let offline = total - online;
 
     Ok(Json(ClientOverviewResponse {
-        total: total.0,
-        online: online.0,
+        total,
+        online,
         offline,
     }))
 }

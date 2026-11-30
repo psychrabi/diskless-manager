@@ -1,3 +1,4 @@
+use crate::persistence::repositories::sqlite_maintenance;
 use axum::{
     body::Body,
     extract::DefaultBodyLimit,
@@ -191,7 +192,7 @@ pub fn create_app(state: AppState) -> Router {
             get(move || {
                 let pool = health_pool.clone();
                 async move {
-                    match sqlx::query("SELECT 1").execute(&pool).await {
+                    match sqlite_maintenance::check_connection(&pool).await {
                         Ok(_) => (StatusCode::OK, "OK").into_response(),
                         Err(_) => (
                             StatusCode::SERVICE_UNAVAILABLE,

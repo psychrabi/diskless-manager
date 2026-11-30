@@ -1,3 +1,4 @@
+use crate::persistence::repositories::configuration;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -419,8 +420,13 @@ pub async fn configure_service(
     if matches!(name.as_str(), "dhcp" | "tftp" | "http" | "samba") {
         let config = super::setup::service_config_snapshot(&name)?;
         let receipt = serde_json::json!({"settings": super::setup::service_settings(&settings, &name), "config": config});
-        sqlx::query("INSERT INTO app_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-            .bind(format!("setup-service-{name}")).bind(receipt.to_string()).execute(&state.db_pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        configuration::upsert_configuration(
+            &state.db_pool,
+            &format!("setup-service-{name}"),
+            &receipt.to_string(),
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
     Ok(Json(format!("Service {} configured successfully", name)))

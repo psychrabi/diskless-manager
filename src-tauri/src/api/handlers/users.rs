@@ -1,5 +1,6 @@
 //! User management API handlers
 use crate::auth::hash_password;
+use crate::persistence::repositories::user;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -12,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     state::AppState,
-    types::{AuthError, Claims, User, UserResponse},
+    types::{AuthError, Claims, UserResponse},
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -78,16 +79,7 @@ pub async fn list_users(
 ) -> Result<Json<Vec<UserResponse>>, (StatusCode, Json<ErrorResponse>)> {
     require_admin(&claims)?;
 
-    let users = sqlx::query_as::<_, User>(
-        r#"
-        SELECT id, username, password_hash, role, session_version
-        FROM users
-        ORDER BY username
-        "#,
-    )
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|e| {
+    let users = user::list(&state.db_pool).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
@@ -116,17 +108,7 @@ pub async fn get_user(
 ) -> Result<Json<UserResponse>, (StatusCode, Json<ErrorResponse>)> {
     require_admin(&claims)?;
 
-    let user = sqlx::query_as::<_, User>(
-        r#"
-        SELECT id, username, password_hash, role, session_version
-        FROM users
-        WHERE id = ?
-        "#,
-    )
-    .bind(&user_id)
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|_| {
+    let user = user::get(&state.db_pool, &user_id).await.map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
@@ -175,19 +157,14 @@ pub async fn create_user(
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
-    sqlx::query(
-        r#"
-        INSERT INTO users (id, username, password_hash, role, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        "#,
+    user::insert(
+        &state.db_pool,
+        &id,
+        &request.username,
+        &password_hash,
+        &request.role,
+        &now,
     )
-    .bind(&id)
-    .bind(&request.username)
-    .bind(&password_hash)
-    .bind(&request.role)
-    .bind(&now)
-    .bind(&now)
-    .execute(&state.db_pool)
     .await
     .map_err(|e| {
         (
@@ -223,17 +200,7 @@ pub async fn update_user(
     require_admin(&claims)?;
 
     // Fetch current user
-    let user = sqlx::query_as::<_, User>(
-        r#"
-        SELECT id, username, password_hash, role, session_version
-        FROM users
-        WHERE id = ?
-        "#,
-    )
-    .bind(&user_id)
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|_| {
+    let user = user::get(&state.db_pool, &user_id).await.map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
@@ -257,27 +224,16 @@ pub async fn update_user(
 
     let now = Utc::now().to_rfc3339();
 
-    sqlx::query(
-        r#"
-        UPDATE users
-        SET username = ?, role = ?, updated_at = ?, session_version = session_version + 1
-        WHERE id = ?
-        "#,
-    )
-    .bind(&username)
-    .bind(&role)
-    .bind(&now)
-    .bind(&user_id)
-    .execute(&state.db_pool)
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to update user: {}", e),
-            }),
-        )
-    })?;
+    user::update(&state.db_pool, &user_id, &username, &role, &now)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("Failed to update user: {}", e),
+                }),
+            )
+        })?;
 
     info!("user updated: {} (role: {})", username, role);
 
@@ -311,26 +267,16 @@ pub async fn update_user_password(
 
     let now = Utc::now().to_rfc3339();
 
-    let result = sqlx::query(
-        r#"
-        UPDATE users
-        SET password_hash = ?, updated_at = ?, session_version = session_version + 1
-        WHERE id = ?
-        "#,
-    )
-    .bind(&password_hash)
-    .bind(&now)
-    .bind(&user_id)
-    .execute(&state.db_pool)
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to update password: {}", e),
-            }),
-        )
-    })?;
+    let result = user::update_password(&state.db_pool, &user_id, &password_hash, &now)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("Failed to update password: {}", e),
+                }),
+            )
+        })?;
 
     if result.rows_affected() == 0 {
         return Err((
@@ -367,17 +313,7 @@ pub async fn delete_user(
     }
 
     // Fetch user to get username for logging
-    let user = sqlx::query_as::<_, User>(
-        r#"
-        SELECT id, username, password_hash, role, session_version
-        FROM users
-        WHERE id = ?
-        "#,
-    )
-    .bind(&user_id)
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|_| {
+    let user = user::get(&state.db_pool, &user_id).await.map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
@@ -386,16 +322,7 @@ pub async fn delete_user(
         )
     })?;
 
-    sqlx::query(
-        r#"
-        DELETE FROM users
-        WHERE id = ?
-        "#,
-    )
-    .bind(&user_id)
-    .execute(&state.db_pool)
-    .await
-    .map_err(|e| {
+    user::delete(&state.db_pool, &user_id).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {

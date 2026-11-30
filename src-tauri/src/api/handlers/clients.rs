@@ -1,3 +1,5 @@
+use crate::persistence::repositories::client;
+use crate::persistence::repositories::image;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -270,18 +272,9 @@ async fn ensure_installation_master_is_exclusive(
     client_id: Option<&str>,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     let assigned_client: Option<String> = if let Some(client_id) = client_id {
-        sqlx::query_scalar(
-            "SELECT name FROM clients WHERE master = ? AND id <> ? ORDER BY name LIMIT 1",
-        )
-        .bind(master)
-        .bind(client_id)
-        .fetch_optional(&state.db_pool)
-        .await
+        client::first_other_client_for_master(&state.db_pool, master, client_id).await
     } else {
-        sqlx::query_scalar("SELECT name FROM clients WHERE master = ? ORDER BY name LIMIT 1")
-            .bind(master)
-            .fetch_optional(&state.db_pool)
-            .await
+        client::first_client_for_master(&state.db_pool, master).await
     }
     .map_err(|error| {
         (
@@ -311,21 +304,17 @@ async fn ensure_public_image_assignment(
     state: &AppState,
     master: &str,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM images WHERE id=? OR name=? LIMIT 1")
-            .bind(master)
-            .bind(master)
-            .fetch_optional(&state.db_pool)
-            .await
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: 500,
-                        error: "Could not validate image assignment".into(),
-                    }),
-                )
-            })?;
+    let status: Option<String> = image::stored_image_status(&state.db_pool, master)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    status: 500,
+                    error: "Could not validate image assignment".into(),
+                }),
+            )
+        })?;
     if status.is_some_and(|value| value != "ready") {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -394,18 +383,7 @@ async fn persist_game_selection(
     client_id: &str,
     selection: &[String],
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    let mut transaction = pool.begin().await.map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: 500,
-                error: error.to_string(),
-            }),
-        )
-    })?;
-    sqlx::query("DELETE FROM client_game_disks WHERE client_id = ?")
-        .bind(client_id)
-        .execute(&mut *transaction)
+    client::replace_game_selection(pool, client_id, selection)
         .await
         .map_err(|error| {
             (
@@ -415,33 +393,7 @@ async fn persist_game_selection(
                     error: error.to_string(),
                 }),
             )
-        })?;
-    for master in selection {
-        sqlx::query("INSERT INTO client_game_disks (client_id, master_dataset) VALUES (?, ?)")
-            .bind(client_id)
-            .bind(master)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: 500,
-                        error: error.to_string(),
-                    }),
-                )
-            })?;
-    }
-    transaction.commit().await.map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: 500,
-                error: error.to_string(),
-            }),
-        )
-    })?;
-    Ok(())
+        })
 }
 
 /// Reconstruct the application-level storage object from the persisted
@@ -498,37 +450,6 @@ pub(super) async fn refresh_dhcp(
     } else {
         info!("DHCP service reloaded successfully after {}", operation);
     }
-}
-
-/// Persist the runtime storage/mode fields of a client.
-///
-/// Used by the Super mode toggle, which switches storage between a shared
-/// master volume and a snapshot clone without going through the generic
-/// client update path.
-async fn persist_client_runtime_state(
-    client: &Client,
-    pool: &sqlx::SqlitePool,
-) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
-    sqlx::query(
-        r#"
-        UPDATE clients
-        SET master = ?, snapshot = ?, block_device = ?, block_store = ?,
-            target_iqn = ?, mode = ?, status = ?, last_modified = ?, updated_at = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(&client.master)
-    .bind(&client.snapshot)
-    .bind(&client.block_device)
-    .bind(&client.block_store)
-    .bind(&client.target_iqn)
-    .bind(&client.mode)
-    .bind(&client.status)
-    .bind(&client.last_modified)
-    .bind(client.updated_at.to_rfc3339())
-    .bind(&client.id)
-    .execute(pool)
-    .await
 }
 
 // ============================================================================
@@ -860,8 +781,17 @@ pub async fn update_client(
     if request.action.as_deref().map_or(true, |action| {
         !matches!(action, "wake" | "reboot" | "shutdown")
     }) {
-        let recovering: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_offline_resets WHERE client_id = ? AND operation IS NOT NULL")
-            .bind(&id).fetch_one(&state.db_pool).await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { status: 500, error: error.to_string() })))?;
+        let recovering: i64 = client::pending_reset_count(&state.db_pool, &id)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        status: 500,
+                        error: error.to_string(),
+                    }),
+                )
+            })?;
         if recovering != 0 {
             return Err((
                 StatusCode::CONFLICT,
@@ -1419,7 +1349,7 @@ async fn toggle_super_mode(
 
     client.last_modified = Some(client.updated_at.format("%Y-%m-%d %H:%M:%S").to_string());
 
-    persist_client_runtime_state(&client, &state.db_pool)
+    client::persist_client_runtime_state(&client, &state.db_pool)
         .await
         .map_err(|e| {
             (
@@ -1702,9 +1632,22 @@ async fn update_client_assignment(
                 }),
             )
         })?;
-        sqlx::query("DELETE FROM client_offline_resets WHERE client_id = ? AND operation IS NULL AND ? <> ?")
-            .bind(&id).bind(client.keep_writeback).bind(existing_client.keep_writeback).execute(&state.db_pool).await
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { status: 500, error: error.to_string() })))?;
+        client::clear_idle_reset_on_policy_change(
+            &state.db_pool,
+            &id,
+            client.keep_writeback,
+            existing_client.keep_writeback,
+        )
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    status: 500,
+                    error: error.to_string(),
+                }),
+            )
+        })?;
         let _ = state.refresh_client_ips().await;
         refresh_dhcp(&state, &settings, "updating client").await;
         return Ok(Json(client));
@@ -2159,11 +2102,7 @@ pub async fn rotate_client_chap(
         .map_err(|error| err(format!("Failed to generate CHAP secret: {}", error)))?;
     creds.username = username.clone();
 
-    sqlx::query("UPDATE clients SET chap_user = ?, chap_secret = ?, chap_enabled = 1 WHERE id = ?")
-        .bind(&creds.username)
-        .bind(&creds.password)
-        .bind(&id)
-        .execute(&state.db_pool)
+    client::enable_chap_credentials(&state.db_pool, &id, &creds.username, &creds.password)
         .await
         .map_err(|error| err(format!("Failed to persist CHAP secret: {}", error)))?;
 
@@ -2224,9 +2163,7 @@ pub async fn request_inventory_boot(
             }),
         ));
     }
-    sqlx::query("UPDATE clients SET inventory_boot_requested = 1 WHERE id = ?")
-        .bind(&id)
-        .execute(&state.db_pool)
+    client::request_inventory_boot(&state.db_pool, &id)
         .await
         .map_err(|error| {
             (

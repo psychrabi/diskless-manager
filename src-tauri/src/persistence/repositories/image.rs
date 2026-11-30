@@ -636,6 +636,195 @@ fn parse_image_datetime(value: &str) -> Result<DateTime<Utc>> {
     anyhow::bail!("invalid stored datetime: {value}")
 }
 
+pub(crate) async fn default_image_location(
+    pool: &SqlitePool,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT name, path FROM images WHERE is_default = 1 LIMIT 1")
+        .fetch_optional(pool)
+        .await
+}
+
+/// Counts public masters, excluding drafts and verification candidates.
+pub(crate) async fn count_available_images(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM images WHERE kind = 'master' AND status NOT IN ('draft', 'verifying')",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+pub(crate) async fn stored_os_type(
+    pool: &SqlitePool,
+    name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT os_type FROM images WHERE name = ? OR id = ? LIMIT 1")
+        .bind(name)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+}
+
+pub(crate) async fn stored_image_status(
+    pool: &SqlitePool,
+    id_or_name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT status FROM images WHERE id=? OR name=? LIMIT 1")
+        .bind(id_or_name)
+        .bind(id_or_name)
+        .fetch_optional(pool)
+        .await
+}
+
+pub(crate) async fn prepared_windows_snapshots(
+    pool: &SqlitePool,
+    image_id: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT image.name, snapshot.name FROM images AS image JOIN images AS snapshot ON snapshot.parent_id = image.id AND snapshot.kind = 'snapshot' AND snapshot.status = 'ready' AND snapshot.name LIKE 'serviced-%' WHERE image.id = ? AND image.status = 'ready' ORDER BY snapshot.created_at DESC LIMIT 2",
+    )
+    .bind(image_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub(crate) async fn candidate_windows_snapshots(
+    pool: &SqlitePool,
+    revision_id: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT image.name, snapshot.name FROM windows_image_driver_revisions AS revision JOIN images AS image ON image.id = revision.revision_image_id JOIN images AS snapshot ON snapshot.parent_id = image.id AND snapshot.kind = 'snapshot' AND snapshot.name LIKE 'serviced-%' AND snapshot.status = 'ready' WHERE revision.id = ? AND revision.status = 'awaiting-test' AND image.status = 'ready' LIMIT 2",
+    )
+    .bind(revision_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub(crate) async fn revision_package_ids(
+    pool: &SqlitePool,
+    revision_id: &str,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT driver_package_ids FROM windows_image_driver_revisions WHERE id = ?")
+        .bind(revision_id)
+        .fetch_one(pool)
+        .await
+}
+
+pub(crate) async fn active_revision_test(
+    pool: &SqlitePool,
+    revision_id: &str,
+) -> Result<Option<(String, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT test_client_id, expected_nic_id, candidate_snapshot FROM windows_revision_boot_tests WHERE revision_id = ? AND status = 'candidate'",
+    )
+    .bind(revision_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub(crate) async fn is_ready_non_snapshot(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM images WHERE id = ? AND status = 'ready' AND kind <> 'snapshot')",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+pub(crate) async fn ssh_settings(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<(String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT username, password IS NOT NULL AS password_configured FROM image_ssh_credentials WHERE image_id = ?",
+    )
+    .bind(id)
+.fetch_optional(pool)
+    .await
+}
+
+pub(crate) async fn delete_ssh_credentials(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+    sqlx::query("DELETE FROM image_ssh_credentials WHERE image_id = ?")
+        .bind(id)
+        .execute(pool)
+        .await
+}
+
+pub(crate) async fn upsert_ssh_credentials(
+    pool: &SqlitePool,
+    id: &str,
+    username: &str,
+    password: Option<&str>,
+    clear_password: bool,
+) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO image_ssh_credentials (image_id, username, password) VALUES (?, ?, ?)
+         ON CONFLICT(image_id) DO UPDATE SET username = excluded.username,
+         password = CASE WHEN ? OR excluded.username <> image_ssh_credentials.username THEN excluded.password
+                         ELSE COALESCE(excluded.password, image_ssh_credentials.password) END",
+    )
+    .bind(id)
+.bind(username)
+.bind(password)
+.bind(clear_password)
+.execute(pool)
+    .await
+}
+
+pub(crate) async fn power_ssh_credentials(
+    pool: &SqlitePool,
+    master: &str,
+    os: &str,
+    include_password: bool,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.username, CASE WHEN ? THEN c.password END
+             FROM image_ssh_credentials c JOIN images i ON c.image_id = i.id
+             WHERE (i.id = ? OR i.name = ?) AND i.os_type = ? AND i.status = 'ready'
+             ORDER BY i.id = ? DESC LIMIT 1",
+    )
+    .bind(include_password)
+    .bind(master)
+    .bind(master)
+    .bind(os)
+    .bind(master)
+    .fetch_optional(pool)
+    .await
+}
+
+pub(crate) async fn revision_boot_tests(
+    pool: &SqlitePool,
+    revision_id: &str,
+) -> Result<Vec<RevisionBootTestRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT id, revision_id, test_client_id, expected_nic_id, candidate_image_id, candidate_snapshot, status,
+        reported_revision, reported_nic_id, result_at, created_at
+        FROM windows_revision_boot_tests WHERE revision_id = ? ORDER BY created_at"#,
+    )
+    .bind(revision_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub(crate) type RevisionBootTestRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
 #[cfg(test)]
 mod delete_missing_storage_tests {
     use super::*;

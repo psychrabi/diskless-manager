@@ -1,4 +1,5 @@
 use crate::api::util::spawn_client_locked;
+use crate::persistence::repositories::client::{self, PendingClientRecovery};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -6,7 +7,6 @@ use axum::{
     Json,
 };
 use serde::Serialize;
-use sqlx::FromRow;
 
 use crate::{
     core::reconciliation::{inspect_storage, repair_client_storage, ReconciliationEntry},
@@ -47,15 +47,11 @@ pub async fn repair_storage_reconciliation(
     Path(id): Path<String>,
 ) -> Result<Json<ReconciliationEntry>, ReconciliationApiError> {
     let _client_guard = state.client_mutations.lock_client(&id).await;
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM client_offline_resets WHERE client_id = ? AND operation IS NOT NULL",
-    )
-    .bind(&id)
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|error| ReconciliationApiError {
-        error: error.to_string(),
-    })?;
+    let pending: i64 = client::pending_reset_count(&state.db_pool, &id)
+        .await
+        .map_err(|error| ReconciliationApiError {
+            error: error.to_string(),
+        })?;
     if pending != 0 {
         return Err(ReconciliationApiError {
             error: "Automatic storage recovery is pending".into(),
@@ -77,16 +73,6 @@ pub async fn repair_storage_reconciliation(
         })
 }
 
-#[derive(Debug, Serialize, FromRow)]
-pub struct PendingClientRecovery {
-    pub client_id: String,
-    pub client_name: String,
-    pub kind: String,
-    pub failures: i64,
-    pub retry_after: i64,
-    pub last_error: Option<String>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct PendingClientRecoveriesResponse {
     pub recoveries: Vec<PendingClientRecovery>,
@@ -103,12 +89,11 @@ pub async fn list_pending_client_recoveries(
 async fn load_pending_client_recoveries(
     pool: &sqlx::SqlitePool,
 ) -> Result<Vec<PendingClientRecovery>, ReconciliationApiError> {
-    sqlx::query_as::<_, PendingClientRecovery>(
-        "SELECT c.id AS client_id, c.name AS client_name, 'storage_recovery' AS kind, r.failures, r.retry_after, r.last_error FROM client_offline_resets r JOIN clients c ON c.id = r.client_id WHERE r.operation IS NOT NULL UNION ALL SELECT c.id AS client_id, c.name AS client_name, 'boot_failure' AS kind, b.failures, 0 AS retry_after, b.last_error FROM client_boot_failures b JOIN clients c ON c.id = b.client_id ORDER BY retry_after, client_name COLLATE NOCASE",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|error| ReconciliationApiError { error: error.to_string() })
+    client::pending_client_recoveries(pool)
+        .await
+        .map_err(|error| ReconciliationApiError {
+            error: error.to_string(),
+        })
 }
 
 /// Retry one interrupted storage recovery after confirming its client is offline.

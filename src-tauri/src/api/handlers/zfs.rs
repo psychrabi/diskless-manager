@@ -1,3 +1,4 @@
+use crate::persistence::repositories::client;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -313,13 +314,7 @@ pub async fn delete_dataset(
                     .map(|clone| clone.client_id),
             );
         }
-        if let Ok(rows) = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT client_id FROM client_game_disks WHERE master_dataset = ?",
-        )
-        .bind(&dataset)
-        .fetch_all(&state.db_pool)
-        .await
-        {
+        if let Ok(rows) = client::game_disk_dependents(&state.db_pool, &dataset).await {
             dependents.extend(rows);
         }
         dependents.sort();
@@ -408,15 +403,12 @@ pub async fn list_game_disks(
             tracing::error!("Failed to list game clones: {}", error);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    let selections: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(
-        "SELECT client_id, master_dataset FROM client_game_disks",
-    )
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|error| {
-        tracing::error!("Failed to list game selections: {}", error);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let selections: Vec<(String, String)> = client::game_selection_rows(&state.db_pool)
+        .await
+        .map_err(|error| {
+            tracing::error!("Failed to list game selections: {}", error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let disks: Vec<serde_json::Value> = masters
         .into_iter()

@@ -1,3 +1,4 @@
+use crate::persistence::repositories::configuration;
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use serde::Serialize;
 use std::path::Path;
@@ -183,8 +184,7 @@ pub async fn complete_setup(
 
 async fn read_setup_status(state: &AppState) -> Result<SetupStatus, StatusCode> {
     let settings = state.settings.read().await.clone();
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM app_config")
-        .fetch_all(&state.db_pool)
+    let rows: Vec<(String, String)> = configuration::configuration_rows(&state.db_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let pool_name = rows

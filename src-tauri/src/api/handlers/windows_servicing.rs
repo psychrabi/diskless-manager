@@ -5,6 +5,10 @@
 //! remains privileged.
 
 use crate::application::installation_service::{CreateInstallation, InstallationService};
+use crate::persistence::repositories::client;
+use crate::persistence::repositories::image;
+use crate::persistence::repositories::installation;
+use crate::persistence::repositories::windows_hardware;
 use crate::persistence::{InstallerMediaRepository, InstallerMediaType, StructuralValidationState};
 use crate::{
     infrastructure::pxe::{
@@ -65,23 +69,16 @@ async fn load_assignment_boot_inventory(
     target_mac: &str,
 ) -> anyhow::Result<Option<(Vec<String>, String)>> {
     let normalized_mac = normalize_mac(target_mac);
-    let report: Option<(String, String)> = sqlx::query_as(
-        "SELECT report.boot_nic_ids, report.architecture FROM windows_driver_reports AS report JOIN clients AS client ON client.id = report.client_id WHERE lower(replace(replace(client.mac, ':', ''), '-', '')) = ? LIMIT 1",
-    )
-    .bind(&normalized_mac)
-    .fetch_optional(pool)
-    .await
-    .context("failed to read verified Windows Boot NIC report")?;
+    let report: Option<(String, String)> =
+        windows_hardware::verified_nic_by_mac(pool, &normalized_mac)
+            .await
+            .context("failed to read verified Windows Boot NIC report")?;
     let record = if let Some(report) = report {
         Some(report)
     } else {
-        sqlx::query_as(
-            "SELECT boot_nic_ids, architecture FROM windows_nic_inventory WHERE lower(replace(replace(mac, ':', ''), '-', '')) = ? LIMIT 1",
-        )
-        .bind(&normalized_mac)
-        .fetch_optional(pool)
-        .await
-        .context("failed to read preboot Boot NIC inventory")?
+        windows_hardware::inventory_nic_by_normalized_mac(pool, &normalized_mac)
+            .await
+            .context("failed to read preboot Boot NIC inventory")?
     };
     record
         .map(|(ids, architecture)| {
@@ -96,12 +93,9 @@ async fn load_assignment_boot_inventory(
 async fn load_managed_driver_inventory(
     pool: &sqlx::SqlitePool,
 ) -> anyhow::Result<Vec<(String, Vec<String>, String)>> {
-    let records: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT inventory.mac, inventory.boot_nic_ids, inventory.architecture FROM windows_nic_inventory AS inventory WHERE NOT EXISTS (SELECT 1 FROM windows_driver_reports AS report JOIN clients AS client ON client.id = report.client_id WHERE lower(replace(replace(client.mac, ':', ''), '-', '')) = lower(replace(replace(inventory.mac, ':', ''), '-', ''))) UNION ALL SELECT client.mac, report.boot_nic_ids, report.architecture FROM windows_driver_reports AS report JOIN clients AS client ON client.id = report.client_id ORDER BY 1",
-    )
-    .fetch_all(pool)
-    .await
-    .context("failed to read Windows client NIC inventory")?;
+    let records: Vec<(String, String, String)> = windows_hardware::effective_nic_inventory(pool)
+        .await
+        .context("failed to read Windows client NIC inventory")?;
     records
         .into_iter()
         .map(|(mac, ids, architecture)| {
@@ -589,12 +583,7 @@ pub async fn prepare_windows_assignment(
         // the driver needed to reach the boot disk.
         if strategy == WindowsDriverInstallStrategy::NexbootBootTime {
             let normalized = normalize_mac(&target_mac);
-            let client: Option<(String, Option<String>)> = sqlx::query_as(
-                "SELECT id, installer_media_id FROM clients WHERE replace(replace(lower(mac),':',''),'-','') = ?",
-            )
-            .bind(&normalized)
-            .fetch_optional(&state.db_pool)
-            .await
+            let client: Option<(String, Option<String>)> = client::id_and_media_by_normalized_mac(&state.db_pool, &normalized).await
             .context("failed to load the client for automatic Boot NIC adaptation")?;
             let Some((client_id, client_media)) = client else {
                 anyhow::bail!(
@@ -654,12 +643,7 @@ pub async fn prepare_windows_assignment(
             let session = match session_result {
                 Ok(session) => session,
                 Err(error) => {
-                    match sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT 1 FROM installation_sessions WHERE instr(config_json, ?) > 0)",
-                    )
-                    .bind(&revision.id)
-                    .fetch_one(&state.db_pool)
-                    .await
+                    match installation::has_revision_in_configuration(&state.db_pool, &revision.id).await
                     {
                         Ok(false) => {
                             if let Err(mark_error) = crate::application::windows_servicing::fail_managed_revision(&state.db_pool, &revision.id).await {
@@ -761,13 +745,9 @@ async fn reusable_revision_snapshot(
     pool: &sqlx::SqlitePool,
     revision_image_id: &str,
 ) -> anyhow::Result<(String, String)> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT image.name, snapshot.name FROM images AS image JOIN images AS snapshot ON snapshot.parent_id = image.id AND snapshot.kind = 'snapshot' AND snapshot.status = 'ready' AND snapshot.name LIKE 'serviced-%' WHERE image.id = ? AND image.status = 'ready' ORDER BY snapshot.created_at DESC LIMIT 2",
-    )
-    .bind(revision_image_id)
-    .fetch_all(pool)
-    .await
-    .context("failed to read prepared Windows revision snapshot")?;
+    let rows: Vec<(String, String)> = image::prepared_windows_snapshots(pool, revision_image_id)
+        .await
+        .context("failed to read prepared Windows revision snapshot")?;
     anyhow::ensure!(
         rows.len() == 1,
         "prepared Windows revision must have one ready servicing snapshot"
@@ -790,13 +770,10 @@ pub async fn start_boot_test(
         .client_mutations
         .lock_client_and_resource(&request.test_client_id, WINDOWS_IMAGE_WORKFLOW_RESOURCE)
         .await;
-    let candidates: Vec<(String, String)> = sqlx::query_as(
-        "SELECT image.name, snapshot.name FROM windows_image_driver_revisions AS revision JOIN images AS image ON image.id = revision.revision_image_id JOIN images AS snapshot ON snapshot.parent_id = image.id AND snapshot.kind = 'snapshot' AND snapshot.name LIKE 'serviced-%' AND snapshot.status = 'ready' WHERE revision.id = ? AND revision.status = 'awaiting-test' AND image.status = 'ready' LIMIT 2",
-    )
-    .bind(&request.revision_id)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|error| internal_message(error.to_string()))?;
+    let candidates: Vec<(String, String)> =
+        image::candidate_windows_snapshots(&state.db_pool, &request.revision_id)
+            .await
+            .map_err(|error| internal_message(error.to_string()))?;
     let Some((candidate_master, serviced_snapshot)) = candidates.first() else {
         return Err(operation_error(anyhow::anyhow!(
             "candidate revision has no ready servicing snapshot"
@@ -823,9 +800,7 @@ pub async fn start_boot_test(
         )));
     }
     let inventory: Option<(String,)> =
-        sqlx::query_as("SELECT boot_nic_ids FROM windows_nic_inventory WHERE mac = ?")
-            .bind(client.mac.as_str())
-            .fetch_optional(&state.db_pool)
+        windows_hardware::inventory_boot_nics(&state.db_pool, client.mac.as_str())
             .await
             .map_err(|error| internal_message(error.to_string()))?;
     let boot_nic_ids: Vec<String> = inventory
@@ -844,13 +819,10 @@ pub async fn start_boot_test(
             "expected Boot NIC must match the designated client's inventory"
         )));
     }
-    let package_ids_json: String = sqlx::query_scalar(
-        "SELECT driver_package_ids FROM windows_image_driver_revisions WHERE id = ?",
-    )
-    .bind(&request.revision_id)
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|error| internal_message(error.to_string()))?;
+    let package_ids_json: String =
+        image::revision_package_ids(&state.db_pool, &request.revision_id)
+            .await
+            .map_err(|error| internal_message(error.to_string()))?;
     let package_ids: Vec<String> = serde_json::from_str(&package_ids_json)
         .map_err(|error| internal_message(format!("candidate package list is invalid: {error}")))?;
     let root = state.settings.read().await.http.root_dir.clone();
@@ -876,13 +848,10 @@ pub async fn start_boot_test(
             "candidate revision has no driver package matching the expected Boot NIC"
         )));
     }
-    let active_test: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT test_client_id, expected_nic_id, candidate_snapshot FROM windows_revision_boot_tests WHERE revision_id = ? AND status = 'candidate'",
-    )
-    .bind(&request.revision_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|error| internal_message(error.to_string()))?;
+    let active_test: Option<(String, String, String)> =
+        image::active_revision_test(&state.db_pool, &request.revision_id)
+            .await
+            .map_err(|error| internal_message(error.to_string()))?;
     if active_test
         .as_ref()
         .is_some_and(|(test_client_id, nic_id, snapshot)| {
@@ -972,37 +941,16 @@ pub async fn list_boot_tests(
     (StatusCode, Json<WindowsServicingError>),
 > {
     require_admin(&claims)?;
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-        ),
-    >(
-        r#"SELECT id, revision_id, test_client_id, expected_nic_id, candidate_image_id, candidate_snapshot, status,
-        reported_revision, reported_nic_id, result_at, created_at
-        FROM windows_revision_boot_tests WHERE revision_id = ? ORDER BY created_at"#,
-    )
-    .bind(&query.revision_id)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(WindowsServicingError {
-                error: format!("failed to list boot tests: {error}"),
-            }),
-        )
-    })?;
+    let rows = image::revision_boot_tests(&state.db_pool, &query.revision_id)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WindowsServicingError {
+                    error: format!("failed to list boot tests: {error}"),
+                }),
+            )
+        })?;
     let mut tests = Vec::with_capacity(rows.len());
     for (
         id,

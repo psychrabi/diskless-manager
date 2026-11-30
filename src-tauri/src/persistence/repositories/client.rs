@@ -383,11 +383,7 @@ impl ClientRepository {
     pub async fn all_game_selections(
         &self,
     ) -> Result<std::collections::HashMap<String, Vec<String>>> {
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT client_id, master_dataset FROM client_game_disks",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = game_selection_rows(&self.pool).await?;
         let mut selections = std::collections::HashMap::new();
         for (client_id, master) in rows {
             selections
@@ -429,20 +425,7 @@ impl ClientRepository {
 
     /// Replace a client's stored game master selection wholesale.
     pub async fn set_game_selection(&self, id: &ClientId, masters: &[String]) -> Result<()> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("DELETE FROM client_game_disks WHERE client_id = ?")
-            .bind(id.as_str())
-            .execute(&mut *transaction)
-            .await?;
-        for master in masters {
-            sqlx::query("INSERT INTO client_game_disks (client_id, master_dataset) VALUES (?, ?)")
-                .bind(id.as_str())
-                .bind(master)
-                .execute(&mut *transaction)
-                .await?;
-        }
-        transaction.commit().await?;
-        Ok(())
+        Ok(replace_game_selection(&self.pool, id.as_str(), masters).await?)
     }
 
     pub async fn update(&self, client: &Client) -> Result<()> {
@@ -683,10 +666,337 @@ fn parse_pxe_mode(value: Option<&str>) -> PxeMode {
     }
 }
 
+pub(crate) async fn count_clients(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM clients")
+        .fetch_one(pool)
+        .await
+}
+
+pub(crate) async fn count_online_clients(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE status = 'Online'")
+        .fetch_one(pool)
+        .await
+}
+
+/// Counts reset records that still carry a storage operation requiring recovery.
+pub(crate) async fn pending_reset_count(
+    pool: &SqlitePool,
+    client_id: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM client_offline_resets WHERE client_id = ? AND operation IS NOT NULL",
+    )
+    .bind(client_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Discards idle reset tracking after a writeback policy change.
+pub(crate) async fn clear_idle_reset_on_policy_change(
+    pool: &SqlitePool,
+    client_id: &str,
+    keep_writeback: Option<bool>,
+    previous_keep_writeback: Option<bool>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM client_offline_resets WHERE client_id = ? AND operation IS NULL AND ? <> ?",
+    )
+    .bind(client_id)
+    .bind(keep_writeback)
+    .bind(previous_keep_writeback)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn enable_chap_credentials(
+    pool: &SqlitePool,
+    client_id: &str,
+    username: &str,
+    password: &str,
+) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+    sqlx::query("UPDATE clients SET chap_user = ?, chap_secret = ?, chap_enabled = 1 WHERE id = ?")
+        .bind(username)
+        .bind(password)
+        .bind(client_id)
+        .execute(pool)
+        .await
+}
+
+pub(crate) async fn request_inventory_boot(
+    pool: &SqlitePool,
+    client_id: &str,
+) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+    sqlx::query("UPDATE clients SET inventory_boot_requested = 1 WHERE id = ?")
+        .bind(client_id)
+        .execute(pool)
+        .await
+}
+
+pub(crate) async fn legacy_client_rows(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+                r#"
+                SELECT json_object(
+                    'id', id,
+                    'name', name,
+                    'mac', mac,
+                    'ip', ip,
+                    'master', master,
+                    'enabled', json(CASE WHEN enabled <> 0 THEN 'true' ELSE 'false' END),
+                    'created_at', created_at,
+                    'updated_at', updated_at,
+                    'snapshot', snapshot,
+                    'block_store', block_store,
+                    'target_iqn', target_iqn,
+                    'writeback', writeback,
+                    'last_modified', last_modified,
+                    'block_device', block_device,
+                    'status', status,
+                    'mode', mode,
+                    'pxe_mode', pxe_mode,
+                    'keep_writeback', json(CASE
+                        WHEN keep_writeback IS NULL THEN 'null'
+                        WHEN keep_writeback <> 0 THEN 'true'
+                        ELSE 'false' END),
+                    'use_game_disk', json(CASE
+                        WHEN use_game_disk IS NULL THEN 'null'
+                        WHEN use_game_disk <> 0 THEN 'true'
+                        ELSE 'false' END),
+                    'installer_media_id', installer_media_id,
+                    'chap_enabled', json(CASE
+                        WHEN chap_enabled IS NULL THEN 'null'
+                        WHEN chap_enabled <> 0 THEN 'true'
+                        ELSE 'false' END),
+                    'legacy_super_state', CASE
+                        WHEN EXISTS (SELECT 1 FROM legacy_super_exits e WHERE e.client_id = clients.id) THEN 'recovery_required'
+                        WHEN EXISTS (SELECT 1 FROM super_sessions s WHERE s.client_id = clients.id AND s.state != 'completed') THEN NULL
+                        WHEN clients.mode = 'super' THEN 'legacy'
+                        ELSE NULL END,
+                    'legacy_super_snapshot', (SELECT selected_snapshot FROM legacy_super_exits e WHERE e.client_id = clients.id),
+                    'game_disks', json(COALESCE((
+                        SELECT json_group_array(master_dataset)
+                        FROM client_game_disks
+                        WHERE client_id = clients.id
+                    ), '[]'))
+                )
+                FROM clients
+                ORDER BY name
+                "#,
+            )
+            .fetch_all(pool)
+            .await
+}
+
+pub(crate) async fn stored_mode_and_master(
+    pool: &SqlitePool,
+    client_id: &str,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT mode, master FROM clients WHERE id = ?")
+        .bind(client_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub(crate) async fn ids_by_target_iqn(
+    pool: &SqlitePool,
+    target_iqn: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM clients WHERE target_iqn = ?")
+        .bind(target_iqn)
+        .fetch_all(pool)
+        .await
+}
+
+pub(crate) async fn game_disk_dependents(
+    pool: &SqlitePool,
+    dataset: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT DISTINCT client_id FROM client_game_disks WHERE master_dataset = ?")
+        .bind(dataset)
+        .fetch_all(pool)
+        .await
+}
+
+pub(crate) async fn game_selection_rows(
+    pool: &SqlitePool,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT client_id, master_dataset FROM client_game_disks")
+        .fetch_all(pool)
+        .await
+}
+
+pub(crate) async fn id_and_ip_by_mac(
+    pool: &SqlitePool,
+    mac: &str,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, ip FROM clients WHERE mac = ?")
+        .bind(mac)
+        .fetch_optional(pool)
+        .await
+}
+
+pub(crate) async fn consume_inventory_boot(
+    pool: &SqlitePool,
+    mac: &str,
+) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+    sqlx::query("UPDATE clients SET inventory_boot_requested = 0 WHERE mac = ? AND inventory_boot_requested = 1")
+        .bind(mac)
+        .execute(pool)
+        .await
+}
+
+pub(crate) async fn id_and_media_by_normalized_mac(
+    pool: &SqlitePool,
+    mac: &str,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+                "SELECT id, installer_media_id FROM clients WHERE replace(replace(lower(mac),':',''),'-','') = ?",
+            )
+            .bind(mac)
+            .fetch_optional(pool)
+            .await
+}
+
+/// Persist the runtime storage/mode fields of a client.
+///
+/// Used by the Super mode toggle, which switches storage between a shared
+/// master volume and a snapshot clone without going through the generic
+/// client update path.
+pub(crate) async fn persist_client_runtime_state(
+    client: &crate::core::client::Client,
+    pool: &sqlx::SqlitePool,
+) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE clients
+        SET master = ?, snapshot = ?, block_device = ?, block_store = ?,
+            target_iqn = ?, mode = ?, status = ?, last_modified = ?, updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(&client.master)
+    .bind(&client.snapshot)
+    .bind(&client.block_device)
+    .bind(&client.block_store)
+    .bind(&client.target_iqn)
+    .bind(&client.mode)
+    .bind(&client.status)
+    .bind(&client.last_modified)
+    .bind(client.updated_at.to_rfc3339())
+    .bind(&client.id)
+    .execute(pool)
+    .await
+}
+
+pub(crate) async fn first_other_client_for_master(
+    pool: &SqlitePool,
+    master: &str,
+    client_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM clients WHERE master = ? AND id <> ? ORDER BY name LIMIT 1",
+    )
+    .bind(master)
+    .bind(client_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub(crate) async fn first_client_for_master(
+    pool: &SqlitePool,
+    master: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM clients WHERE master = ? ORDER BY name LIMIT 1")
+        .bind(master)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Replaces the entire selection in one transaction.
+pub(crate) async fn replace_game_selection(
+    pool: &SqlitePool,
+    client_id: &str,
+    masters: &[String],
+) -> Result<(), sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("DELETE FROM client_game_disks WHERE client_id = ?")
+        .bind(client_id)
+        .execute(&mut *transaction)
+        .await?;
+    for master in masters {
+        sqlx::query("INSERT INTO client_game_disks (client_id, master_dataset) VALUES (?, ?)")
+            .bind(client_id)
+            .bind(master)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub struct PendingClientRecovery {
+    pub client_id: String,
+    pub client_name: String,
+    pub kind: String,
+    pub failures: i64,
+    pub retry_after: i64,
+    pub last_error: Option<String>,
+}
+
+pub(crate) async fn pending_client_recoveries(
+    pool: &SqlitePool,
+) -> Result<Vec<PendingClientRecovery>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.id AS client_id, c.name AS client_name, 'storage_recovery' AS kind, r.failures, r.retry_after, r.last_error FROM client_offline_resets r JOIN clients c ON c.id = r.client_id WHERE r.operation IS NOT NULL UNION ALL SELECT c.id AS client_id, c.name AS client_name, 'boot_failure' AS kind, b.failures, 0 AS retry_after, b.last_error FROM client_boot_failures b JOIN clients c ON c.id = b.client_id ORDER BY retry_after, client_name COLLATE NOCASE",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub(crate) async fn enabled_client_metrics_rows(
+    pool: &SqlitePool,
+) -> Result<Vec<(String, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT CAST(name AS TEXT), CAST(ip AS TEXT),
+            CASE WHEN typeof(target_iqn) = 'text' THEN target_iqn END
+        FROM clients
+        WHERE CAST(enabled AS INTEGER) = 1
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::{CreateClient, PxeMode};
+
+    #[tokio::test]
+    async fn failed_game_selection_replacement_preserves_previous_selection() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE client_game_disks (client_id TEXT, master_dataset TEXT, PRIMARY KEY (client_id, master_dataset))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        replace_game_selection(&pool, "client", &["original".into()])
+            .await
+            .unwrap();
+        assert!(
+            replace_game_selection(&pool, "client", &["duplicate".into(), "duplicate".into()])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            game_selection_rows(&pool).await.unwrap(),
+            vec![("client".into(), "original".into())]
+        );
+    }
 
     #[tokio::test]
     async fn listing_preserves_lookup_decoding_and_order() {

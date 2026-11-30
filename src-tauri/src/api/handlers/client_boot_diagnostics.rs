@@ -5,6 +5,7 @@
 //! script, storage or session state: the Phase 6 gateway experiment is opt-in
 //! lab work and deliberately has no production toggle.
 
+use crate::persistence::repositories::windows_hardware;
 use axum::{
     extract::{Extension, Path, State},
     http::StatusCode,
@@ -118,12 +119,8 @@ async fn load_inventory(
         }));
     }
 
-    let report: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT boot_nic_ids, architecture, reported_at FROM windows_driver_reports WHERE client_id = ?",
-    )
-    .bind(client.id.as_str())
-    .fetch_optional(pool)
-    .await?;
+    let report: Option<(String, String, String)> =
+        windows_hardware::driver_report_details(pool, client.id.as_str()).await?;
     if let Some((ids, architecture, reported_at)) = report {
         let boot_nic_ids = parse_ids(&ids);
         if !boot_nic_ids.is_empty() {
@@ -137,12 +134,8 @@ async fn load_inventory(
         }
     }
 
-    let inventory: Option<(String, String, String, String)> = sqlx::query_as(
-        "SELECT boot_nic_ids, architecture, firmware, observed_at FROM windows_nic_inventory WHERE lower(replace(replace(mac, ':', ''), '-', '')) = ? LIMIT 1",
-    )
-    .bind(normalize_mac(&client.mac.to_string()))
-    .fetch_optional(pool)
-    .await?;
+    let inventory: Option<(String, String, String, String)> =
+        windows_hardware::inventory_details(pool, &normalize_mac(&client.mac.to_string())).await?;
     Ok(
         inventory.and_then(|(ids, architecture, firmware, observed_at)| {
             let boot_nic_ids = parse_ids(&ids);

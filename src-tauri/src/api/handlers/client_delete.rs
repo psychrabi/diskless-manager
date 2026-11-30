@@ -1,3 +1,4 @@
+use crate::persistence::repositories::client;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -22,13 +23,9 @@ pub async fn delete_client(
         return Err(StatusCode::CONFLICT);
     }
 
-    let recovering: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM client_offline_resets WHERE client_id = ? AND operation IS NOT NULL",
-    )
-    .bind(&id)
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let recovering: i64 = client::pending_reset_count(&state.db_pool, &id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if recovering != 0 {
         return Err(StatusCode::CONFLICT);
     }

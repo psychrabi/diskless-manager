@@ -1,4 +1,6 @@
 use crate::api::util::spawn_client_locked;
+use crate::persistence::repositories::client;
+use crate::persistence::repositories::windows_hardware;
 use axum::{
     extract::{ConnectInfo, Path, State},
     http::{header, StatusCode},
@@ -518,11 +520,7 @@ async fn submit_inventory(
             )
         }
     };
-    let client =
-        sqlx::query_as::<_, (String, Option<String>)>("SELECT id, ip FROM clients WHERE mac = ?")
-            .bind(parsed.as_str())
-            .fetch_optional(&state.db_pool)
-            .await;
+    let client = client::id_and_ip_by_mac(&state.db_pool, parsed.as_str()).await;
     let client_id = match client {
         Ok(Some((client_id, Some(client_ip)))) if peer_matches_client_ip(&client_ip, peer.ip()) => {
             client_id
@@ -544,30 +542,20 @@ async fn submit_inventory(
         }
     };
     let observed_at = chrono::Utc::now().to_rfc3339();
-    let stored = sqlx::query(
-        r#"INSERT INTO windows_nic_inventory
-        (mac, client_id, boot_nic_ids, secondary_ids, architecture, firmware, subvendor_id, subdevice_id, observed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(mac) DO UPDATE SET
-            client_id = excluded.client_id,
-            boot_nic_ids = excluded.boot_nic_ids,
-            secondary_ids = excluded.secondary_ids,
-            architecture = excluded.architecture,
-            firmware = excluded.firmware,
-            subvendor_id = excluded.subvendor_id,
-            subdevice_id = excluded.subdevice_id,
-            observed_at = excluded.observed_at"#,
+    let stored = windows_hardware::upsert_nic_inventory(
+        &state.db_pool,
+        windows_hardware::NicInventory {
+            mac: parsed.as_str(),
+            client_id: &client_id,
+            boot_nic_ids: &serde_json::to_string(&validated.boot_nic_ids).unwrap_or_default(),
+            secondary_ids: &serde_json::to_string(&validated.secondary_ids).unwrap_or_default(),
+            architecture: &validated.architecture,
+            firmware: &validated.firmware.to_string(),
+            subvendor_id: validated.subvendor_id.as_deref().unwrap_or_default(),
+            subdevice_id: validated.subdevice_id.as_deref().unwrap_or_default(),
+            observed_at: &observed_at,
+        },
     )
-    .bind(parsed.as_str())
-    .bind(&client_id)
-    .bind(serde_json::to_string(&validated.boot_nic_ids).unwrap_or_default())
-    .bind(serde_json::to_string(&validated.secondary_ids).unwrap_or_default())
-    .bind(&validated.architecture)
-    .bind(validated.firmware.to_string())
-    .bind(validated.subvendor_id.as_deref().unwrap_or_default())
-    .bind(validated.subdevice_id.as_deref().unwrap_or_default())
-    .bind(&observed_at)
-    .execute(&state.db_pool)
     .await;
     if let Err(error) = stored {
         error!("failed to store NIC inventory: {error:#}");
@@ -623,9 +611,7 @@ fn peer_matches_client_ip(client_ip: &str, peer: std::net::IpAddr) -> bool {
 /// Consume the one-shot request before sending the client to WinPE. If it never
 /// uploads inventory or fails to boot, its next request returns to normal PXE.
 async fn consume_inventory_boot_request(state: &AppState, mac: &MacAddress) -> bool {
-    sqlx::query("UPDATE clients SET inventory_boot_requested = 0 WHERE mac = ? AND inventory_boot_requested = 1")
-        .bind(mac.as_str())
-        .execute(&state.db_pool)
+    client::consume_inventory_boot(&state.db_pool, mac.as_str())
         .await
         .ok()
         .is_some_and(|result| result.rows_affected() == 1)

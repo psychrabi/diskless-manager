@@ -1,6 +1,7 @@
 use crate::application::image_service::ImageService;
 use crate::core::image::{Image, ImageKind};
 use crate::persistence::repositories::image::ImageRepository;
+use crate::persistence::repositories::installation;
 use crate::state::AppState;
 
 use axum::{
@@ -26,12 +27,8 @@ fn image_api_error(status: StatusCode, message: impl Into<String>) -> ImageApiEr
 }
 
 async fn image_reserved(state: &AppState, image_id: &str) -> anyhow::Result<bool> {
-    let reserved: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM installation_sessions WHERE closed_at IS NULL AND ? IN (draft_image_id,verification_image_id,published_image_id))",
-    )
-    .bind(image_id)
-    .fetch_one(&state.db_pool)
-    .await?;
+    let reserved: i64 =
+        installation::active_session_reserves_image(&state.db_pool, image_id).await?;
     Ok(reserved != 0)
 }
 

@@ -426,6 +426,30 @@ impl InstallationRepository {
     }
 }
 
+pub(crate) async fn active_session_reserves_image(
+    pool: &SqlitePool,
+    image_id: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM installation_sessions WHERE closed_at IS NULL AND ? IN (draft_image_id,verification_image_id,published_image_id))",
+    )
+    .bind(image_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub(crate) async fn has_revision_in_configuration(
+    pool: &SqlitePool,
+    revision_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM installation_sessions WHERE instr(config_json, ?) > 0)",
+    )
+    .bind(revision_id)
+    .fetch_one(pool)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

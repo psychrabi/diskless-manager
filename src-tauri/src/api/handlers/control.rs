@@ -1,3 +1,5 @@
+use crate::persistence::repositories::image;
+use crate::persistence::repositories::scheduled_operation;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -404,13 +406,9 @@ mod linux_control_tests {
 
 pub(super) async fn resolve_master_os(pool: &SqlitePool, master: &str) -> Result<String, String> {
     let name = master.split('@').next().unwrap_or(master);
-    let metadata: Option<String> =
-        sqlx::query_scalar("SELECT os_type FROM images WHERE name = ? OR id = ? LIMIT 1")
-            .bind(name)
-            .bind(name)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| format!("Failed to read image OS: {e}"))?;
+    let metadata: Option<String> = image::stored_os_type(pool, name)
+        .await
+        .map_err(|e| format!("Failed to read image OS: {e}"))?;
     if let Some(os) = metadata {
         return os
             .parse::<crate::core::image::OsType>()
@@ -610,18 +608,12 @@ async fn resolve_power_credentials(
     let saved: Option<(String, Option<String>)> =
         if claims.is_admin() && (os == "linux" || delay_minutes.unwrap_or_default() == 0) {
             let master = client.master.split('@').next().unwrap_or(&client.master);
-            sqlx::query_as(
-                "SELECT c.username, CASE WHEN ? THEN c.password END
-             FROM image_ssh_credentials c JOIN images i ON c.image_id = i.id
-             WHERE (i.id = ? OR i.name = ?) AND i.os_type = ? AND i.status = 'ready'
-             ORDER BY i.id = ? DESC LIMIT 1",
+            image::power_ssh_credentials(
+                pool,
+                master,
+                os,
+                delay_minutes.unwrap_or_default() == 0 && requested_password.is_none(),
             )
-            .bind(delay_minutes.unwrap_or_default() == 0 && requested_password.is_none())
-            .bind(master)
-            .bind(master)
-            .bind(os)
-            .bind(master)
-            .fetch_optional(pool)
             .await
             .map_err(|_| {
                 power_credentials_error(
@@ -791,13 +783,7 @@ async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_se
     tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
 
     // Bail out if the operation was cancelled while we were waiting.
-    let pending = match sqlx::query_scalar::<_, Option<String>>(
-        "SELECT result FROM scheduled_operations WHERE id = ?",
-    )
-    .bind(&op.operation_id)
-    .fetch_optional(&pool)
-    .await
-    {
+    let pending = match scheduled_operation::pending_result(&pool, &op.operation_id).await {
         Ok(Some(result)) => {
             let result = result.unwrap_or_default();
             result.is_empty() || result == "pending"
@@ -862,11 +848,8 @@ async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_se
     } else {
         format!("failed: {}", message)
     };
-    if let Err(e) = sqlx::query("UPDATE scheduled_operations SET result = ? WHERE id = ?")
-        .bind(&result_column)
-        .bind(&op.operation_id)
-        .execute(&pool)
-        .await
+    if let Err(e) =
+        scheduled_operation::update_result(&pool, &op.operation_id, &result_column).await
     {
         error!(
             "Failed to update scheduled operation {}: {}",
@@ -1069,16 +1052,17 @@ pub async fn shutdown_client(
             let scheduled_time = now + chrono::Duration::minutes(i64::from(delay_minutes));
             let op_mode = if force { "force" } else { "graceful" };
 
-            sqlx::query(
-                "INSERT INTO scheduled_operations (id, client_id, operation_type, operation_mode, scheduled_time, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            scheduled_operation::insert(
+                &state.db_pool,
+                scheduled_operation::NewScheduledOperation {
+                    id: &operation_id,
+                    client_id: &client.id,
+                    operation_type: "shutdown",
+                    mode: op_mode,
+                    scheduled_time: &scheduled_time.to_rfc3339(),
+                    created_at: &now.to_rfc3339(),
+                },
             )
-            .bind(&operation_id)
-            .bind(&client.id)
-            .bind("shutdown")
-            .bind(op_mode)
-            .bind(scheduled_time.to_rfc3339())
-            .bind(now.to_rfc3339())
-            .execute(&state.db_pool)
             .await
             .map_err(|e| {
                 error!(
@@ -1265,16 +1249,17 @@ pub async fn reboot_client(
             let scheduled_time = now + chrono::Duration::minutes(i64::from(delay_minutes));
             let op_mode = if force { "force" } else { "graceful" };
 
-            sqlx::query(
-                "INSERT INTO scheduled_operations (id, client_id, operation_type, operation_mode, scheduled_time, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            scheduled_operation::insert(
+                &state.db_pool,
+                scheduled_operation::NewScheduledOperation {
+                    id: &operation_id,
+                    client_id: &client.id,
+                    operation_type: "reboot",
+                    mode: op_mode,
+                    scheduled_time: &scheduled_time.to_rfc3339(),
+                    created_at: &now.to_rfc3339(),
+                },
             )
-            .bind(&operation_id)
-            .bind(&client.id)
-            .bind("reboot")
-            .bind(op_mode)
-            .bind(scheduled_time.to_rfc3339())
-            .bind(now.to_rfc3339())
-            .execute(&state.db_pool)
             .await
             .map_err(|e| {
                 error!(
@@ -2045,26 +2030,22 @@ pub async fn cancel_operation(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let existing = sqlx::query_as::<_, (Option<String>,)>(
-        "SELECT result FROM scheduled_operations WHERE id = ? LIMIT 1",
-    )
-    .bind(&operation_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|e| {
-        error!(
-            "Failed to query scheduled operation {}: {}",
-            operation_id, e
-        );
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to query scheduled operation".to_string(),
-                details: Some(e.to_string()),
-            }),
-        )
-    })?;
+    let existing = scheduled_operation::result_for_cancellation(&state.db_pool, &operation_id)
+        .await
+        .map_err(|e| {
+            error!(
+                "Failed to query scheduled operation {}: {}",
+                operation_id, e
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    error: "Failed to query scheduled operation".to_string(),
+                    details: Some(e.to_string()),
+                }),
+            )
+        })?;
 
     let Some((current_result,)) = existing else {
         return Err((
@@ -2101,11 +2082,7 @@ pub async fn cancel_operation(
         .map(|r| format!("cancelled: {}", r))
         .unwrap_or_else(|| "cancelled".to_string());
 
-    sqlx::query("UPDATE scheduled_operations SET result = ?, cancelled_at = ? WHERE id = ?")
-        .bind(&result_value)
-        .bind(&now)
-        .bind(&operation_id)
-        .execute(&state.db_pool)
+    scheduled_operation::cancel(&state.db_pool, &operation_id, &result_value, &now)
         .await
         .map_err(|e| {
             error!(
@@ -2219,33 +2196,19 @@ pub async fn get_scheduled_operations(
     info!("Scheduled operations request with filters: {:?}", query);
 
     // Query scheduled operations from database
-    let sql = "SELECT id, client_id, operation_type, operation_mode, scheduled_time, created_at, result FROM scheduled_operations WHERE (result IS NULL OR result = 'pending') ORDER BY scheduled_time ASC";
-
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-        ),
-    >(sql)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|e| {
-        error!("Failed to query scheduled operations: {}", e);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to query scheduled operations".to_string(),
-                details: Some(e.to_string()),
-            }),
-        )
-    })?;
+    let rows = scheduled_operation::list_pending(&state.db_pool)
+        .await
+        .map_err(|e| {
+            error!("Failed to query scheduled operations: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    error: "Failed to query scheduled operations".to_string(),
+                    details: Some(e.to_string()),
+                }),
+            )
+        })?;
 
     // Filter results based on query parameters
     let mut operations: Vec<ScheduledOperation> = rows

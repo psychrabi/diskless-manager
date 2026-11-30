@@ -1,3 +1,4 @@
+use crate::persistence::repositories::client;
 use axum::{
     extract::{
         ws::{WebSocket, WebSocketUpgrade},
@@ -157,17 +158,9 @@ pub(crate) async fn fetch_metrics(state: &AppState) -> Result<MetricsUpdate, Str
 async fn fetch_metrics_uncached(state: &AppState) -> Result<MetricsUpdate, String> {
     let settings = state.settings.read().await.clone();
     let iscsi_port = settings.iscsi.portal_port;
-    let registered_clients = sqlx::query_as::<_, (String, String, Option<String>)>(
-        r#"
-        SELECT CAST(name AS TEXT), CAST(ip AS TEXT),
-            CASE WHEN typeof(target_iqn) = 'text' THEN target_iqn END
-        FROM clients
-        WHERE CAST(enabled AS INTEGER) = 1
-        "#,
-    )
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|error| format!("failed to load clients for metrics: {error}"))?;
+    let registered_clients = client::enabled_client_metrics_rows(&state.db_pool)
+        .await
+        .map_err(|error| format!("failed to load clients for metrics: {error}"))?;
     let mut target_by_ip = HashMap::new();
     let mut lio_sources = Vec::new();
     let mut client_ips = Vec::with_capacity(registered_clients.len());

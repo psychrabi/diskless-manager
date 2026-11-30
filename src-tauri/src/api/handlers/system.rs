@@ -1,3 +1,4 @@
+use crate::persistence::repositories::{client::count_clients, image::count_available_images};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -7,20 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 
 use crate::state::AppState;
-
-/// Count the images offered by the image library.
-///
-/// Temporary Windows-servicing clones and verification candidates share the
-/// `images` table but are hidden from the image list. They must not inflate
-/// the dashboard's "available images" total, so only public masters count.
-async fn count_available_images(pool: &sqlx::SqlitePool) -> Result<i64, sqlx::Error> {
-    let count: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM images WHERE kind = 'master' AND status NOT IN ('draft', 'verifying')",
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(count.0)
-}
 
 /// Snapshot of cumulative ARC counters used to derive per-interval hit rates.
 struct ArcCounterSample {
@@ -68,10 +55,7 @@ pub async fn get_server_status(
         }
     }
 
-    let clients_count: (i64,) = match sqlx::query_as("SELECT COUNT(*) FROM clients")
-        .fetch_one(&state.db_pool)
-        .await
-    {
+    let clients_count = match count_clients(&state.db_pool).await {
         Ok(count) => count,
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
@@ -86,7 +70,7 @@ pub async fn get_server_status(
         iscsi_backend: state.application.iscsi_backend,
         services_running,
         services_total: service_names.len() as u32,
-        clients_count: clients_count.0 as u32,
+        clients_count: clients_count as u32,
         images_count: images_count as u32,
     };
 

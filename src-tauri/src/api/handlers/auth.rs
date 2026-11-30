@@ -1,3 +1,4 @@
+use crate::persistence::repositories::user;
 use axum::{
     extract::{ConnectInfo, State},
     http::StatusCode,
@@ -165,17 +166,9 @@ pub async fn update_admin_password(
     }
 
     // Fetch the authenticated administrator from database
-    let admin_user = sqlx::query_as::<_, crate::types::User>(
-        r#"
-        SELECT id, username, password_hash, role, session_version
-        FROM users
-        WHERE id = ?
-        "#,
-    )
-    .bind(&claims.sub)
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let admin_user = user::get(&state.db_pool, &claims.sub)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Verify old password
     let valid = verify_password(&request.old_password, &admin_user.password_hash)
@@ -197,19 +190,9 @@ pub async fn update_admin_password(
 
     // Update password in database
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        r#"
-        UPDATE users
-        SET password_hash = ?, updated_at = ?, session_version = session_version + 1
-        WHERE id = ?
-        "#,
-    )
-    .bind(&hashed)
-    .bind(&now)
-    .bind(&admin_user.id)
-    .execute(&state.db_pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    user::update_password(&state.db_pool, &admin_user.id, &hashed, &now)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     info!("admin password updated");
     Ok(Json(UpdateAdminPasswordResponse {
@@ -227,8 +210,7 @@ pub async fn check_admin_exists(
 ) -> Result<Json<AdminExistsResponse>, StatusCode> {
     // Any existing user means bootstrap is closed, preventing account takeover
     // if an older installation has inconsistent role data.
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&state.db_pool)
+    let count: i64 = user::count(&state.db_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 

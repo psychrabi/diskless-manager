@@ -1,3 +1,4 @@
+use crate::persistence::repositories::configuration;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -52,8 +53,13 @@ fn validate_pool_request(request: &CreatePoolRequest) -> Result<(), String> {
 }
 
 async fn persist_pool_name(pool: &sqlx::SqlitePool, name: &str) -> Result<(), StatusCode> {
-    sqlx::query("INSERT INTO app_config (key, value) VALUES ('zpool_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-        .bind(serde_json::to_string(name).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?).execute(pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    configuration::upsert_configuration(
+        pool,
+        "zpool_name",
+        &serde_json::to_string(name).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(())
 }
 

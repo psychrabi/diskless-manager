@@ -1,3 +1,4 @@
+use crate::persistence::repositories::client;
 use axum::{
     extract::{Multipart, Path, State},
     http::StatusCode,
@@ -527,20 +528,17 @@ pub async fn super_status(
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     admin(&claims)?;
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT mode, master FROM clients WHERE id = ?")
-            .bind(&id)
-            .fetch_optional(&state.db_pool)
-            .await
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: 500,
-                        error: "Unable to read client status".into(),
-                    }),
-                )
-            })?;
+    let row: Option<(String, Option<String>)> = client::stored_mode_and_master(&state.db_pool, &id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    status: 500,
+                    error: "Unable to read client status".into(),
+                }),
+            )
+        })?;
     let Some((mode, _)) = row else {
         return Err((
             StatusCode::NOT_FOUND,
