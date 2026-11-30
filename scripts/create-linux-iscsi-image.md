@@ -41,3 +41,41 @@ sudo bash scripts/create-linux-iscsi-image.sh \
 
 Add `--check` to validate the ISO and target without partitioning or formatting
 the target. The CLI path does not create an image catalog record.
+
+## Wake-on-LAN after Linux shutdown
+
+If the same client wakes after a Windows shutdown but stays off after a Linux
+shutdown, check whether Linux has enabled magic-packet wake on the wired NIC.
+Run these commands on the Linux client. Replace `enp3s0` with the interface name
+shown by `ip -br link`.
+
+```bash
+ip -br link
+sudo ethtool enp3s0 | grep -E 'Supports Wake-on|Wake-on:'
+```
+
+If `Supports Wake-on` includes `g` and `Wake-on` is `d`, enable magic-packet
+wake for a one-time test. Confirm `Wake-on: g` before shutting down.
+
+```bash
+sudo ethtool -s enp3s0 wol g
+sudo ethtool enp3s0 | grep 'Wake-on:'
+sudo systemctl poweroff
+```
+
+Once the client is off, use **Wake** in Diskless Manager. If it works, make the
+setting persistent in the Linux image's NetworkManager profile. Use the profile
+whose `DEVICE` matches the wired NIC.
+
+```bash
+nmcli -f NAME,DEVICE connection show --active
+sudo nmcli connection modify "YOUR WIRED PROFILE" 802-3-ethernet.wake-on-lan magic
+```
+
+Save the profile change in the image if the client's changes are discarded.
+On the next boot, confirm `Wake-on: g` and repeat the shutdown and wake test.
+[NetworkManager wired settings](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nm-settings-nmcli.html)
+
+If `Supports Wake-on` lacks `g` or the client still fails to wake with
+`Wake-on: g`, note the Linux distro and NIC driver (`sudo ethtool -i enp3s0`).
+Compare whether the switch port shows link after Linux and Windows shut down.
