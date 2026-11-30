@@ -92,6 +92,7 @@ export const useAppStore = create()(
         clients: [],
         clientsError: null,
         masters: [],
+        imageCatalog: [],
         mastersError: null,
         images: [],
         services: [],
@@ -144,9 +145,10 @@ export const useAppStore = create()(
 
         fetchMasters: async () => {
           try {
-            const mastersRes = await listMasters();
-            set({ masters: mastersRes || [], mastersError: null });
-            return mastersRes;
+            const imageCatalog = (await listMasters({ includeDependencies: true })) || [];
+            const masters = imageCatalog.filter((image) => image.parent_id == null);
+            set({ masters, imageCatalog, mastersError: null });
+            return masters;
           } catch (err) {
             console.error("Failed to fetch masters:", err);
             set({ mastersError: err?.message || "Unable to load images." });

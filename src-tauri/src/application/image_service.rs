@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -128,6 +128,14 @@ impl ImageService {
             }
         }
         Ok(images)
+    }
+
+    /// Read live ZFS clone origins for the image catalog.
+    pub async fn clone_origins(&self) -> Result<HashMap<String, String>> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || backend.clone_origins())
+            .await
+            .context("image worker failed")?
     }
 
     pub async fn get(&self, id_or_name: &str) -> Result<Image> {

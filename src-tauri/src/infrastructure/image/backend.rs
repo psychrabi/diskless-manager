@@ -45,6 +45,11 @@ pub trait ImageBackend: Send + Sync {
     fn clone_origin(&self, _name: &str) -> Result<Option<String>> {
         anyhow::bail!("clone origin inspection is unavailable")
     }
+    /// List dataset origins in one storage query for the image catalog.
+    fn clone_origins(&self) -> Result<std::collections::HashMap<String, String>> {
+        anyhow::bail!("clone origin inventory is unavailable")
+    }
+
     fn exists(&self, name: &str) -> Result<bool>;
 
     /// Check storage presence without treating query failures as missing objects.

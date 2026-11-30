@@ -15,7 +15,7 @@ import LinuxImageBuilderModal from "./LinuxImageBuilderModal";
 
 const ImageManagement = () => {
   // Use a more specific selector to ensure re-renders
-  const masters = useAppStore((state) => state.masters);
+  const imageCatalog = useAppStore((state) => state.imageCatalog);
   const mastersError = useAppStore((state) => state.mastersError);
   const datasets = useAppStore((state) => state.datasets);
   const zpools = useAppStore((state) => state.zpools);
@@ -110,7 +110,7 @@ const ImageManagement = () => {
             >
               {importing ? "Scanning..." : "Import Existing"}
             </Button>
-            {masters.length > 0 && (
+            {imageCatalog.length > 0 && (
               <Button
                 className="w-full sm:w-auto"
                 variant="primary"
@@ -135,7 +135,7 @@ const ImageManagement = () => {
             <Button variant="outline" onClick={() => fetchMasters()}>Retry</Button>
           </div>
         )}
-        {masters.length === 0 && !mastersError ? (
+        {imageCatalog.length === 0 && !mastersError ? (
           <ShadcnCard className="border-dashed shadow-none">
             <CardContent className="flex flex-col gap-4 items-center text-center px-6 py-14">
               <div className="flex size-16 items-center justify-center rounded-2xl border border-primary/15 bg-primary/10">
@@ -163,7 +163,7 @@ const ImageManagement = () => {
             </CardContent>
           </ShadcnCard>
         ) : null}
-        {masters.length > 0 && <ImagesList masters={masters} />}
+        {imageCatalog.length > 0 && <ImagesList masters={imageCatalog} />}
       </div>
       {openImageCreateModal && (
         <CreateImageModal

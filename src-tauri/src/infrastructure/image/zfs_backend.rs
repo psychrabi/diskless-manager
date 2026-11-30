@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use super::backend::{ImageBackend, ImageBackendInfo};
 
@@ -192,6 +192,13 @@ impl ImageBackend for ZfsImageBackend {
     fn clone_origin(&self, name: &str) -> Result<Option<String>> {
         self.command.get_property("origin", name)
     }
+    fn clone_origins(&self) -> Result<HashMap<String, String>> {
+        let output =
+            self.command
+                .execute_output(["zfs", "list", "-H", "-t", "all", "-o", "name,origin"])?;
+        parse_clone_origins(&output)
+    }
+
     fn exists(&self, name: &str) -> Result<bool> {
         Ok(self.check_presence(&[name.to_owned()])?[0])
     }
@@ -463,9 +470,32 @@ impl ImageBackend for ZfsImageBackend {
     }
 }
 
+fn parse_clone_origins(output: &str) -> Result<HashMap<String, String>> {
+    let mut origins = HashMap::new();
+    for line in output.lines() {
+        let (name, origin) = line
+            .split_once('\t')
+            .context("invalid ZFS origin inventory row")?;
+        if origin != "-" {
+            origins.insert(name.to_owned(), origin.to_owned());
+        }
+    }
+    Ok(origins)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_reports_only_volumes_with_snapshot_origins() {
+        let output = "pool/base\t-\npool/base@stable\t-\npool/derived\tpool/base@stable\n";
+        assert_eq!(
+            parse_clone_origins(output).unwrap(),
+            HashMap::from([("pool/derived".into(), "pool/base@stable".into())])
+        );
+        assert!(parse_clone_origins("missing-column").is_err());
+    }
 
     #[test]
     fn mounted_partition_blocks_export_with_actionable_error() {

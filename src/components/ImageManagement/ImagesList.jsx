@@ -92,7 +92,7 @@ export const ImagesList = ({ masters }) => {
       if (osFilter === "windows" && !isWindowsImage(master)) return false;
       if (osFilter === "linux" && !isLinuxImage(master)) return false;
       if (!needle) return true;
-      return `${master.name} ${master.path}`.toLowerCase().includes(needle);
+      return `${master.name} ${master.path} ${master.clone_origin ?? ""}`.toLowerCase().includes(needle);
     });
   }, [masters, osFilter, query]);
 
@@ -109,7 +109,7 @@ export const ImagesList = ({ masters }) => {
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search images or paths…"
+              placeholder="Search images, paths, or origins…"
               aria-label="Search images"
               className="h-9 rounded-lg border-border/80 bg-background pl-9 text-[12px] shadow-none"
             />
@@ -184,6 +184,11 @@ export const ImagesList = ({ masters }) => {
                           <p className="mt-0.5 break-all font-mono-data text-[10px] text-muted-foreground">{master.path}</p>
                           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                             {master.status === "missing" && (
+                          {master.clone_origin && (
+                            <p className="mt-0.5 break-all text-xs text-muted-foreground">
+                              Depends on {master.clone_origin}
+                            </p>
+                          )}
                               <span className="text-[10px] text-destructive" role="status">
                                 Missing from storage. Delete its snapshots first.
                               </span>
@@ -209,6 +214,7 @@ export const ImagesList = ({ masters }) => {
                     <TableCell className="px-3">
                       <div className="flex flex-wrap items-center justify-end gap-1">
                         <Button
+                      {master.parent_id != null ? "—" : (
                           variant="outline"
                           size="sm"
                           icon={History}
@@ -293,6 +299,7 @@ export const ImagesList = ({ masters }) => {
           </Table>
         )}
       </div>
+                      )}
 
       <Dialog
         open={Boolean(recoveryImageName)}

@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import ImageManagement from "./index";
 const state = vi.hoisted(() => ({
-  masters: [], datasets: [], zpools: ["diskless"],
+  imageCatalog: [], datasets: [], zpools: ["diskless"],
   mastersError: null,
   fetchMasters: vi.fn(), fetchImages: vi.fn(), fetchDatasets: vi.fn(),
 }));
@@ -20,19 +20,19 @@ it("loads image datasets when opened directly", async () => {
 });
 
 it("keeps the image page actions inside a responsive action group", () => {
-  const originalMasters = state.masters;
-  state.masters = [{ id: "image-1", name: "ubuntu" }];
+  const originalCatalog = state.imageCatalog;
+  state.imageCatalog = [{ id: "image-1", name: "ubuntu" }];
   const { container } = render(<ImageManagement />);
   const actions = container.querySelector('[data-testid="image-page-actions"]');
   expect(actions).toHaveClass("flex-col", "sm:flex-row");
   expect(screen.getByRole("button", { name: "Windows Servicing" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Import Existing" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Create Image" })).toBeInTheDocument();
-  state.masters = originalMasters;
+  state.imageCatalog = originalCatalog;
 });
 
 it("shows an image load error and retry action instead of the empty state", () => {
-  state.masters = [];
+  state.imageCatalog = [];
   state.mastersError = "Image catalog unavailable";
   state.fetchMasters.mockClear();
   render(<ImageManagement />);

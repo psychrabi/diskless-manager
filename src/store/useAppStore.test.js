@@ -31,6 +31,7 @@ beforeEach(() => {
     clients: [],
     clientsError: null,
     masters: [],
+    imageCatalog: [],
     mastersError: null,
     services: [],
     servicesError: null,
@@ -103,4 +104,16 @@ it("keeps cached services and exposes a retryable load error", async () => {
   expect(useAppStore.getState().services).toEqual([cachedService]);
   expect(useAppStore.getState().servicesError).toBeNull();
   log.mockRestore();
+});
+
+it("shows dependent clones in the image catalog while keeping master choices", async () => {
+  const master = { id: "base", parent_id: null };
+  const clone = { id: "derived", parent_id: "base", clone_origin: "pool/base@stable" };
+  api.listMasters.mockResolvedValueOnce([master, clone]);
+
+  await useAppStore.getState().fetchMasters();
+
+  expect(api.listMasters).toHaveBeenCalledWith({ includeDependencies: true });
+  expect(useAppStore.getState().masters).toEqual([master]);
+  expect(useAppStore.getState().imageCatalog).toEqual([master, clone]);
 });

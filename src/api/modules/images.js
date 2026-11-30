@@ -4,8 +4,8 @@ export async function listImages() {
   return apiRequest("/api/images");
 }
 
-export async function listMasters() {
-  return apiRequest("/api/masters");
+export async function listMasters({ includeDependencies = false } = {}) {
+  return apiRequest(includeDependencies ? "/api/masters?include_dependencies=true" : "/api/masters");
 }
 
 /** Published image versions (ADR 0009), newest first per base name. */

@@ -1,10 +1,10 @@
 use crate::application::image_service::ImageService;
-use crate::core::image::Image;
+use crate::core::image::{Image, ImageKind};
 use crate::persistence::repositories::image::ImageRepository;
 use crate::state::AppState;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -76,10 +76,20 @@ pub struct MasterWithSnapshots {
     pub image: Image,
 
     pub snapshots: Vec<crate::types::image::Snapshot>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clone_origin: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MasterListQuery {
+    #[serde(default)]
+    include_dependencies: bool,
 }
 
 pub async fn list_masters(
     State(state): State<AppState>,
+    Query(query): Query<MasterListQuery>,
 ) -> Result<Json<Vec<MasterWithSnapshots>>, StatusCode> {
     let service = image_service(&state);
 
@@ -91,10 +101,21 @@ pub async fn list_masters(
 
     log::info!("list_masters: Found {} total images", images.len());
 
+    let mut origins = if query.include_dependencies && !images.is_empty() {
+        service.clone_origins().await.map_err(|error| {
+            log::error!("Failed to list image origins: {}", error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+    } else {
+        Default::default()
+    };
+
     let mut masters_with_snapshots = Vec::new();
 
     for image in &images {
-        if image.parent_id.is_none() {
+        if image.parent_id.is_none()
+            || (query.include_dependencies && image.kind == ImageKind::Clone)
+        {
             let snapshots = images_to_snapshots(&images, &image.id);
 
             log::info!(
@@ -107,6 +128,7 @@ pub async fn list_masters(
             masters_with_snapshots.push(MasterWithSnapshots {
                 image: image.clone(),
                 snapshots,
+                clone_origin: origins.remove(&image.name),
             });
         }
     }
