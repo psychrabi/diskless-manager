@@ -182,13 +182,13 @@ export const ImagesList = ({ masters }) => {
                             )}
                           </div>
                           <p className="mt-0.5 break-all font-mono-data text-[10px] text-muted-foreground">{master.path}</p>
-                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                            {master.status === "missing" && (
                           {master.clone_origin && (
                             <p className="mt-0.5 break-all text-xs text-muted-foreground">
                               Depends on {master.clone_origin}
                             </p>
                           )}
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            {master.status === "missing" && (
                               <span className="text-[10px] text-destructive" role="status">
                                 Missing from storage. Delete its snapshots first.
                               </span>
@@ -212,9 +212,9 @@ export const ImagesList = ({ masters }) => {
                       </Badge>
                     </TableCell>
                     <TableCell className="px-3">
+                      {master.parent_id != null ? "—" : (
                       <div className="flex flex-wrap items-center justify-end gap-1">
                         <Button
-                      {master.parent_id != null ? "—" : (
                           variant="outline"
                           size="sm"
                           icon={History}
@@ -291,6 +291,7 @@ export const ImagesList = ({ masters }) => {
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </div>
+                      )}
                     </TableCell>
                   </TableRow>
                 );
@@ -299,7 +300,6 @@ export const ImagesList = ({ masters }) => {
           </Table>
         )}
       </div>
-                      )}
 
       <Dialog
         open={Boolean(recoveryImageName)}
