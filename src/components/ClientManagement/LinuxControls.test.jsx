@@ -11,12 +11,13 @@ const client = { id: "pc001", name: "PC001", master: "diskless/image-disk/fedora
 beforeEach(() => { vi.clearAllMocks(); state.masters = []; });
 afterEach(cleanup);
 
-it("sends the selected SSH user for Linux restart", async () => {
+it("sends the entered SSH credentials for immediate Linux restart", async () => {
   rebootClient.mockResolvedValue({ success: true });
   render(<PowerActionModal client={client} isOpen type="reboot" onClose={() => {}} />);
   fireEvent.change(screen.getByLabelText("SSH username"), { target: { value: "admin" } });
+  fireEvent.change(screen.getByLabelText("SSH password"), { target: { value: "test-password" } });
   fireEvent.click(screen.getByRole("button", { name: "Reboot" }));
-  await waitFor(() => expect(rebootClient).toHaveBeenCalledWith("pc001", { force: false, delay_minutes: null, ssh_username: "admin" }));
+  await waitFor(() => expect(rebootClient).toHaveBeenCalledWith("pc001", { force: false, delay_minutes: null, ssh_username: "admin", ssh_password: "test-password" }));
 });
 
 it("uses Linux image metadata over a Windows-looking name", () => {

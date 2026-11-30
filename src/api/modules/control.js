@@ -7,6 +7,7 @@ export async function shutdownClient(clientId, options = {}) {
       force: options.force || false,
       delay_minutes: options.delay_minutes || null,
       ssh_username: options.ssh_username,
+      ssh_password: options.ssh_password,
     }),
   });
 }
@@ -18,6 +19,7 @@ export async function rebootClient(clientId, options = {}) {
       force: options.force || false,
       delay_minutes: options.delay_minutes || null,
       ssh_username: options.ssh_username,
+      ssh_password: options.ssh_password,
     }),
   });
 }

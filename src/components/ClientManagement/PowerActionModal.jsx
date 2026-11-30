@@ -47,6 +47,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
   const [delayMinutes, setDelayMinutes] = useState(0);
   const [useScheduled, setUseScheduled] = useState(false);
   const [sshUsername, setSshUsername] = useState("diskless");
+  const [sshPassword, setSshPassword] = useState("");
   const imageOs = useAppStore((state) => state.masters.find((image) => image.name === client?.master || image.id === client?.master)?.os_type);
   const isLinux = imageOs ? imageOs === "linux" : !/windows/i.test(client?.master || "");
 
@@ -62,6 +63,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
         force: mode === "force",
         delay_minutes: useScheduled ? delayMinutes : null,
         ssh_username: isLinux ? sshUsername : undefined,
+        ssh_password: isLinux && !useScheduled ? sshPassword || undefined : undefined,
       });
       if (response?.success === false) throw new Error(response.message);
 
@@ -79,6 +81,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
         `Failed to ${cfg.verb}: ${err.message || String(err)}`
       );
     } finally {
+      setSshPassword("");
       setIsSubmitting(false);
     }
   };
@@ -88,6 +91,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
     setDelayMinutes(0);
     setUseScheduled(false);
     setSshUsername("diskless");
+    setSshPassword("");
     onClose();
   };
 
@@ -116,7 +120,15 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
             <Field>
               <FieldLabel htmlFor="power-ssh-user">SSH username</FieldLabel>
               <Input id="power-ssh-user" value={sshUsername} onChange={(event) => setSshUsername(event.target.value)} required pattern="[A-Za-z0-9_.][A-Za-z0-9_.-]*" maxLength={64} />
-              <FieldDescription>The server needs SSH key access and permission to run power commands without a sudo password.</FieldDescription>
+              {useScheduled && <FieldDescription>Scheduled actions require SSH keys and passwordless sudo.</FieldDescription>}
+            </Field>
+          )}
+
+          {isLinux && !useScheduled && (
+            <Field>
+              <FieldLabel htmlFor="power-ssh-password">SSH password</FieldLabel>
+              <Input id="power-ssh-password" type="password" autoComplete="off" value={sshPassword} onChange={(event) => setSshPassword(event.target.value)} maxLength={1024} />
+              <FieldDescription>Used for SSH and sudo on the client. Leave blank to use SSH keys and passwordless sudo.</FieldDescription>
             </Field>
           )}
 
@@ -149,7 +161,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
               <Checkbox
                 id="schedule-action"
                 checked={useScheduled}
-                onCheckedChange={(checked) => setUseScheduled(Boolean(checked))}
+                onCheckedChange={(checked) => { setUseScheduled(Boolean(checked)); setSshPassword(""); }}
               />
               <Label htmlFor="schedule-action" className="cursor-pointer font-medium">
                 Schedule {cfg.noun}

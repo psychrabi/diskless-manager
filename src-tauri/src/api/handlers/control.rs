@@ -27,6 +27,15 @@ use sqlx::sqlite::SqlitePool;
 mod linux_control_tests {
     use super::*;
 
+    #[test]
+    fn password_is_limited_to_immediate_linux_actions() {
+        assert!(validate_power_password(Some("test-password"), "linux", None).is_ok());
+        assert!(validate_power_password(Some("test-password"), "linux", Some(5)).is_err());
+        assert!(validate_power_password(Some("test-password"), "windows", None).is_err());
+        assert!(validate_power_password(Some("contains\na newline"), "linux", None).is_err());
+        assert!(validate_power_password(None, "linux", Some(5)).is_ok());
+    }
+
     #[tokio::test]
     async fn metadata_wins_and_legacy_distros_resolve_without_windows_fallback() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -361,19 +370,21 @@ fn power_ssh_user(username: Option<&str>) -> Result<String, String> {
 }
 
 /// Request to perform a shutdown operation
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ShutdownRequest {
     pub force: Option<bool>,
     pub delay_minutes: Option<u32>,
     pub ssh_username: Option<String>,
+    pub ssh_password: Option<String>,
 }
 
 /// Request to perform a reboot operation
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RebootRequest {
     pub force: Option<bool>,
     pub delay_minutes: Option<u32>,
     pub ssh_username: Option<String>,
+    pub ssh_password: Option<String>,
 }
 
 /// Request for remote desktop connection
@@ -464,6 +475,90 @@ struct ScheduledPowerOp {
     ssh_username: String,
 }
 
+fn linux_power_action(operation: &str, force: bool) -> String {
+    format!(
+        "systemctl --no-block {}{}",
+        if force { "--force " } else { "" },
+        if operation == "shutdown" {
+            "poweroff"
+        } else {
+            "reboot"
+        }
+    )
+}
+
+fn validate_power_password(
+    password: Option<&str>,
+    master_os: &str,
+    delay_minutes: Option<u32>,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let Some(password) = password else {
+        return Ok(());
+    };
+    let error = if !master_os.contains("linux") || delay_minutes.unwrap_or_default() > 0 {
+        "An SSH password is accepted only for immediate Linux power actions"
+    } else if password.is_empty() || password.len() > 1024 || password.contains(['\r', '\n', '\0'])
+    {
+        "Invalid Linux SSH password"
+    } else {
+        return Ok(());
+    };
+    Err((
+        StatusCode::BAD_REQUEST,
+        Json(ErrorResponse {
+            status: StatusCode::BAD_REQUEST.as_u16(),
+            error: error.into(),
+            details: None,
+        }),
+    ))
+}
+
+async fn run_immediate_power(
+    operation: &str,
+    ip: &str,
+    master_os: &str,
+    force: bool,
+    ssh_username: &str,
+    password: Option<String>,
+) -> anyhow::Result<(bool, String)> {
+    if let Some(password) = password {
+        use crate::ssh_executor::{SshConfig, SshExecutor};
+
+        let input = format!("{password}\n");
+        let ssh = SshExecutor::with_config(SshConfig {
+            username: ssh_username.to_owned(),
+            password: Some(password),
+            ..SshConfig::default()
+        });
+        let command = format!("sudo -S -p '' {}", linux_power_action(operation, force));
+        return Ok(
+            match ssh
+                .execute_command_with_input(ip, &command, input.as_bytes())
+                .await
+            {
+                Ok(result) => (
+                    result.exit_code == 0,
+                    "Remote sudo or systemctl failed".into(),
+                ),
+                Err(error) => (false, error.to_string()),
+            },
+        );
+    }
+
+    let output = crate::api::util::run_command(&mut build_power_command(
+        operation,
+        ip,
+        master_os,
+        force,
+        ssh_username,
+    ))
+    .await?;
+    Ok((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
 /// Build the OS-specific command used to shutdown or reboot a client.
 pub(super) fn build_power_command(
     operation_type: &str,
@@ -474,11 +569,7 @@ pub(super) fn build_power_command(
 ) -> Command {
     let is_shutdown = operation_type == "shutdown";
     if master_os.contains("linux") {
-        let action = format!(
-            "sudo -n systemctl --no-block {}{}",
-            if force { "--force " } else { "" },
-            if is_shutdown { "poweroff" } else { "reboot" }
-        );
+        let action = format!("sudo -n {}", linux_power_action(operation_type, force));
         let mut cmd = Command::new("ssh");
         cmd.args([
             "-o",
@@ -798,6 +889,8 @@ pub async fn shutdown_client(
             )
         })?;
 
+    validate_power_password(request.ssh_password.as_deref(), &master_os, delay_minutes)?;
+
     if let Some(delay_minutes) = delay_minutes {
         if delay_minutes > 0 {
             let operation_id = uuid::Uuid::new_v4().to_string();
@@ -863,21 +956,22 @@ pub async fn shutdown_client(
         }
     }
 
-    let (success, message) = match crate::api::util::run_command(&mut build_power_command(
+    let (success, message) = match run_immediate_power(
         "shutdown",
         ip,
         &master_os,
         force,
         &ssh_username,
-    ))
+        request.ssh_password,
+    )
     .await
     {
-        Ok(output) if output.status.success() => {
+        Ok((true, _)) => {
             let msg = format!("Shutdown command sent to {} ({})", client.name, ip);
             info!("{}", msg);
             (true, msg)
         }
-        Ok(output) => {
+        Ok((false, stderr)) => {
             let msg = format!(
                 "Failed to shutdown {} client ({}): {}",
                 if master_os.contains("linux") {
@@ -886,7 +980,7 @@ pub async fn shutdown_client(
                     "Windows"
                 },
                 ip,
-                String::from_utf8_lossy(&output.stderr)
+                stderr
             );
             error!("{}", msg);
             (false, msg)
@@ -998,6 +1092,8 @@ pub async fn reboot_client(
             )
         })?;
 
+    validate_power_password(request.ssh_password.as_deref(), &master_os, delay_minutes)?;
+
     if let Some(delay_minutes) = delay_minutes {
         if delay_minutes > 0 {
             let operation_id = uuid::Uuid::new_v4().to_string();
@@ -1063,21 +1159,22 @@ pub async fn reboot_client(
         }
     }
 
-    let (success, message) = match crate::api::util::run_command(&mut build_power_command(
+    let (success, message) = match run_immediate_power(
         "reboot",
         ip,
         &master_os,
         force,
         &ssh_username,
-    ))
+        request.ssh_password,
+    )
     .await
     {
-        Ok(output) if output.status.success() => {
+        Ok((true, _)) => {
             let msg = format!("Reboot command sent to {} ({})", client.name, ip);
             info!("{}", msg);
             (true, msg)
         }
-        Ok(output) => {
+        Ok((false, stderr)) => {
             let msg = format!(
                 "Failed to reboot {} client ({}): {}",
                 if master_os.contains("linux") {
@@ -1086,7 +1183,7 @@ pub async fn reboot_client(
                     "Windows"
                 },
                 ip,
-                String::from_utf8_lossy(&output.stderr)
+                stderr
             );
             error!("{}", msg);
             (false, msg)
