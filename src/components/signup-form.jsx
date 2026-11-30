@@ -17,7 +17,7 @@ export function SignupForm({ onSubmit, register, errors, isSubmitting, onLogin }
           <FieldGroup>
             <Field data-invalid={!!errors.username}>
               <FieldLabel htmlFor="username">Username</FieldLabel>
-              <Input id="username" autoComplete="username" className="h-11 rounded-lg bg-background" placeholder="admin" aria-invalid={!!errors.username} aria-describedby={errors.username ? "username-error" : undefined} disabled={isSubmitting} {...register("username")} />
+              <Input id="username" autoComplete="username" className="h-11 rounded-lg bg-background" aria-invalid={!!errors.username} aria-describedby={errors.username ? "username-error" : undefined} disabled={isSubmitting} {...register("username")} />
               <FieldError id="username-error">{errors.username?.message}</FieldError>
             </Field>
             <Field data-invalid={!!errors.password}>

@@ -163,7 +163,7 @@ const ImageManagement = () => {
             </CardContent>
           </ShadcnCard>
         ) : null}
-        {imageCatalog.length > 0 && <ImagesList masters={imageCatalog} />}
+        {imageCatalog.length > 0 && <ImagesList masters={imageCatalog} canManageSsh={user?.role === "admin"} />}
       </div>
       {openImageCreateModal && (
         <CreateImageModal

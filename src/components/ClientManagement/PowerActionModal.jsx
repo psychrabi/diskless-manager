@@ -46,7 +46,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
   const [mode, setMode] = useState("graceful");
   const [delayMinutes, setDelayMinutes] = useState(0);
   const [useScheduled, setUseScheduled] = useState(false);
-  const [sshUsername, setSshUsername] = useState("diskless");
+  const [sshUsername, setSshUsername] = useState("");
   const [sshPassword, setSshPassword] = useState("");
   const imageOs = useAppStore((state) => state.masters.find((image) => image.name === client?.master || image.id === client?.master)?.os_type);
   const isLinux = imageOs ? imageOs === "linux" : !/windows/i.test(client?.master || "");
@@ -62,8 +62,8 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
       const response = await cfg.apiCall(client.id, {
         force: mode === "force",
         delay_minutes: useScheduled ? delayMinutes : null,
-        ssh_username: isLinux ? sshUsername : undefined,
-        ssh_password: isLinux && !useScheduled ? sshPassword || undefined : undefined,
+        ssh_username: isLinux || !useScheduled ? sshUsername.trim() : undefined,
+        ssh_password: !useScheduled ? sshPassword || undefined : undefined,
       });
       if (response?.success === false) throw new Error(response.message);
 
@@ -71,7 +71,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
         "Control Operations",
         response?.message || `${cfg.label} command sent successfully`
       );
-      onClose();
+      handleClose();
       if (onSuccess) {
         onSuccess();
       }
@@ -90,7 +90,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
     setMode("graceful");
     setDelayMinutes(0);
     setUseScheduled(false);
-    setSshUsername("diskless");
+    setSshUsername("");
     setSshPassword("");
     onClose();
   };
@@ -116,19 +116,19 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
             </AlertDescription>
           </Alert>
 
-          {isLinux && (
+          {(isLinux || !useScheduled) && (
             <Field>
               <FieldLabel htmlFor="power-ssh-user">SSH username</FieldLabel>
-              <Input id="power-ssh-user" value={sshUsername} onChange={(event) => setSshUsername(event.target.value)} required pattern="[A-Za-z0-9_.][A-Za-z0-9_.-]*" maxLength={64} />
-              {useScheduled && <FieldDescription>Scheduled actions require SSH keys and passwordless sudo.</FieldDescription>}
+              <Input id="power-ssh-user" value={sshUsername} onChange={(event) => setSshUsername(event.target.value)} pattern="[A-Za-z0-9_.][A-Za-z0-9_.-]*" maxLength={64} />
+              <FieldDescription>Leave blank to use the saved image username, if configured.{useScheduled && " Scheduled Linux actions require SSH keys and passwordless sudo."}</FieldDescription>
             </Field>
           )}
 
-          {isLinux && !useScheduled && (
+          {!useScheduled && (
             <Field>
               <FieldLabel htmlFor="power-ssh-password">SSH password</FieldLabel>
-              <Input id="power-ssh-password" type="password" autoComplete="off" value={sshPassword} onChange={(event) => setSshPassword(event.target.value)} maxLength={1024} />
-              <FieldDescription>Used for SSH and sudo on the client. Leave blank to use SSH keys and passwordless sudo.</FieldDescription>
+              <Input id="power-ssh-password" type="password" autoComplete="new-password" value={sshPassword} onChange={(event) => setSshPassword(event.target.value)} maxLength={1024} />
+              <FieldDescription>Leave blank to use the saved image password, if configured.</FieldDescription>
             </Field>
           )}
 

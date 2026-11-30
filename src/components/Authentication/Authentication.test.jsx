@@ -47,6 +47,9 @@ describe("authentication blocks", () => {
   it("validates password confirmation and sends the new administrator to sign in", async () => {
     const user = userEvent.setup();
     renderAuth("/initial-setup");
+    expect(screen.getByLabelText("Username")).toHaveValue("");
+    expect(screen.getByLabelText("Password", { exact: true })).toHaveValue("");
+    await user.type(screen.getByLabelText("Username"), "admin");
     await user.type(screen.getByLabelText("Password", { exact: true }), "Testpass123");
     await user.type(screen.getByLabelText("Confirm password"), "Different123");
     await user.click(screen.getByRole("button", { name: "Create admin account" }));

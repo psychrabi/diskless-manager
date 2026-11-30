@@ -403,6 +403,10 @@ fn image_routes() -> Router<AppState> {
             "/api/images/{id}",
             get(get_image).put(update_image).delete(delete_image),
         )
+        .route(
+            "/api/images/{id}/ssh",
+            get(crate::api::handlers::image_ssh::get).put(crate::api::handlers::image_ssh::put),
+        )
         .route("/api/images/{id}/rename", put(rename_image))
         .route("/api/images/import", post(import_image))
         .route("/api/images/import-scan", post(import_existing_images))

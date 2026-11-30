@@ -13,7 +13,7 @@ export default function LinuxImageBuilderModal({ isOpen, onClose, onChanged }) {
   const [mediaId, setMediaId] = useState("");
   const [name, setName] = useState("");
   const [sizeGb, setSizeGb] = useState("50");
-  const [username, setUsername] = useState("diskless");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [sudoUser, setSudoUser] = useState(true);
   const [preflight, setPreflight] = useState(null);
@@ -157,7 +157,6 @@ export default function LinuxImageBuilderModal({ isOpen, onClose, onChanged }) {
               autoComplete="username"
               value={username}
               onChange={(event) => { setUsername(event.target.value); setConfirmed(false); }}
-              placeholder="diskless"
               disabled={checking || building}
             />
           </div>

@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { useAppStore } from "@/store/useAppStore";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
@@ -32,8 +31,6 @@ const remoteDesktopSchema = z.object({
 const RemoteDesktopModal = ({ client, isOpen, onClose, onSuccess }) => {
   const { success, error: showError } = useToastStore();
   const [isLoading, setIsLoading] = useState(false);
-  const imageOs = useAppStore((state) => state.masters.find((image) => image.name === client?.master || image.id === client?.master)?.os_type);
-  const defaultUsername = (imageOs ? imageOs === "windows" : /windows/i.test(client?.master || "")) ? "Administrator" : "diskless";
 
   const {
     register,
@@ -43,15 +40,15 @@ const RemoteDesktopModal = ({ client, isOpen, onClose, onSuccess }) => {
   } = useForm({
     resolver: zodResolver(remoteDesktopSchema),
     defaultValues: {
-      username: defaultUsername,
+      username: "",
       password: "",
       port: 3389,
     },
   });
 
   useEffect(() => {
-    if (isOpen) reset({ username: defaultUsername, password: "", port: 3389 });
-  }, [isOpen, client?.id, defaultUsername, reset]);
+    if (isOpen) reset({ username: "", password: "", port: 3389 });
+  }, [isOpen, client?.id, reset]);
 
   const onSubmit = async (data) => {
     setIsLoading(true);
@@ -109,7 +106,6 @@ const RemoteDesktopModal = ({ client, isOpen, onClose, onSuccess }) => {
               <Input
                 id="rd-username"
                 type="text"
-                placeholder={defaultUsername}
                 aria-invalid={!!errors.username}
                 {...register("username")}
               />

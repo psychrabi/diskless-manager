@@ -43,7 +43,7 @@ const InitialSetup = () => {
   } = useForm({
     resolver: zodResolver(initialSetupSchema),
     defaultValues: {
-      username: "admin",
+      username: "",
       password: "",
       confirmPassword: "",
     },
@@ -62,7 +62,7 @@ const InitialSetup = () => {
         "Setup Failed",
         errorMessage
       );
-      reset({ password: "", confirmPassword: "" }); // Clear password fields on error
+      reset({ username: data.username, password: "", confirmPassword: "" }); // Clear password fields on error
     }
   };
 

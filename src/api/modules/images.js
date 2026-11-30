@@ -134,3 +134,14 @@ export async function getDriverReadiness(imageId) {
 export async function getImageHealth(imageId) {
   return apiRequest(`/api/images/${encodeURIComponent(imageId)}/health`);
 }
+
+export function getImageSshSettings(id, signal) {
+  return apiRequest(`/api/images/${encodeURIComponent(id)}/ssh`, { signal });
+}
+
+export function saveImageSshSettings(id, settings) {
+  return apiRequest(`/api/images/${encodeURIComponent(id)}/ssh`, {
+    method: "PUT",
+    body: JSON.stringify(settings),
+  });
+}

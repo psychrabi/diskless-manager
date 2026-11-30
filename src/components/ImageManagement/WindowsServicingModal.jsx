@@ -30,7 +30,7 @@ import { useEffect, useMemo, useState } from "react";
 
 const DEFAULTS = {
   host: "",
-  username: "Administrator",
+  username: "",
   password: "",
   executablePath: "",
   imageId: "",
@@ -74,7 +74,7 @@ function rememberedSettings(defaultDriverInstallStrategy) {
     if (!saved || typeof saved !== "object") return null;
     const form = { ...DEFAULTS };
     for (const key of Object.keys(DEFAULTS)) {
-      if (key !== "password" && typeof saved.form?.[key] === typeof DEFAULTS[key]) {
+      if (key !== "username" && key !== "password" && typeof saved.form?.[key] === typeof DEFAULTS[key]) {
         form[key] = saved.form[key];
       }
     }
@@ -192,7 +192,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
   useEffect(() => {
     try {
       if (remember) {
-        const fields = Object.fromEntries(Object.entries(form).filter(([key]) => key !== "password"));
+        const fields = Object.fromEntries(Object.entries(form).filter(([key]) => key !== "username" && key !== "password"));
         localStorage.setItem(REMEMBER_KEY, JSON.stringify({ form: fields, imageMode, driverSource, driverInstallStrategy, selectedDriverIds }));
       } else {
         localStorage.removeItem(REMEMBER_KEY);
@@ -581,7 +581,6 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
                 id="servicing-user"
                 value={form.username}
                 onChange={(event) => update("username", event.target.value)}
-                placeholder="Administrator"
               />
             </div>
             <div className="space-y-1.5">
@@ -613,7 +612,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
             checked={remember}
             onChange={setRemember}
             label="Remember these fields"
-            description="Save settings in this browser. The password is kept only while this page stays open."
+            description="Save settings in this browser. SSH credentials are kept only while this page stays open."
           />
           <div className="flex items-center gap-3">
             <Button

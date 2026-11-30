@@ -21,6 +21,7 @@ pub mod dhcp_reconciliation;
 pub mod disks;
 pub mod hardware_identity;
 pub mod image_copy;
+pub mod image_ssh;
 pub mod image_versions;
 pub mod images;
 pub mod installation;

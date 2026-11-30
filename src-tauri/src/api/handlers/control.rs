@@ -2,7 +2,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -19,7 +19,7 @@ use tracing::{debug, error, info};
 use crate::audit_logger::{
     AuditEventFilter, AuditLogFilter, AuditLogger, ControlOperation, OperationResult,
 };
-use crate::state::AppState;
+use crate::{state::AppState, types::Claims};
 use chrono::Utc;
 use sqlx::sqlite::SqlitePool;
 
@@ -28,12 +28,89 @@ mod linux_control_tests {
     use super::*;
 
     #[test]
-    fn password_is_limited_to_immediate_linux_actions() {
+    fn password_is_limited_to_immediate_power_actions() {
         assert!(validate_power_password(Some("test-password"), "linux", None).is_ok());
         assert!(validate_power_password(Some("test-password"), "linux", Some(5)).is_err());
-        assert!(validate_power_password(Some("test-password"), "windows", None).is_err());
+        assert!(validate_power_password(Some("test-password"), "windows", None).is_ok());
         assert!(validate_power_password(Some("contains\na newline"), "linux", None).is_err());
         assert!(validate_power_password(None, "linux", Some(5)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn image_credentials_are_admin_only_and_never_cross_accounts() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE images (id TEXT PRIMARY KEY, name TEXT, os_type TEXT, status TEXT);
+             INSERT INTO images VALUES ('image', 'pool/windows', 'windows', 'ready');
+             CREATE TABLE image_ssh_credentials (image_id TEXT, username TEXT, password TEXT);
+             INSERT INTO image_ssh_credentials VALUES ('image', 'image-user', 'test-password');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut claims = Claims {
+            sub: "test".into(),
+            username: "test".into(),
+            role: "admin".into(),
+            exp: 0,
+            iat: 0,
+            session_version: 0,
+        };
+        let client = ControlClient {
+            id: "client".into(),
+            name: "Test client".into(),
+            ip: "192.0.2.1".into(),
+            master: "pool/windows@installed".into(),
+        };
+        let saved =
+            resolve_power_credentials(&pool, &claims, &client, "windows", None, Some(""), None)
+                .await
+                .unwrap();
+        assert!(saved.windows_ssh);
+        assert_eq!(saved.username, "image-user");
+        assert_eq!(saved.password.as_deref(), Some("test-password"));
+        let overridden = resolve_power_credentials(
+            &pool,
+            &claims,
+            &client,
+            "windows",
+            None,
+            Some(""),
+            Some("override".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(overridden.password.as_deref(), Some("override"));
+        let other = resolve_power_credentials(
+            &pool,
+            &claims,
+            &client,
+            "windows",
+            None,
+            Some("other-user"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(other.password.is_none());
+        let scheduled =
+            resolve_power_credentials(&pool, &claims, &client, "windows", Some(5), None, None)
+                .await
+                .unwrap();
+        assert!(!scheduled.windows_ssh && scheduled.password.is_none());
+        claims.role = "user".into();
+        let regular = resolve_power_credentials(
+            &pool,
+            &claims,
+            &client,
+            "windows",
+            None,
+            Some("image-user"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(regular.password.is_none());
     }
 
     #[tokio::test]
@@ -355,7 +432,7 @@ pub(super) async fn resolve_master_os(pool: &SqlitePool, master: &str) -> Result
     }
 }
 
-fn power_ssh_user(username: Option<&str>) -> Result<String, String> {
+pub(super) fn power_ssh_user(username: Option<&str>) -> Result<String, String> {
     let user = username.unwrap_or("diskless");
     if user.is_empty()
         || user.len() > 64
@@ -364,7 +441,7 @@ fn power_ssh_user(username: Option<&str>) -> Result<String, String> {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
     {
-        return Err("Invalid Linux SSH username".into());
+        return Err("Invalid SSH username".into());
     }
     Ok(user.into())
 }
@@ -487,7 +564,7 @@ fn linux_power_action(operation: &str, force: bool) -> String {
     )
 }
 
-fn validate_power_password(
+pub(super) fn validate_power_password(
     password: Option<&str>,
     master_os: &str,
     delay_minutes: Option<u32>,
@@ -495,11 +572,13 @@ fn validate_power_password(
     let Some(password) = password else {
         return Ok(());
     };
-    let error = if !master_os.contains("linux") || delay_minutes.unwrap_or_default() > 0 {
-        "An SSH password is accepted only for immediate Linux power actions"
+    let error = if !matches!(master_os, "linux" | "windows")
+        || delay_minutes.unwrap_or_default() > 0
+    {
+        "An SSH password is accepted only for immediate power actions"
     } else if password.is_empty() || password.len() > 1024 || password.contains(['\r', '\n', '\0'])
     {
-        "Invalid Linux SSH password"
+        "Invalid SSH password"
     } else {
         return Ok(());
     };
@@ -513,36 +592,127 @@ fn validate_power_password(
     ))
 }
 
+struct PowerCredentials {
+    username: String,
+    password: Option<String>,
+    windows_ssh: bool,
+}
+
+async fn resolve_power_credentials(
+    pool: &SqlitePool,
+    claims: &Claims,
+    client: &ControlClient,
+    os: &str,
+    delay_minutes: Option<u32>,
+    requested_user: Option<&str>,
+    requested_password: Option<String>,
+) -> Result<PowerCredentials, (StatusCode, Json<ErrorResponse>)> {
+    let saved: Option<(String, Option<String>)> =
+        if claims.is_admin() && (os == "linux" || delay_minutes.unwrap_or_default() == 0) {
+            let master = client.master.split('@').next().unwrap_or(&client.master);
+            sqlx::query_as(
+                "SELECT c.username, CASE WHEN ? THEN c.password END
+             FROM image_ssh_credentials c JOIN images i ON c.image_id = i.id
+             WHERE (i.id = ? OR i.name = ?) AND i.os_type = ? AND i.status = 'ready'
+             ORDER BY i.id = ? DESC LIMIT 1",
+            )
+            .bind(delay_minutes.unwrap_or_default() == 0 && requested_password.is_none())
+            .bind(master)
+            .bind(master)
+            .bind(os)
+            .bind(master)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| {
+                power_credentials_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read image SSH settings".into(),
+                )
+            })?
+        } else {
+            None
+        };
+
+    let windows_ssh = os == "windows"
+        && delay_minutes.unwrap_or_default() == 0
+        && (saved.is_some()
+            || requested_user.is_some_and(|user| !user.is_empty())
+            || requested_password.is_some());
+    let requested_user = match requested_user {
+        Some("") if saved.is_some() || !windows_ssh && os == "windows" => None,
+        other => other,
+    };
+    if windows_ssh && saved.is_none() && requested_user.is_none() {
+        return Err(power_credentials_error(
+            StatusCode::BAD_REQUEST,
+            "Enter an SSH username for Windows power actions".into(),
+        ));
+    }
+    let username =
+        power_ssh_user(requested_user.or_else(|| saved.as_ref().map(|(user, _)| user.as_str())))
+            .map_err(|message| power_credentials_error(StatusCode::BAD_REQUEST, message))?;
+    let password = requested_password.or_else(|| {
+        saved.and_then(|(user, password)| (user == username).then_some(password).flatten())
+    });
+    Ok(PowerCredentials {
+        username,
+        password,
+        windows_ssh,
+    })
+}
+
+fn power_credentials_error(status: StatusCode, error: String) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        status,
+        Json(ErrorResponse {
+            status: status.as_u16(),
+            error,
+            details: None,
+        }),
+    )
+}
+
 async fn run_immediate_power(
     operation: &str,
     ip: &str,
     master_os: &str,
     force: bool,
-    ssh_username: &str,
-    password: Option<String>,
+    credentials: PowerCredentials,
 ) -> anyhow::Result<(bool, String)> {
-    if let Some(password) = password {
+    if credentials.windows_ssh || credentials.password.is_some() {
         use crate::ssh_executor::{SshConfig, SshExecutor};
 
-        let input = format!("{password}\n");
+        let input = if master_os == "linux" {
+            credentials
+                .password
+                .as_ref()
+                .map(|password| format!("{password}\n"))
+        } else {
+            None
+        };
+        let command = if master_os == "linux" {
+            format!("sudo -S -p '' {}", linux_power_action(operation, force))
+        } else {
+            let action = if operation == "shutdown" { "/s" } else { "/r" };
+            let force = if force { " /f" } else { "" };
+            format!("shutdown.exe {action} /t 0{force}")
+        };
         let ssh = SshExecutor::with_config(SshConfig {
-            username: ssh_username.to_owned(),
-            password: Some(password),
+            username: credentials.username,
+            password: credentials.password,
             ..SshConfig::default()
         });
-        let command = format!("sudo -S -p '' {}", linux_power_action(operation, force));
-        return Ok(
-            match ssh
-                .execute_command_with_input(ip, &command, input.as_bytes())
-                .await
-            {
-                Ok(result) => (
-                    result.exit_code == 0,
-                    "Remote sudo or systemctl failed".into(),
-                ),
-                Err(error) => (false, error.to_string()),
-            },
-        );
+        let result = match input {
+            Some(input) => {
+                ssh.execute_command_with_input(ip, &command, input.as_bytes())
+                    .await
+            }
+            None => ssh.execute_command(ip, &command).await,
+        };
+        return Ok(match result {
+            Ok(result) => (result.exit_code == 0, "Remote power command failed".into()),
+            Err(error) => (false, error.to_string()),
+        });
     }
 
     let output = crate::api::util::run_command(&mut build_power_command(
@@ -550,7 +720,7 @@ async fn run_immediate_power(
         ip,
         master_os,
         force,
-        ssh_username,
+        &credentials.username,
     ))
     .await?;
     Ok((
@@ -839,21 +1009,12 @@ async fn load_control_client(
 /// Handle shutdown request for a client
 pub async fn shutdown_client(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(client_id): Path<String>,
     Json(request): Json<ShutdownRequest>,
 ) -> Result<Json<ControlOperationResponse>, (StatusCode, Json<ErrorResponse>)> {
     let force = request.force.unwrap_or(false);
     let delay_minutes = request.delay_minutes;
-    let ssh_username = power_ssh_user(request.ssh_username.as_deref()).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error,
-                details: None,
-            }),
-        )
-    })?;
 
     info!(
         "Shutdown request for client {} (force={}, delay={:?})",
@@ -890,6 +1051,16 @@ pub async fn shutdown_client(
         })?;
 
     validate_power_password(request.ssh_password.as_deref(), &master_os, delay_minutes)?;
+    let credentials = resolve_power_credentials(
+        &state.db_pool,
+        &claims,
+        &client,
+        &master_os,
+        delay_minutes,
+        request.ssh_username.as_deref(),
+        request.ssh_password,
+    )
+    .await?;
 
     if let Some(delay_minutes) = delay_minutes {
         if delay_minutes > 0 {
@@ -933,7 +1104,7 @@ pub async fn shutdown_client(
                 operation_type: "shutdown".to_string(),
                 master_os: master_os.clone(),
                 force,
-                ssh_username: ssh_username.clone(),
+                ssh_username: credentials.username.clone(),
             };
             let delay_secs = u64::from(delay_minutes) * 60;
             tokio::spawn(async move {
@@ -956,47 +1127,39 @@ pub async fn shutdown_client(
         }
     }
 
-    let (success, message) = match run_immediate_power(
-        "shutdown",
-        ip,
-        &master_os,
-        force,
-        &ssh_username,
-        request.ssh_password,
-    )
-    .await
-    {
-        Ok((true, _)) => {
-            let msg = format!("Shutdown command sent to {} ({})", client.name, ip);
-            info!("{}", msg);
-            (true, msg)
-        }
-        Ok((false, stderr)) => {
-            let msg = format!(
-                "Failed to shutdown {} client ({}): {}",
-                if master_os.contains("linux") {
-                    "Linux"
-                } else {
-                    "Windows"
-                },
-                ip,
-                stderr
-            );
-            error!("{}", msg);
-            (false, msg)
-        }
-        Err(e) => {
-            error!("Failed to execute SSH: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to execute SSH: {}", e),
-                    details: None,
-                }),
-            ));
-        }
-    };
+    let (success, message) =
+        match run_immediate_power("shutdown", ip, &master_os, force, credentials).await {
+            Ok((true, _)) => {
+                let msg = format!("Shutdown command sent to {} ({})", client.name, ip);
+                info!("{}", msg);
+                (true, msg)
+            }
+            Ok((false, stderr)) => {
+                let msg = format!(
+                    "Failed to shutdown {} client ({}): {}",
+                    if master_os.contains("linux") {
+                        "Linux"
+                    } else {
+                        "Windows"
+                    },
+                    ip,
+                    stderr
+                );
+                error!("{}", msg);
+                (false, msg)
+            }
+            Err(e) => {
+                error!("Failed to execute SSH: {}", e);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        error: format!("Failed to execute SSH: {}", e),
+                        details: None,
+                    }),
+                ));
+            }
+        };
 
     // Log the operation
     let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));
@@ -1042,21 +1205,12 @@ pub async fn shutdown_client(
 /// Handle reboot request for a client
 pub async fn reboot_client(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(client_id): Path<String>,
     Json(request): Json<RebootRequest>,
 ) -> Result<Json<ControlOperationResponse>, (StatusCode, Json<ErrorResponse>)> {
     let force = request.force.unwrap_or(false);
     let delay_minutes = request.delay_minutes;
-    let ssh_username = power_ssh_user(request.ssh_username.as_deref()).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error,
-                details: None,
-            }),
-        )
-    })?;
 
     info!(
         "Reboot request for client {} (force={}, delay={:?})",
@@ -1093,6 +1247,16 @@ pub async fn reboot_client(
         })?;
 
     validate_power_password(request.ssh_password.as_deref(), &master_os, delay_minutes)?;
+    let credentials = resolve_power_credentials(
+        &state.db_pool,
+        &claims,
+        &client,
+        &master_os,
+        delay_minutes,
+        request.ssh_username.as_deref(),
+        request.ssh_password,
+    )
+    .await?;
 
     if let Some(delay_minutes) = delay_minutes {
         if delay_minutes > 0 {
@@ -1136,7 +1300,7 @@ pub async fn reboot_client(
                 operation_type: "reboot".to_string(),
                 master_os: master_os.clone(),
                 force,
-                ssh_username: ssh_username.clone(),
+                ssh_username: credentials.username.clone(),
             };
             let delay_secs = u64::from(delay_minutes) * 60;
             tokio::spawn(async move {
@@ -1159,47 +1323,39 @@ pub async fn reboot_client(
         }
     }
 
-    let (success, message) = match run_immediate_power(
-        "reboot",
-        ip,
-        &master_os,
-        force,
-        &ssh_username,
-        request.ssh_password,
-    )
-    .await
-    {
-        Ok((true, _)) => {
-            let msg = format!("Reboot command sent to {} ({})", client.name, ip);
-            info!("{}", msg);
-            (true, msg)
-        }
-        Ok((false, stderr)) => {
-            let msg = format!(
-                "Failed to reboot {} client ({}): {}",
-                if master_os.contains("linux") {
-                    "Linux"
-                } else {
-                    "Windows"
-                },
-                ip,
-                stderr
-            );
-            error!("{}", msg);
-            (false, msg)
-        }
-        Err(e) => {
-            error!("Failed to execute SSH: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to execute SSH: {}", e),
-                    details: None,
-                }),
-            ));
-        }
-    };
+    let (success, message) =
+        match run_immediate_power("reboot", ip, &master_os, force, credentials).await {
+            Ok((true, _)) => {
+                let msg = format!("Reboot command sent to {} ({})", client.name, ip);
+                info!("{}", msg);
+                (true, msg)
+            }
+            Ok((false, stderr)) => {
+                let msg = format!(
+                    "Failed to reboot {} client ({}): {}",
+                    if master_os.contains("linux") {
+                        "Linux"
+                    } else {
+                        "Windows"
+                    },
+                    ip,
+                    stderr
+                );
+                error!("{}", msg);
+                (false, msg)
+            }
+            Err(e) => {
+                error!("Failed to execute SSH: {}", e);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        error: format!("Failed to execute SSH: {}", e),
+                        details: None,
+                    }),
+                ));
+            }
+        };
 
     // Log the operation
     let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));

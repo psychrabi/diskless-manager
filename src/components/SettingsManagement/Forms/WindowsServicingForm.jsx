@@ -14,7 +14,6 @@ const WindowsServicingForm = ({ register }) => (
     <Input
       label="SSH username"
       register={register("worker_username")}
-      placeholder="Administrator"
       autoComplete="username"
     />
     <Input

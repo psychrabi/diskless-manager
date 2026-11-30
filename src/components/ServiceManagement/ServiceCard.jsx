@@ -34,7 +34,7 @@ export default function ServiceCard({
   const { success, error: showError } = useToastStore();
   const [loadingAction, setLoadingAction] = useState(null);
   const [elevation, setElevation] = useState(null);
-  const [adminUsername, setAdminUsername] = useState("admin");
+  const [adminUsername, setAdminUsername] = useState("");
   const [adminPassword, setAdminPassword] = useState("");
 
   const handleAction = async (action, fn) => {
@@ -54,6 +54,12 @@ export default function ServiceCard({
     }
   };
 
+  const closeElevation = () => {
+    setElevation(null);
+    setAdminUsername("");
+    setAdminPassword("");
+  };
+
   const authorizeAndRetry = async (event) => {
     event.preventDefault();
     setLoadingAction(elevation.action);
@@ -63,8 +69,7 @@ export default function ServiceCard({
       await elevation.fn(service.name, response.token);
       const labels = { start: "started", stop: "stopped", restart: "restarted" };
       success(`${service.display_name} ${labels[elevation.action]} successfully`);
-      setElevation(null);
-      setAdminPassword("");
+      closeElevation();
     } catch (e) {
       showError(`Authorization failed: ${e.message || e}`);
     } finally {
@@ -172,7 +177,7 @@ export default function ServiceCard({
       >
         {service.starts_on_boot ? "On boot: on" : "On boot: off"}
       </Button>
-      <Modal isOpen={!!elevation} onClose={() => setElevation(null)} title="Administrator authorization" size="sm">
+      <Modal isOpen={!!elevation} onClose={closeElevation} title="Administrator authorization" size="sm">
         <form onSubmit={authorizeAndRetry} className="space-y-4">
           <p className="text-sm text-muted-foreground">Enter administrator credentials to perform this action.</p>
           <Input label="Administrator username" value={adminUsername} onChange={(e) => setAdminUsername(e.target.value)} required autoComplete="username" />

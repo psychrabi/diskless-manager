@@ -43,6 +43,7 @@ import {
 import { useCallback, useMemo, useState } from "react";
 import CreateSnapshotModal from "./CreateSnapshotModal";
 import ImageHealthDialog from "./ImageHealthDialog";
+import ImageSshModal from "./ImageSshModal";
 import RenameImageModal from "./RenameImageModal";
 import { SnapshotsList } from "./SnapshotsList";
 import ImageVersionModal from "./ImageVersionModal";
@@ -64,12 +65,13 @@ const FILTERS = [
   { id: "linux", label: "Linux" },
 ];
 
-export const ImagesList = ({ masters }) => {
+export const ImagesList = ({ masters, canManageSsh }) => {
   const { setDefaultMaster, handleDeleteImage } = useMasterManager();
   const [openSnapshotCreateModal, setOpenSnapshotCreateModal] = useState(false);
   const [selectedImage, setSelectedImage] = useState("");
   const [openRenameModal, setOpenRenameModal] = useState(false);
   const [recoveryImageName, setRecoveryImageName] = useState(null);
+  const [sshImage, setSshImage] = useState(null);
   const [healthImage, setHealthImage] = useState(null);
   const [openVersionModal, setOpenVersionModal] = useState(false);
   const [openCopyModal, setOpenCopyModal] = useState(false);
@@ -266,6 +268,12 @@ export const ImagesList = ({ masters }) => {
                               <PlusCircle />
                               New snapshot
                             </DropdownMenuItem>
+                            {canManageSsh && master.status === "ready" && (
+                              <DropdownMenuItem onClick={() => setSshImage(master)}>
+                                <Terminal />
+                                SSH settings
+                              </DropdownMenuItem>
+                            )}
                             <DropdownMenuItem onClick={() => handleRenameImage(master)}>
                               <Edit />
                               Rename image
@@ -331,6 +339,7 @@ export const ImagesList = ({ masters }) => {
           selectedImage={selectedImage}
         />
       )}
+      {sshImage && <ImageSshModal image={sshImage} onClose={() => setSshImage(null)} />}
       {openRenameModal && (
         <RenameImageModal
           openRenameModal={openRenameModal}
