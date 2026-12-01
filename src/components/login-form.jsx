@@ -9,8 +9,8 @@ import { Spinner } from "@/components/ui/spinner";
 export function LoginForm({ className, onSubmit, register, errors, isSubmitting, canBootstrap, onCreateAdmin }) {
   return (
     <Card className={cn("w-full border-border bg-card", className)}>
-      <CardHeader className="gap-2 px-6 pt-6 text-left">
-        <h1 className="text-[28px] leading-tight font-semibold tracking-[-0.045em] text-balance">Welcome back</h1>
+      <CardHeader className="gap-2 bg-transparent px-6 pt-6 text-left">
+        <h1 className="text-3xl leading-tight font-[650] tracking-[-0.035em] text-balance">Welcome back</h1>
         <CardDescription className="text-sm leading-6">Sign in to manage your diskless boot server.</CardDescription>
       </CardHeader>
       <CardContent className="px-6 pb-6">

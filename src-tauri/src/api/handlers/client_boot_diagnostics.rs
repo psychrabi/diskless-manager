@@ -49,6 +49,7 @@ pub struct BootDiagnosticsView {
     pub keep_san: bool,
     pub chap_enabled: bool,
     pub ibft_gateway: &'static str,
+    pub boot_nic_instance_id: Option<String>,
     pub boot_nic_ids: Vec<String>,
     pub hardware_architecture: Option<String>,
     pub hardware_firmware: Option<String>,
@@ -76,6 +77,7 @@ fn internal(message: &str, source: impl std::fmt::Display) -> (StatusCode, Json<
 
 #[derive(Debug)]
 struct RecordedInventory {
+    boot_nic_instance_id: Option<String>,
     boot_nic_ids: Vec<String>,
     architecture: Option<String>,
     firmware: Option<String>,
@@ -111,6 +113,7 @@ async fn load_inventory(
         .await?;
     if let Some(profile) = profile {
         return Ok(Some(RecordedInventory {
+            boot_nic_instance_id: None,
             boot_nic_ids: parse_ids(&profile.boot_nic_ids),
             architecture: Some(profile.architecture),
             firmware: Some(profile.firmware),
@@ -119,12 +122,12 @@ async fn load_inventory(
         }));
     }
 
-    let report: Option<(String, String, String)> =
-        windows_hardware::driver_report_details(pool, client.id.as_str()).await?;
-    if let Some((ids, architecture, reported_at)) = report {
+    let report = windows_hardware::driver_report_details(pool, client.id.as_str()).await?;
+    if let Some((ids, architecture, reported_at, boot_nic_instance_id)) = report {
         let boot_nic_ids = parse_ids(&ids);
         if !boot_nic_ids.is_empty() {
             return Ok(Some(RecordedInventory {
+                boot_nic_instance_id,
                 boot_nic_ids,
                 architecture: Some(architecture),
                 firmware: None,
@@ -134,23 +137,24 @@ async fn load_inventory(
         }
     }
 
-    let inventory: Option<(String, String, String, String)> =
+    let inventory =
         windows_hardware::inventory_details(pool, &normalize_mac(&client.mac.to_string())).await?;
-    Ok(
-        inventory.and_then(|(ids, architecture, firmware, observed_at)| {
+    Ok(inventory.and_then(
+        |(ids, architecture, firmware, observed_at, boot_nic_instance_id)| {
             let boot_nic_ids = parse_ids(&ids);
             if boot_nic_ids.is_empty() {
                 return None;
             }
             Some(RecordedInventory {
+                boot_nic_instance_id,
                 boot_nic_ids,
                 architecture: Some(architecture),
                 firmware: Some(firmware),
                 observed_at: Some(observed_at),
                 source: "WinPE inventory",
             })
-        }),
-    )
+        },
+    ))
 }
 
 /// GET /api/clients/{id}/boot-diagnostics
@@ -221,6 +225,9 @@ pub async fn get_boot_diagnostics(
         chap_enabled: client.chap_enabled,
         // Mirrors the Windows SAN-boot script; Linux kernels receive DHCP.
         ibft_gateway: if windows { "0.0.0.0" } else { "dhcp" },
+        boot_nic_instance_id: inventory
+            .as_ref()
+            .and_then(|inventory| inventory.boot_nic_instance_id.clone()),
         boot_nic_ids: inventory
             .as_ref()
             .map(|inventory| inventory.boot_nic_ids.clone())

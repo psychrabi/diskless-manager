@@ -96,6 +96,9 @@ export default function UserManagement() {
       />
       <Card
         title="Users"
+        className="table-panel gap-0 pb-0"
+        headerClass="bg-card p-4"
+        bodyClass="p-0"
         subtitle={`${users.length} user${users.length === 1 ? "" : "s"}`}
         icon={Users}
         actions={ <Button
@@ -107,7 +110,7 @@ export default function UserManagement() {
             Create User
           </Button>}
       >
-        <div className="space-y-3 md:hidden">
+        <div className="space-y-3 p-4 md:hidden">
           {loading && users.length === 0 ? <div className="flex justify-center py-8"><Spinner /></div> : users.length === 0 ? <p className="py-8 text-center text-muted-foreground">No users found</p> : users.map((user) => (
             <article key={user.id} data-testid="user-mobile-card" className="rounded-lg border bg-background p-4">
               <div className="flex items-center justify-between gap-3">
@@ -122,8 +125,8 @@ export default function UserManagement() {
             </article>
           ))}
         </div>
-        <div className="hidden max-h-[70vh] w-full overflow-auto rounded-lg border border-border bg-background md:block">
-          <Table className="w-full">
+        <div className="hidden max-h-[70vh] overflow-auto md:block">
+          <Table aria-label="Users">
             <TableHeader>
               <TableRow>
                 <TableHead>Username</TableHead>

@@ -664,9 +664,10 @@ pub async fn update_client(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Extension(claims): Extension<crate::types::Claims>,
-    Json(request): Json<UpdateClientRequest>,
+    Json(mut request): Json<UpdateClientRequest>,
 ) -> Result<Json<Client>, (StatusCode, Json<ErrorResponse>)> {
-    info!("Updating client: {:?}", request);
+    request.writeback = None;
+    info!("Updating client");
     let _client_guard = state.client_mutations.lock_client(&id).await;
 
     // ------------------------------------------------------------------------
@@ -1543,6 +1544,62 @@ fn client_master_reservation_conflict() -> (StatusCode, Json<ErrorResponse>) {
     )
 }
 
+fn is_recorded_writeback_destination(client: &Client, desired: &ClientStorageSpec) -> bool {
+    desired.owns_dataset()
+        && client.writeback.as_deref() == Some(desired.dataset.as_str())
+        && client.master != desired.dataset
+        && desired.dataset.rsplit('/').next()
+            == Some(format!("{}-disk", client.name.trim().to_uppercase()).as_str())
+}
+
+async fn recover_recorded_writeback(
+    state: &AppState,
+    client: &Client,
+    desired: &ClientStorageSpec,
+    current: &mut ClientStorage,
+) -> anyhow::Result<()> {
+    let storage = &state.application.storage;
+    let dataset = &desired.dataset;
+    crate::validation::validate_managed_dataset(
+        dataset,
+        &crate::config::get_zpool_name(&state.config),
+    )?;
+    if !storage.volume_exists(dataset)? {
+        return Ok(());
+    }
+
+    let origin = storage
+        .clone_origin(dataset)?
+        .filter(|origin| {
+            origin
+                .split_once('@')
+                .is_some_and(|(master, _)| master == client.master)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("writeback clone origin does not match the recorded master")
+        })?;
+
+    let mut owned = desired.clone();
+    owned.target_iqn = current.target_iqn().to_owned();
+    owned.backstore = current.backstore().to_owned();
+    crate::application::client_lifecycle::validate_unshared_storage(state, &client.id, &owned)
+        .await?;
+    anyhow::ensure!(
+        storage.volume_exists(desired.source.value())?,
+        "replacement snapshot does not exist"
+    );
+    storage.validate_unmounted(dataset)?;
+    let device = owned.block_device();
+    anyhow::ensure!(
+        !crate::infrastructure::nvmeof::block_device_is_exported(&device)?,
+        "writeback is exported over NVMe-oF"
+    );
+    current.source = StorageSource::Snapshot(origin);
+    current.volume.dataset.clone_from(dataset);
+    current.volume.block_device = device;
+    Ok(())
+}
+
 async fn update_client_assignment(
     state: AppState,
     manager: ClientManager,
@@ -1776,123 +1833,6 @@ async fn update_client_assignment(
 
     let new_snapshot = request.snapshot.as_deref();
 
-    // ------------------------------------------------------------------------
-    // Remove current storage first.
-    //
-    // This allows us to safely replace:
-    //
-    //     old snapshot clone
-    //
-    // with:
-    //
-    //     new snapshot clone
-    //
-    // or:
-    //
-    //     master volume
-    // ------------------------------------------------------------------------
-
-    if !is_unprovisioned_enrollment(&existing_client) {
-        let mut current_storage = storage_from_client(&state.config, &settings, &existing_client)
-            .await
-            .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error,
-                    }),
-                )
-            })?;
-
-        if let Some(dataset) = existing_client.writeback.as_deref().filter(|value| {
-            current_storage.owns_dataset()
-                && !value.is_empty()
-                && *value != current_storage.dataset()
-        }) {
-            crate::validation::validate_managed_dataset(
-                dataset,
-                &crate::config::get_zpool_name(&state.config),
-            )
-            .map_err(|error| {
-                (
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        status: 409,
-                        error: format!("Invalid persisted client writeback: {error}"),
-                    }),
-                )
-            })?;
-            if dataset == existing_client.master {
-                return Err((
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        status: 409,
-                        error: "Client writeback cannot be its master image".into(),
-                    }),
-                ));
-            }
-            current_storage.volume.block_device = format!("/dev/zvol/{dataset}").into();
-            current_storage.volume.dataset = dataset.to_owned();
-        }
-        if let Some(backstore) = existing_client
-            .block_store
-            .as_deref()
-            .filter(|value| !value.is_empty())
-        {
-            current_storage.volume.backstore = backstore.to_owned();
-        }
-
-        // Refuse to rebuild storage under an active session; tearing down its LUN corrupts it.
-        let sessions =
-            crate::infrastructure::iscsi::target_has_active_sessions(current_storage.target_iqn())
-                .map_err(|error| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            status: 500,
-                            error: format!("Failed to check iSCSI sessions: {}", error),
-                        }),
-                    )
-                })?;
-        crate::core::reconciliation::ensure_storage_repair_safe(
-            current_storage.target_iqn(),
-            sessions,
-        )
-        .map_err(|error| {
-            (
-                StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    status: 409,
-                    error: error.to_string(),
-                }),
-            )
-        })?;
-
-        state
-            .application
-            .storage
-            .destroy_client_storage(&current_storage)
-            .map_err(|error| {
-                tracing::error!(
-                    "Failed to remove existing storage for client '{}': {:#}",
-                    existing_client.name,
-                    error
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to remove existing storage: {error:#}"),
-                    }),
-                )
-            })?;
-    }
-
-    // ------------------------------------------------------------------------
-    // Create desired new storage.
-    // ------------------------------------------------------------------------
-
     let mut storage_spec = build_storage_spec(
         &state.config,
         &settings,
@@ -1946,6 +1886,126 @@ async fn update_client_assignment(
     storage_spec.chap = chap_creds.clone();
 
     preserve_persisted_target_iqn(&mut storage_spec, &existing_client);
+
+    if !is_unprovisioned_enrollment(&existing_client) {
+        let mut current_storage = storage_from_client(&state.config, &settings, &existing_client)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        error,
+                    }),
+                )
+            })?;
+
+        if let Some(dataset) = existing_client.writeback.as_deref().filter(|value| {
+            current_storage.owns_dataset()
+                && !value.is_empty()
+                && *value != current_storage.dataset()
+        }) {
+            crate::validation::validate_managed_dataset(
+                dataset,
+                &crate::config::get_zpool_name(&state.config),
+            )
+            .map_err(|error| {
+                (
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        status: 409,
+                        error: format!("Invalid persisted client writeback: {error}"),
+                    }),
+                )
+            })?;
+            if dataset == existing_client.master {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        status: 409,
+                        error: "Client writeback cannot be its master image".into(),
+                    }),
+                ));
+            }
+            current_storage.volume.block_device = format!("/dev/zvol/{dataset}").into();
+            current_storage.volume.dataset = dataset.to_owned();
+        }
+        if let Some(backstore) = existing_client
+            .block_store
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            current_storage.volume.backstore = backstore.to_owned();
+        }
+
+        // Legacy records can retain a writeback after losing their snapshot assignment.
+        // Only inspect the recorded clone when it would block this reassignment.
+        if !current_storage.owns_dataset()
+            && is_recorded_writeback_destination(&existing_client, &storage_spec)
+        {
+            recover_recorded_writeback(
+                &state,
+                &existing_client,
+                &storage_spec,
+                &mut current_storage,
+            )
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        status: 409,
+                        error: format!("Cannot replace existing writeback: {error:#}"),
+                    }),
+                )
+            })?;
+        }
+
+        // Refuse to rebuild storage under an active session; tearing down its LUN corrupts it.
+        let sessions =
+            crate::infrastructure::iscsi::target_has_active_sessions(current_storage.target_iqn())
+                .map_err(|error| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse {
+                            status: 500,
+                            error: format!("Failed to check iSCSI sessions: {}", error),
+                        }),
+                    )
+                })?;
+        crate::core::reconciliation::ensure_storage_repair_safe(
+            current_storage.target_iqn(),
+            sessions,
+        )
+        .map_err(|error| {
+            (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    status: 409,
+                    error: error.to_string(),
+                }),
+            )
+        })?;
+
+        state
+            .application
+            .storage
+            .destroy_client_storage(&current_storage)
+            .map_err(|error| {
+                tracing::error!(
+                    "Failed to remove existing storage for client '{}': {:#}",
+                    existing_client.name,
+                    error
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        error: format!("Failed to remove existing storage: {error:#}"),
+                    }),
+                )
+            })?;
+    }
 
     let storage = state
         .application
@@ -2408,6 +2468,42 @@ mod error_contract_tests {
             block_device: None,
             target_iqn: None,
         }
+    }
+
+    #[tokio::test]
+    async fn assignment_recognizes_only_the_clients_recorded_writeback_collision() {
+        let config = crate::config::RuntimeConfig::default();
+        let settings = crate::core::config::Settings::default();
+        let mut request = client_request("diskless/images/unavailable");
+        request.snapshot = None;
+        let mut client = super::Client::new(request).unwrap();
+        let dataset = "diskless/writeback/PC001-disk";
+        let mut desired = super::build_storage_spec(
+            &config,
+            &settings,
+            &client.id,
+            &client.name,
+            "diskless/images/new",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!super::is_recorded_writeback_destination(&client, &desired));
+
+        desired.source = super::StorageSource::Snapshot("diskless/images/new@ready".into());
+        desired.dataset = dataset.into();
+        assert!(!super::is_recorded_writeback_destination(&client, &desired));
+
+        client.writeback = Some(dataset.into());
+        assert!(super::is_recorded_writeback_destination(&client, &desired));
+
+        client.name = "PC002".into();
+        assert!(!super::is_recorded_writeback_destination(&client, &desired));
+
+        client.name = "PC001".into();
+        client.master = dataset.into();
+        assert!(!super::is_recorded_writeback_destination(&client, &desired));
     }
 
     async fn ready_revision(pool: &sqlx::SqlitePool, packages: &[&str]) -> String {

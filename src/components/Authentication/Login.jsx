@@ -67,16 +67,16 @@ const Login = () => {
 
   return (
     <div className="grid min-h-svh lg:grid-cols-[1.06fr_0.94fr]">
-      <section className="relative hidden overflow-hidden bg-[#0d0f14] p-10 text-white lg:flex lg:flex-col lg:justify-between xl:p-14">
+      <section className="relative hidden overflow-hidden bg-sidebar p-10 text-white lg:flex lg:flex-col lg:justify-between xl:p-14">
         <div className="hero-grid pointer-events-none absolute inset-0 opacity-70" aria-hidden="true" />
-        <div className="pointer-events-none absolute -top-24 -left-28 size-[460px] rounded-full bg-[#b9a5ff]/10 blur-3xl" aria-hidden="true" />
+        <div className="pointer-events-none absolute -top-24 -left-28 size-[460px] rounded-full bg-sidebar-primary/10 blur-3xl" aria-hidden="true" />
         <div className="relative">
-          <Brand inverted subtitle="Boot server control" titleClassName="text-white" subtitleClassName="text-white/45" />
+          <Brand inverted subtitle="Boot server control" titleClassName="text-white" subtitleClassName="text-white/65" />
         </div>
 
         <div className="relative max-w-xl py-10">
-          <span className="inline-flex items-center gap-2 rounded-[4px] border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[10px] font-semibold tracking-[0.14em] uppercase text-white/55">
-            <span className="size-1.5 rounded-full bg-[#b9a5ff]" />
+          <span className="inline-flex items-center gap-2 rounded-sm border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[10px] font-semibold tracking-[0.14em] uppercase text-white/65">
+            <span className="size-1.5 rounded-full bg-sidebar-primary" />
             Diskless boot control plane
           </span>
           <h2 className="mt-6 text-[clamp(2.5rem,4.4vw,4rem)] leading-[1.02] font-semibold tracking-[-0.055em]">
@@ -84,9 +84,9 @@ const Login = () => {
             <br />
             Every machine.
             <br />
-            <span className="text-[#b9a5ff]">Zero local disks.</span>
+            <span className="text-sidebar-primary">Zero local disks.</span>
           </h2>
-          <p className="mt-5 max-w-md text-sm leading-6 text-white/55">
+          <p className="mt-5 max-w-md text-sm leading-6 text-white/65">
             Provision clients, stream their storage, and recover a machine without touching a single local drive.
           </p>
 
@@ -95,26 +95,26 @@ const Login = () => {
               <div className="flex items-center gap-1.5" aria-hidden="true">
                 <span className="size-1.5 rounded-full bg-white/20" />
                 <span className="size-1.5 rounded-full bg-white/20" />
-                <span className="size-1.5 rounded-full bg-[#b9a5ff]/80" />
+                <span className="size-1.5 rounded-full bg-sidebar-primary/80" />
               </div>
-              <span className="font-mono-data text-[10px] tracking-[0.14em] text-white/55 uppercase">
+              <span className="font-mono-data text-[10px] tracking-[0.14em] text-white/65 uppercase">
                 boot sequence
               </span>
             </div>
             <div className="divide-y divide-white/6 px-4">
               {bootLines.map((line) => (
                 <div key={line.label} className="flex items-center gap-3 py-3 font-mono-data text-[11px]">
-                  <CheckCircle2 className="size-3.5 shrink-0 text-[#b9a5ff]" aria-hidden="true" />
-                  <span className="w-14 shrink-0 text-white/55">{line.label}</span>
+                  <CheckCircle2 className="size-3.5 shrink-0 text-sidebar-primary" aria-hidden="true" />
+                  <span className="w-14 shrink-0 text-white/65">{line.label}</span>
                   <span className="min-w-0 flex-1 truncate text-white/80">{line.detail}</span>
-                  <span className="shrink-0 text-white/55">{line.meta}</span>
+                  <span className="shrink-0 text-white/65">{line.meta}</span>
                 </div>
               ))}
             </div>
           </div>
         </div>
 
-        <div className="relative flex gap-10 text-[11px] text-white/40">
+        <div className="relative flex gap-10 text-[11px] text-white/60">
           <div>
             <p className="font-mono-data text-[12px] font-medium text-white/80">PXE</p>
             <p className="mt-1">network boot</p>

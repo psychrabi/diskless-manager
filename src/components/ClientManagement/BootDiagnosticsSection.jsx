@@ -140,6 +140,9 @@ export default function BootDiagnosticsSection({ clientId }) {
           <p className="text-xs text-muted-foreground">{gatewayHint(data.ibft_gateway)}</p>
 
           <dl className="grid gap-0.5 border-t border-border/60 pt-3">
+            {data.boot_nic_instance_id && (
+              <Row label="Boot NIC instance" mono>{data.boot_nic_instance_id}</Row>
+            )}
             <Row label="Boot NICs" mono>
               {data.boot_nic_ids?.length ? data.boot_nic_ids.join(", ") : "None recorded"}
             </Row>

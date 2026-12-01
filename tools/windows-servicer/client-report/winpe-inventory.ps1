@@ -123,6 +123,7 @@ try {
 }
 
 $payload = @{
+    boot_nic_instance_id = $bootDevice.PNPDeviceID
     boot_nic_ids = @($bootIds)
     secondary_ids = @($secondaryIds)
     architecture = $arch

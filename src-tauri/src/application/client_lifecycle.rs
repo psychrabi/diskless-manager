@@ -239,7 +239,7 @@ pub async fn delete_writeback_locked(state: &AppState, client: &Client) -> Resul
         persisted_device == spec.block_device().to_string_lossy(),
         "persisted block device does not match writeback dataset"
     );
-    validate_unshared_storage(state, client, &spec).await?;
+    validate_unshared_storage(state, client.id.as_str(), &spec).await?;
     let selected_games = if client.use_game_disk {
         crate::core::reconciliation::stored_game_selection(&state.db_pool, client.id.as_str())
             .await?
@@ -298,15 +298,15 @@ fn selected_owned_game_clones(
         .collect()
 }
 
-async fn validate_unshared_storage(
+pub(crate) async fn validate_unshared_storage(
     state: &AppState,
-    client: &Client,
+    client_id: &str,
     spec: &ClientStorageSpec,
 ) -> Result<()> {
     let other: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM clients WHERE id <> ? AND (block_device = ? OR block_store = ? OR writeback = ? OR target_iqn = ? OR master = ?)",
     )
-    .bind(client.id.as_str())
+    .bind(client_id)
     .bind(spec.block_device().to_string_lossy().as_ref())
     .bind(&spec.backstore)
     .bind(&spec.dataset)
@@ -570,7 +570,7 @@ async fn process(state: &AppState, client: &Client) -> Result<()> {
                 if now < saved.retry_after {
                     return Ok(());
                 }
-                validate_unshared_storage(state, client, &operation.spec).await?;
+                validate_unshared_storage(state, client.id.as_str(), &operation.spec).await?;
                 persist_deletion(state, client.id.as_str(), &mut operation, true).await?;
                 return Ok(());
             }
@@ -826,7 +826,7 @@ pub async fn retry_pending_recovery(state: &AppState, id: &str) -> Result<bool> 
     match parsed {
         PendingJournal::Deletion(mut operation) => {
             validate_deletion_owner(&state.db_pool, &client, &operation).await?;
-            validate_unshared_storage(state, &client, &operation.spec).await?;
+            validate_unshared_storage(state, client.id.as_str(), &operation.spec).await?;
             if let Err(error) = persist_deletion(state, id, &mut operation, true).await {
                 record_manual_recovery_failure(&state.db_pool, id, failures, &error).await?;
                 return Err(error).context("storage deletion retry failed");

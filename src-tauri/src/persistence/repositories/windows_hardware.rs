@@ -3,9 +3,9 @@ use sqlx::SqlitePool;
 pub(crate) async fn driver_report_details(
     pool: &SqlitePool,
     client_id: &str,
-) -> Result<Option<(String, String, String)>, sqlx::Error> {
+) -> Result<Option<(String, String, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT boot_nic_ids, architecture, reported_at FROM windows_driver_reports WHERE client_id = ?",
+        "SELECT boot_nic_ids, architecture, reported_at, boot_nic_instance_id FROM windows_driver_reports WHERE client_id = ?",
     )
     .bind(client_id)
     .fetch_optional(pool)
@@ -15,9 +15,9 @@ pub(crate) async fn driver_report_details(
 pub(crate) async fn inventory_details(
     pool: &SqlitePool,
     mac: &str,
-) -> Result<Option<(String, String, String, String)>, sqlx::Error> {
+) -> Result<Option<(String, String, String, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT boot_nic_ids, architecture, firmware, observed_at FROM windows_nic_inventory WHERE lower(replace(replace(mac, ':', ''), '-', '')) = ? LIMIT 1",
+        "SELECT boot_nic_ids, architecture, firmware, observed_at, boot_nic_instance_id FROM windows_nic_inventory WHERE lower(replace(replace(mac, ':', ''), '-', '')) = ? LIMIT 1",
     )
     .bind(mac)
 .fetch_optional(pool)
@@ -73,6 +73,7 @@ pub(crate) struct DriverReport<'a> {
     pub windows_version: &'a str,
     pub architecture: &'a str,
     pub boot_nic_ids: &'a str,
+    pub boot_nic_instance_id: Option<&'a str>,
     pub package_ids: &'a str,
     pub peer_address: &'a str,
     pub reported_at: &'a str,
@@ -80,16 +81,17 @@ pub(crate) struct DriverReport<'a> {
 
 pub(crate) async fn upsert_driver_report(
     pool: &SqlitePool,
-    record: DriverReport<'_>,
+    record: &DriverReport<'_>,
 ) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
     sqlx::query(
         r#"INSERT INTO windows_driver_reports
-        (client_id, windows_version, architecture, boot_nic_ids, package_ids, peer_address, reported_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        (client_id, windows_version, architecture, boot_nic_ids, boot_nic_instance_id, package_ids, peer_address, reported_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(client_id) DO UPDATE SET
             windows_version = excluded.windows_version,
             architecture = excluded.architecture,
             boot_nic_ids = excluded.boot_nic_ids,
+            boot_nic_instance_id = excluded.boot_nic_instance_id,
             package_ids = excluded.package_ids,
             peer_address = excluded.peer_address,
             reported_at = excluded.reported_at"#,
@@ -98,6 +100,7 @@ pub(crate) async fn upsert_driver_report(
     .bind(record.windows_version)
     .bind(record.architecture)
     .bind(record.boot_nic_ids)
+    .bind(record.boot_nic_instance_id)
     .bind(record.package_ids)
     .bind(record.peer_address)
     .bind(record.reported_at)
@@ -109,6 +112,7 @@ pub(crate) struct NicInventory<'a> {
     pub mac: &'a str,
     pub client_id: &'a str,
     pub boot_nic_ids: &'a str,
+    pub boot_nic_instance_id: Option<&'a str>,
     pub secondary_ids: &'a str,
     pub architecture: &'a str,
     pub firmware: &'a str,
@@ -123,11 +127,12 @@ pub(crate) async fn upsert_nic_inventory(
 ) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
     sqlx::query(
         r#"INSERT INTO windows_nic_inventory
-        (mac, client_id, boot_nic_ids, secondary_ids, architecture, firmware, subvendor_id, subdevice_id, observed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (mac, client_id, boot_nic_ids, boot_nic_instance_id, secondary_ids, architecture, firmware, subvendor_id, subdevice_id, observed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(mac) DO UPDATE SET
             client_id = excluded.client_id,
             boot_nic_ids = excluded.boot_nic_ids,
+            boot_nic_instance_id = excluded.boot_nic_instance_id,
             secondary_ids = excluded.secondary_ids,
             architecture = excluded.architecture,
             firmware = excluded.firmware,
@@ -138,6 +143,7 @@ pub(crate) async fn upsert_nic_inventory(
         .bind(record.mac)
     .bind(record.client_id)
     .bind(record.boot_nic_ids)
+    .bind(record.boot_nic_instance_id)
     .bind(record.secondary_ids)
     .bind(record.architecture)
     .bind(record.firmware)

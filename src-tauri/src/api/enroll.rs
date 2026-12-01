@@ -548,6 +548,7 @@ async fn submit_inventory(
             mac: parsed.as_str(),
             client_id: &client_id,
             boot_nic_ids: &serde_json::to_string(&validated.boot_nic_ids).unwrap_or_default(),
+            boot_nic_instance_id: validated.boot_nic_instance_id.as_deref(),
             secondary_ids: &serde_json::to_string(&validated.secondary_ids).unwrap_or_default(),
             architecture: &validated.architecture,
             firmware: &validated.firmware.to_string(),
@@ -856,6 +857,7 @@ mod tests {
     fn inventory_body() -> serde_json::Value {
         serde_json::json!({
             "boot_nic_ids": ["PCI\\VEN_8086&DEV_15F3"],
+            "boot_nic_instance_id": r"PCI\VEN_8086&DEV_15F3\3&11583659&0&FE",
             "secondary_ids": ["PCI\\VEN_10EC&DEV_8168"],
             "architecture": "AMD64",
             "firmware": "uefi",
@@ -1370,8 +1372,8 @@ mod tests {
         let (status, body) = post_inventory(&state, "02:00:00:00:00:09", inventory_body()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ok"], true);
-        let row: (String, Option<String>) = sqlx::query_as(
-            "SELECT boot_nic_ids, client_id FROM windows_nic_inventory WHERE mac = ?",
+        let row: (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT boot_nic_ids, client_id, boot_nic_instance_id FROM windows_nic_inventory WHERE mac = ?",
         )
         .bind("02:00:00:00:00:09")
         .fetch_one(&state.db_pool)
@@ -1379,6 +1381,10 @@ mod tests {
         .unwrap();
         assert!(row.0.contains("VEN_8086"));
         assert_eq!(row.1.as_deref(), Some("inventory-client"));
+        assert_eq!(
+            row.2.as_deref(),
+            Some(r"PCI\VEN_8086&DEV_15F3\3&11583659&0&FE")
+        );
     }
 
     #[tokio::test]

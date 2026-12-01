@@ -32,6 +32,9 @@ pub struct ClientReport {
     pub windows_version: String,
     pub architecture: String,
     pub boot_nic_ids: Vec<String>,
+    /// Exact Plug and Play instance of the adapter carrying the system disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_nic_instance_id: Option<String>,
     /// Exact candidate image revision under test. Set only on a designated
     /// test client via the reporter configuration; otherwise absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -523,6 +526,7 @@ fn report_flow(config: ReporterConfig, log: &ClientLog) -> Result<()> {
         windows_version,
         architecture,
         boot_nic_ids: boot.hardware_ids.clone(),
+        boot_nic_instance_id: Some(boot.pnp_device_id.clone()),
         image_revision: config
             .image_revision
             .clone()
@@ -1148,6 +1152,7 @@ mod tests {
             windows_version: "Windows 11 23H2".into(),
             architecture: "x64".into(),
             boot_nic_ids: vec!["PCI\\VEN_8086&DEV_15F3".into()],
+            boot_nic_instance_id: Some(r"PCI\VEN_8086&DEV_15F3\3&11583659&0&FE".into()),
         };
         report.validate().unwrap();
         let json = serde_json::to_string(&report).unwrap();
@@ -1220,6 +1225,7 @@ mod tests {
             windows_version: "Windows 11 23H2".into(),
             architecture: "x64".into(),
             boot_nic_ids: vec!["PCI\\VEN_8086&DEV_15F3".into()],
+            boot_nic_instance_id: None,
             image_revision: Some("rev-9".into()),
             boot_nic_id: Some("PCI\\VEN_8086&DEV_15F3".into()),
         };
@@ -1264,6 +1270,7 @@ mod tests {
             windows_version: "Windows 11 23H2".into(),
             architecture: "x64".into(),
             boot_nic_ids: vec!["PCI\\VEN_8086&DEV_15F3".into()],
+            boot_nic_instance_id: None,
             image_revision: None,
             boot_nic_id: None,
         };

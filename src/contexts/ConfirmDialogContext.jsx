@@ -1,6 +1,8 @@
 import { Label } from "@/components/ui/label";
 import { Input as TextInput } from "@/components/ui/input";
 import { Button, Modal } from "@/components/ui";
+import { useToastStore } from "@/store/useToastStore";
+import { Copy } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import { ConfirmDialogContext } from "./confirmDialog";
 
@@ -24,6 +26,7 @@ export const ConfirmDialogProvider = ({ children }) => {
   });
 
   const resolverRef = useRef(null);
+  const confirmationValueRef = useRef(null);
 
   const confirm = useCallback((opts = {}) => {
     return new Promise((resolve) => {
@@ -62,6 +65,33 @@ export const ConfirmDialogProvider = ({ children }) => {
 
   const typingMatched =
     !options.requireTyping || inputValue.trim() === options.typingValue;
+
+  const copyConfirmationValue = async () => {
+    const { success, error } = useToastStore.getState();
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(options.typingValue);
+      } else {
+        // Clipboard API access requires a secure context, and LAN installs can use HTTP.
+        const selection = window.getSelection();
+        if (!selection || !confirmationValueRef.current) throw new Error("No text to copy");
+        const previousRange = selection.rangeCount ? selection.getRangeAt(0) : null;
+        const range = document.createRange();
+        range.selectNodeContents(confirmationValueRef.current);
+        selection.removeAllRanges();
+        try {
+          selection.addRange(range);
+          if (!document.execCommand?.("copy")) throw new Error("Clipboard unavailable");
+        } finally {
+          selection.removeAllRanges();
+          if (previousRange) selection.addRange(previousRange);
+        }
+      }
+      success("Confirmation value copied");
+    } catch {
+      error("Could not copy confirmation value", "Select and copy the value manually, or type it into the field.");
+    }
+  };
 
   const handleConfirm = useCallback(() => {
     if (options.requireTyping && !typingMatched) return;
@@ -111,13 +141,18 @@ export const ConfirmDialogProvider = ({ children }) => {
                 }}
               />
               {options.requireTyping && (
-                <p className="text-xs text-muted-foreground">
-                  Type{" "}
-                  <span className="font-mono-data font-semibold text-foreground">
-                    {options.typingValue}
-                  </span>{" "}
-                  to confirm.
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="min-w-0 text-xs text-muted-foreground">
+                    Type{" "}
+                    <span ref={confirmationValueRef} className="font-mono-data font-semibold break-all text-foreground">
+                      {options.typingValue}
+                    </span>{" "}
+                    to confirm.
+                  </p>
+                  <Button variant="outline" size="sm" icon={Copy} aria-label="Copy confirmation value" onClick={copyConfirmationValue}>
+                    Copy
+                  </Button>
+                </div>
               )}
             </div>
           )}

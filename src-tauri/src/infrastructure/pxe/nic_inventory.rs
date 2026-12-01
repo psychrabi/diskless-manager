@@ -44,6 +44,7 @@ impl std::str::FromStr for FirmwareInterface {
 pub struct NicInventoryPayload {
     #[serde(default)]
     pub boot_nic_ids: Vec<String>,
+    pub boot_nic_instance_id: Option<String>,
     #[serde(default)]
     pub secondary_ids: Vec<String>,
     #[serde(default)]
@@ -60,6 +61,7 @@ pub struct NicInventoryPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedNicInventory {
     pub boot_nic_ids: Vec<String>,
+    pub boot_nic_instance_id: Option<String>,
     pub secondary_ids: Vec<String>,
     pub architecture: String,
     pub firmware: FirmwareInterface,
@@ -85,6 +87,8 @@ pub fn parse_inventory_payload(
     if boot_nic_ids.is_empty() {
         anyhow::bail!("at least one Boot NIC hardware ID is required");
     }
+    let boot_nic_instance_id =
+        validate_boot_nic_instance_id(payload.boot_nic_instance_id.as_deref())?;
     let secondary_ids = normalize_hardware_ids(&payload.secondary_ids)
         .map_err(|message| anyhow::anyhow!("{message}"))?;
     let secondary_ids = secondary_ids
@@ -119,6 +123,7 @@ pub fn parse_inventory_payload(
         .to_string();
     Ok(ValidatedNicInventory {
         boot_nic_ids,
+        boot_nic_instance_id: boot_nic_instance_id.map(str::to_owned),
         secondary_ids,
         architecture,
         firmware,
@@ -135,6 +140,25 @@ pub fn parse_inventory_payload(
     })
 }
 
+pub(crate) fn validate_boot_nic_instance_id(value: Option<&str>) -> anyhow::Result<Option<&str>> {
+    let boot_nic_instance_id = value.map(str::trim);
+    if let Some(id) = boot_nic_instance_id {
+        let parts: Vec<_> = id.split('\\').collect();
+        if id.len() > 200
+            || parts.len() != 3
+            || parts.iter().any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_&-.{}".contains(&byte))
+            })
+        {
+            anyhow::bail!("invalid Boot NIC instance ID");
+        }
+    }
+    Ok(boot_nic_instance_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +166,7 @@ mod tests {
     fn payload(boot: &[&str], secondary: &[&str]) -> NicInventoryPayload {
         NicInventoryPayload {
             boot_nic_ids: boot.iter().map(|value| value.to_string()).collect(),
+            boot_nic_instance_id: None,
             secondary_ids: secondary.iter().map(|value| value.to_string()).collect(),
             architecture: Some("AMD64".to_string()),
             firmware: Some("UEFI".to_string()),
@@ -164,6 +189,18 @@ mod tests {
     }
 
     #[test]
+    fn preserves_instance_id_separately_from_hardware_ids() {
+        let mut report = payload(&[r"PCI\VEN_8086&DEV_15F3"], &[]);
+        let id = r"PCI\VEN_8086&DEV_15F3\3&11583659&0&FE";
+        report.boot_nic_instance_id = Some(id.into());
+        let validated = parse_inventory_payload(&report).unwrap();
+        assert_eq!(validated.boot_nic_instance_id.as_deref(), Some(id));
+        assert_eq!(validated.boot_nic_ids, [r"PCI\VEN_8086&DEV_15F3"]);
+        report.boot_nic_instance_id = Some(r"PCI\VEN_8086&DEV_15F3\bad;value".into());
+        assert!(parse_inventory_payload(&report).is_err());
+    }
+
+    #[test]
     fn missing_boot_nic_is_rejected() {
         assert!(parse_inventory_payload(&payload(&[], &["PCI\\VEN_10EC&DEV_8168"])).is_err());
     }
@@ -181,6 +218,7 @@ mod tests {
     fn secondary_adapter_never_satisfies_the_boot_requirement() {
         let payload = NicInventoryPayload {
             boot_nic_ids: Vec::new(),
+            boot_nic_instance_id: None,
             secondary_ids: vec!["PCI\\VEN_10EC&DEV_8168".to_string()],
             architecture: None,
             firmware: None,
@@ -196,6 +234,7 @@ mod tests {
         let many: Vec<String> = (0..17).map(|index| format!("ID{index}")).collect();
         assert!(parse_inventory_payload(&NicInventoryPayload {
             boot_nic_ids: many,
+            boot_nic_instance_id: None,
             secondary_ids: Vec::new(),
             architecture: None,
             firmware: None,

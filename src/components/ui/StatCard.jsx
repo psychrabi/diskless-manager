@@ -36,10 +36,10 @@ export function StatCard({
     >
       <div className="flex items-start justify-between gap-2 sm:gap-4">
         <div className="min-w-0">
-          <p className="text-[10px] font-semibold tracking-[0.14em] uppercase text-muted-foreground xl:text-[11px]">
+          <p className="text-xs font-medium text-muted-foreground xl:text-[13px]">
             {label}
           </p>
-          <p className="mt-2.5 text-[30px] leading-none font-semibold tracking-[-0.04em] tabular-nums text-foreground xl:text-[34px]">
+          <p className="mt-2.5 text-[30px] leading-none font-[650] tracking-[-0.04em] tabular-nums text-foreground xl:text-[34px]">
             {value}
           </p>
           {hint && <p className="mt-2 line-clamp-3 text-xs leading-4 text-muted-foreground xl:text-[13px] xl:leading-5">{hint}</p>}
@@ -56,7 +56,7 @@ export function StatCard({
         )}
       </div>
       {pct != null && (
-        <div className="mt-3.5 h-1.5 overflow-hidden bg-muted">
+        <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-muted">
           <div
             className={cn(
               "meter-track h-full transition-[width] duration-500",

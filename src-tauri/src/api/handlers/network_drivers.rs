@@ -183,6 +183,8 @@ pub struct WindowsDriverReportRequest {
     pub architecture: String,
     #[serde(default)]
     pub boot_nic_ids: Vec<String>,
+    #[serde(default)]
+    pub boot_nic_instance_id: Option<String>,
     /// Exact candidate image revision this boot claims, when the reporter
     /// runs on a designated test client. Absent for plain driver reports.
     #[serde(default)]
@@ -249,6 +251,11 @@ pub async fn submit_report(
     )
     .map_err(|e| bad_request(format!("invalid report JSON: {e}")))?;
     let boot_nic_ids = normalize_report_ids(&report.boot_nic_ids).map_err(bad_request)?;
+    let boot_nic_instance_id =
+        crate::infrastructure::pxe::nic_inventory::validate_boot_nic_instance_id(
+            report.boot_nic_instance_id.as_deref(),
+        )
+        .map_err(|error| bad_request(error.to_string()))?;
     if boot_nic_ids.is_empty() {
         return Err(bad_request(
             "at least one Boot NIC hardware ID is required".to_string(),
@@ -301,11 +308,12 @@ pub async fn submit_report(
     let reported_at = chrono::Utc::now().to_rfc3339();
     windows_hardware::upsert_driver_report(
         &state.db_pool,
-        windows_hardware::DriverReport {
+        &windows_hardware::DriverReport {
             client_id: client.id.as_ref(),
             windows_version: report.windows_version.trim(),
             architecture: report.architecture.trim(),
             boot_nic_ids: &serde_json::to_string(&boot_nic_ids).unwrap_or_default(),
+            boot_nic_instance_id,
             package_ids: &serde_json::to_string(
                 &package_id.clone().into_iter().collect::<Vec<_>>(),
             )
@@ -593,6 +601,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn driver_report_retains_the_exact_boot_nic_instance() {
+        let state = report_identity_state().await;
+        let instance = r"PCI\VEN_8086&DEV_15F3\3&11583659&0&FE";
+        let mut report = windows_hardware::DriverReport {
+            client_id: "report-a",
+            windows_version: "11",
+            architecture: "x64",
+            boot_nic_ids: r#"["PCI\\VEN_8086&DEV_15F3"]"#,
+            boot_nic_instance_id: None,
+            package_ids: "[]",
+            peer_address: "192.0.2.81",
+            reported_at: "2026-01-01T00:00:00Z",
+        };
+        for expected in [None, Some(instance)] {
+            report.boot_nic_instance_id = expected;
+            windows_hardware::upsert_driver_report(&state.db_pool, &report)
+                .await
+                .unwrap();
+            let (_, _, _, stored) =
+                windows_hardware::driver_report_details(&state.db_pool, "report-a")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(stored.as_deref(), expected);
+        }
     }
 
     async fn upload_with_files(

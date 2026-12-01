@@ -1222,7 +1222,11 @@ mod automatic_assignment_tests {
         assert!(config
             .critical_device_boot_nics
             .iter()
-            .any(|entry| entry.service == "rt640x64" && entry.hardware_ids.len() == 2));
+            .any(|entry| entry.service == "rt640x64"
+                && entry
+                    .hardware_ids
+                    .contains(&"PCI\\VEN_10EC&DEV_8125".to_string())
+                && entry.hardware_ids.len() == 3));
         assert!(config
             .critical_device_boot_nics
             .iter()
@@ -1259,6 +1263,12 @@ mod automatic_assignment_tests {
             adaptation.expected_boot_nic_ids,
             vec!["PCI\\VEN_10EC&DEV_8125&SUBSYS_B0021F4C&REV_05"]
         );
+
+        let mut subsystem_only = packages;
+        subsystem_only[0].hardware_ids = vec![groups[0][1].clone()];
+        let critical =
+            critical_device_for_boot_nic(&subsystem_only, &selected, &groups[0]).unwrap();
+        assert_eq!(critical.hardware_ids, groups[0][..2]);
     }
 
     #[test]
