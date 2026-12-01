@@ -122,13 +122,12 @@ async fn load_inventory(
         }));
     }
 
-    let report: Option<(String, String, String)> =
-        windows_hardware::driver_report_details(pool, client.id.as_str()).await?;
-    if let Some((ids, architecture, reported_at)) = report {
+    let report = windows_hardware::driver_report_details(pool, client.id.as_str()).await?;
+    if let Some((ids, architecture, reported_at, boot_nic_instance_id)) = report {
         let boot_nic_ids = parse_ids(&ids);
         if !boot_nic_ids.is_empty() {
             return Ok(Some(RecordedInventory {
-                boot_nic_instance_id: None,
+                boot_nic_instance_id,
                 boot_nic_ids,
                 architecture: Some(architecture),
                 firmware: None,

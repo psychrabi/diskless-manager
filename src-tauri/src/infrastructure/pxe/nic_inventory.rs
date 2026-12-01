@@ -87,21 +87,8 @@ pub fn parse_inventory_payload(
     if boot_nic_ids.is_empty() {
         anyhow::bail!("at least one Boot NIC hardware ID is required");
     }
-    let boot_nic_instance_id = payload.boot_nic_instance_id.as_deref().map(str::trim);
-    if let Some(id) = boot_nic_instance_id {
-        let parts: Vec<_> = id.split('\\').collect();
-        if id.len() > 200
-            || parts.len() != 3
-            || parts.iter().any(|part| {
-                part.is_empty()
-                    || !part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_&-.{}".contains(&byte))
-            })
-        {
-            anyhow::bail!("invalid Boot NIC instance ID");
-        }
-    }
+    let boot_nic_instance_id =
+        validate_boot_nic_instance_id(payload.boot_nic_instance_id.as_deref())?;
     let secondary_ids = normalize_hardware_ids(&payload.secondary_ids)
         .map_err(|message| anyhow::anyhow!("{message}"))?;
     let secondary_ids = secondary_ids
@@ -151,6 +138,25 @@ pub fn parse_inventory_payload(
             Some(subdevice_id)
         },
     })
+}
+
+pub(crate) fn validate_boot_nic_instance_id(value: Option<&str>) -> anyhow::Result<Option<&str>> {
+    let boot_nic_instance_id = value.map(str::trim);
+    if let Some(id) = boot_nic_instance_id {
+        let parts: Vec<_> = id.split('\\').collect();
+        if id.len() > 200
+            || parts.len() != 3
+            || parts.iter().any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_&-.{}".contains(&byte))
+            })
+        {
+            anyhow::bail!("invalid Boot NIC instance ID");
+        }
+    }
+    Ok(boot_nic_instance_id)
 }
 
 #[cfg(test)]
