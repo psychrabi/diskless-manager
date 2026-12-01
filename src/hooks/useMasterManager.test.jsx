@@ -33,14 +33,19 @@ it("shows success after deleting snapshot even when API has no message", async (
   expect(mocks.success).toHaveBeenCalledWith("Image Management", "Snapshot deleted successfully");
 });
 
-it("confirms snapshot deletion as destructive", async () => {
+it("requires the snapshot name and skips deletion when canceled", async () => {
+  mocks.confirm.mockResolvedValue(false);
   const { result } = renderHook(() => useMasterManager());
   await act(() => result.current.handleDeleteSnapshot("ready", "diskless/windows"));
   await act(async () => {});
 
   expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
     confirmVariant: "destructive",
+    showInput: true,
+    requireTyping: true,
+    typingValue: "ready",
   }));
+  expect(mocks.deleteSnapshot).not.toHaveBeenCalled();
 });
 
 it("requires the image name to be retyped before an image is deleted", async () => {

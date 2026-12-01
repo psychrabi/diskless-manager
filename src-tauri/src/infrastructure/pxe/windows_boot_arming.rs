@@ -38,8 +38,8 @@ pub struct BootNicCriticalDevice {
 }
 
 /// Resolve one observed PCI adapter to the service supplied by its selected
-/// complete driver package. Subsystem IDs are preferred; vendor/device IDs are
-/// the fallback when firmware inventory did not expose a subsystem.
+/// complete driver package. Prefer subsystem IDs when selecting the package,
+/// and keep an observed vendor/device fallback when that package declares it.
 #[cfg(not(feature = "windows-servicer"))]
 pub fn critical_device_for_boot_nic(
     catalog: &[super::NetworkDriverPackage],
@@ -69,9 +69,9 @@ pub fn critical_device_for_boot_nic(
         .cloned()
         .collect();
     let hardware_ids = if subsystem_ids.is_empty() {
-        pci_ids
+        &pci_ids
     } else {
-        subsystem_ids
+        &subsystem_ids
     };
     if hardware_ids.is_empty() {
         return None;
@@ -137,6 +137,19 @@ pub fn critical_device_for_boot_nic(
             .to_string(),
         _ => return None,
     };
+    let mut hardware_ids = hardware_ids.clone();
+    if !subsystem_ids.is_empty() {
+        hardware_ids.extend(pci_ids.into_iter().filter(|id| {
+            id.split('&').count() == 2
+                && subsystem_ids
+                    .iter()
+                    .any(|specific| boot_package_id_matches(id, specific))
+                && package
+                    .hardware_ids
+                    .iter()
+                    .any(|candidate| super::pnp_id_matches(candidate, id))
+        }));
+    }
     Some(BootNicCriticalDevice {
         service,
         class_guid: Some(NETWORK_ADAPTER_CLASS_GUID.to_string()),

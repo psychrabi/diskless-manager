@@ -72,56 +72,56 @@ const DiskTable = ({ datasets, onRefresh }) => {
           </article>
         ))}
       </div>
-      <div className="hidden overflow-x-auto lg:block">
-      <Table className="rounded-lg bg-background" aria-label="ZFS datasets list">
-        <TableHeader>
-          <TableRow>
-            <TableHead>Name</TableHead>
-            <TableHead>Type</TableHead>
-            <TableHead>Used</TableHead>
-            <TableHead>Available</TableHead>
-            <TableHead>Referenced</TableHead>
-            <TableHead>Mount Point</TableHead>
-            <TableHead>Actions</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {datasets.map((dataset) => (
-            <TableRow key={dataset.name}>
-              <TableCell>{dataset.name}</TableCell>
-              <TableCell>
-                <Badge variant="default" className="">
-                  {dataset.disk_type || "-"}
-                </Badge>
-              </TableCell>
-              <TableCell>{dataset.used}</TableCell>
-              <TableCell>{dataset.available}</TableCell>
-              <TableCell>{dataset.referenced}</TableCell>
-              <TableCell className="text-sm text-muted-foreground">
-                {dataset.mountpoint}
-              </TableCell>
-              <TableCell>
-                <div className="flex gap-2">
-                  <Button
-                    variant="info"
-                    size="sm"
-                    onClick={() => handleRenameDisk(dataset)}
-                  >
-                    Rename
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => handleDeleteDisk(dataset)}
-                  >
-                    Delete
-                  </Button>
-                </div>
-              </TableCell>
+      <div className="table-panel hidden lg:block">
+        <Table aria-label="ZFS datasets list">
+          <TableHeader>
+            <TableRow>
+              <TableHead>Name</TableHead>
+              <TableHead>Type</TableHead>
+              <TableHead>Used</TableHead>
+              <TableHead>Available</TableHead>
+              <TableHead>Referenced</TableHead>
+              <TableHead>Mount Point</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
             </TableRow>
-          ))}
-        </TableBody>
-      </Table>
+          </TableHeader>
+          <TableBody>
+            {datasets.map((dataset) => (
+              <TableRow key={dataset.name}>
+                <TableCell className="font-semibold">{dataset.name}</TableCell>
+                <TableCell>
+                  <Badge variant="secondary">
+                    {dataset.disk_type || "-"}
+                  </Badge>
+                </TableCell>
+                <TableCell>{dataset.used}</TableCell>
+                <TableCell>{dataset.available}</TableCell>
+                <TableCell>{dataset.referenced}</TableCell>
+                <TableCell className="text-sm text-muted-foreground">
+                  {dataset.mountpoint}
+                </TableCell>
+                <TableCell>
+                  <div className="flex justify-end gap-2">
+                    <Button
+                      variant="info"
+                      size="sm"
+                      onClick={() => handleRenameDisk(dataset)}
+                    >
+                      Rename
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => handleDeleteDisk(dataset)}
+                    >
+                      Delete
+                    </Button>
+                  </div>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
       </div>
       {isRenameModalOpen && selectedDisk && (
         <RenameDiskModal

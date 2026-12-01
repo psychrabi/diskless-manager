@@ -1,3 +1,4 @@
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button, Input, PageHeader } from "@/components/ui";
@@ -166,26 +167,49 @@ export default function InstallerMedia() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader><CardTitle>Installer ISO catalog</CardTitle><CardDescription>Validated installer images available for client assignment.</CardDescription></CardHeader>
-        <CardContent className="space-y-4">
-          {loading ? <p role="status">Loading installer media…</p> : media.length === 0 ? <p>No installer ISOs have been uploaded.</p> : media.map((item) => (
-            <article key={item.id} className="rounded-lg border p-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <h3 className="font-semibold">{item.display_name}</h3>
-                  <p className="text-sm text-muted-foreground">{mediaTypes.find((type) => type.value === item.media_type)?.label || item.media_type} · {formatBytes(item.byte_size)} · Validation: {item.validation_state}</p>
-                  <p className="break-all text-xs text-muted-foreground">SHA-256: {item.checksum}</p>
-                  <p className="mt-2 text-sm">Default: {item.is_default ? "Yes" : "No"}</p>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {!item.is_default && <Button variant="outline" disabled={busy} onClick={() => runAction(() => setDefaultInstallerMedia(item.id), `${item.display_name} is now the default installer ISO.`)}>Set as default</Button>}
-                  <Button variant="destructive" disabled={busy} onClick={() => handleDelete(item)}>Delete</Button>
-                </div>
-              </div>
-            </article>
-          ))}
-        </CardContent>
+      <Card className="table-panel gap-0 pb-0">
+        <CardHeader className="bg-card p-4">
+          <CardTitle>Installer ISO catalog</CardTitle>
+          <CardDescription>Validated installer images available for client assignment.</CardDescription>
+        </CardHeader>
+        {loading ? (
+          <p role="status" className="p-4 text-sm text-muted-foreground">Loading installer media…</p>
+        ) : media.length === 0 ? (
+          <p className="p-4 text-sm text-muted-foreground">No installer ISOs have been uploaded.</p>
+        ) : (
+          <Table aria-label="Installer ISO catalog">
+            <TableHeader>
+              <TableRow>
+                <TableHead className="px-4">Installer ISO</TableHead>
+                <TableHead>Type</TableHead>
+                <TableHead>Size</TableHead>
+                <TableHead>Validation</TableHead>
+                <TableHead>Default</TableHead>
+                <TableHead className="px-4 text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {media.map((item) => (
+                <TableRow key={item.id}>
+                  <TableCell className="min-w-48 px-4 whitespace-normal">
+                    <span className="font-semibold">{item.display_name}</span>
+                    <p className="mt-0.5 break-all font-mono-data text-xs text-muted-foreground">SHA-256: {item.checksum}</p>
+                  </TableCell>
+                  <TableCell>{mediaTypes.find((type) => type.value === item.media_type)?.label || item.media_type}</TableCell>
+                  <TableCell className="tabular-nums text-muted-foreground">{formatBytes(item.byte_size)}</TableCell>
+                  <TableCell>{item.validation_state}</TableCell>
+                  <TableCell>{item.is_default ? "Yes" : "No"}</TableCell>
+                  <TableCell className="px-4">
+                    <div className="flex justify-end gap-2">
+                      {!item.is_default && <Button variant="outline" size="sm" disabled={busy} onClick={() => runAction(() => setDefaultInstallerMedia(item.id), `${item.display_name} is now the default installer ISO.`)}>Set as default</Button>}
+                      <Button variant="destructive" size="sm" disabled={busy} onClick={() => handleDelete(item)}>Delete</Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
       </Card>
     </div>
   );

@@ -3,9 +3,9 @@ import { cn } from "@/lib/utils";
 
 const headerCellClass = (baseClassName = "", fixed) => {
   return cn(
-    "h-9 px-3 text-[10px] font-semibold tracking-[0.08em] uppercase text-muted-foreground",
+    "h-9 px-3 text-xs font-semibold text-muted-foreground",
     baseClassName,
-    fixed && "bg-card"
+    fixed && "bg-muted"
   );
 };
 
@@ -13,8 +13,8 @@ const ClientTableHeader = ({ fixed = false }) => {
   return (
     <TableRow
       className={cn(
-        "hidden border-border/70 bg-muted/25 hover:bg-transparent xl:table-row",
-        fixed && "z-10 bg-card shadow-sm"
+        "hidden border-border bg-muted/60 hover:bg-muted/60 xl:table-row",
+        fixed && "z-10 bg-muted"
       )}
     >
       <TableHead className={headerCellClass("min-w-48", fixed)}>Name</TableHead>
@@ -37,7 +37,7 @@ const ClientTableHeader = ({ fixed = false }) => {
       <TableHead className={headerCellClass("hidden text-center lg:table-cell max-2xl:hidden", fixed)}>
         Uptime
       </TableHead>
-      <TableHead className={headerCellClass("sticky right-0 z-20 w-32 bg-card text-center", fixed)}>
+      <TableHead className={headerCellClass("sticky right-0 z-20 w-32 bg-muted text-center", fixed)}>
         Actions
       </TableHead>
     </TableRow>

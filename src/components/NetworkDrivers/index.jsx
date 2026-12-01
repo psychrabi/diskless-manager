@@ -1,3 +1,4 @@
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useEffect, useState } from "react";
 import { useToastStore } from "@/store/useToastStore";
 import { useAuth } from "@/contexts/auth";
@@ -137,69 +138,67 @@ export default function NetworkDrivers() {
   return (
     <div className="space-y-6">
       <PageHeader title="Network Driver Catalog" description="Manage driver packages for Windows network-boot image preparation." />
-      <Card className="p-6">
-        {loading && <p className="mt-2 text-sm text-muted-foreground">Loading drivers...</p>}
+      <div className="table-panel empty:hidden">
+        {loading && <p role="status" className="p-6 text-sm text-muted-foreground">Loading drivers...</p>}
 
         {!loading && drivers.length > 0 && (
-          <div className="overflow-x-auto mt-4">
-            <table className="w-full text-sm text-left">
-              <thead className="text-xs text-muted-foreground border-b border-border/60">
-                <tr>
-                  <th className="p-3 font-medium">Name</th>
-                  <th className="p-3 font-medium">Version</th>
-                  <th className="p-3 font-medium">Architectures</th>
-                  <th className="p-3 font-medium">Hardware IDs</th>
-                  <th className="p-3 font-medium text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {drivers.map((driver) => (
-                  <tr key={driver.id} className="border-b border-border/50 hover:bg-muted/30">
-                    <td className="p-3">{driver.name || "Unnamed"}</td>
-                    <td className="p-3">
-                      {driver.version
-                        ? `v${driver.version}`
-                        : <span className="text-xs text-muted-foreground">unknown</span>}
-                    </td>
-                    <td className="p-3">
-                      {driver.architectures?.length > 0
-                        ? driver.architectures.join(", ")
-                        : <span className="text-xs text-muted-foreground">—</span>}
-                    </td>
-                    <td className="p-3">
-                      {driver.hardware_ids?.length > 0
-                        ? driver.hardware_ids.slice(0, 3).join(" · ")
-                          + (driver.hardware_ids.length > 3
-                            ? ` · +${driver.hardware_ids.length - 3}`
-                            : "")
-                        : <span className="text-xs text-muted-foreground">—</span>}
-                    </td>
-                    <td className="p-3 text-right">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={busy}
-                        aria-label={`Delete ${driver.name || "unnamed driver"}`}
-                        onClick={() => handleDelete(driver)}
-                      >
-                        Delete
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <Table aria-label="Network driver packages">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Version</TableHead>
+                <TableHead>Architectures</TableHead>
+                <TableHead>Hardware IDs</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {drivers.map((driver) => (
+                <TableRow key={driver.id}>
+                  <TableCell className="font-semibold">{driver.name || "Unnamed"}</TableCell>
+                  <TableCell>
+                    {driver.version
+                      ? `v${driver.version}`
+                      : <span className="text-xs text-muted-foreground">unknown</span>}
+                  </TableCell>
+                  <TableCell>
+                    {driver.architectures?.length > 0
+                      ? driver.architectures.join(", ")
+                      : <span className="text-xs text-muted-foreground">—</span>}
+                  </TableCell>
+                  <TableCell className="min-w-48 whitespace-normal break-all font-mono-data text-xs text-muted-foreground">
+                    {driver.hardware_ids?.length > 0
+                      ? driver.hardware_ids.slice(0, 3).join(" · ")
+                        + (driver.hardware_ids.length > 3
+                          ? ` · +${driver.hardware_ids.length - 3}`
+                          : "")
+                      : <span className="text-xs text-muted-foreground">—</span>}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy}
+                      aria-label={`Delete ${driver.name || "unnamed driver"}`}
+                      onClick={() => handleDelete(driver)}
+                    >
+                      Delete
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         )}
 
         {!loading && !error && drivers.length === 0 && (
-          <p className="mt-2 text-sm text-muted-foreground">
+          <p className="p-6 text-sm text-muted-foreground">
             No imported network driver packages are available.
           </p>
         )}
-
-        {/* Upload section */}
-        <div className="mt-6">
+      </div>
+      <Card className="p-6">
+        <div>
           <CardTitle>Upload Driver Package</CardTitle>
           <CardDescription>
             Upload a ZIP archive containing INF files and driver packages.

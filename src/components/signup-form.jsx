@@ -7,9 +7,9 @@ import { Spinner } from "@/components/ui/spinner";
 // The signup block is used only for the existing first-administrator setup flow.
 export function SignupForm({ onSubmit, register, errors, isSubmitting, onLogin }) {
   return (
-    <Card className="w-full border-border/80 bg-card/85 shadow-xl shadow-foreground/[0.04] backdrop-blur-sm">
+    <Card className="w-full border-border bg-card">
       <CardHeader className="gap-2 px-6 pt-6 text-center sm:text-left">
-        <h1 className="text-[28px] leading-tight font-semibold tracking-[-0.04em] text-balance">Set up your workspace</h1>
+        <h1 className="text-3xl leading-tight font-[650] tracking-[-0.035em] text-balance">Set up your workspace</h1>
         <CardDescription className="text-sm leading-6">Create the first administrator account for your server.</CardDescription>
       </CardHeader>
       <CardContent className="px-6 pb-6">

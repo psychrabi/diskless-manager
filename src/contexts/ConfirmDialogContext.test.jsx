@@ -35,6 +35,7 @@ const Trigger = ({ onResult }) => {
  * promise that the caller awaits before deleting anything.
  */
 it("blocks confirmation until the exact value is typed", async () => {
+  const user = userEvent.setup();
   const onResult = vi.fn();
   render(
     <ConfirmDialogProvider>
@@ -42,19 +43,25 @@ it("blocks confirmation until the exact value is typed", async () => {
     </ConfirmDialogProvider>,
   );
 
-  await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await user.click(screen.getByRole("button", { name: "Delete" }));
 
   const confirmButton = await screen.findByRole("button", { name: "Delete disk" });
   expect(confirmButton).toBeDisabled();
 
   const input = screen.getByLabelText("Dataset name");
-  await userEvent.type(input, "tank/win");
+  await user.click(screen.getByRole("button", { name: "Copy confirmation value" }));
+  expect(await navigator.clipboard.readText()).toBe("tank/win11");
+  expect(input).toHaveValue("");
+  expect(confirmButton).toBeDisabled();
+  expect(onResult).not.toHaveBeenCalled();
+
+  await user.type(input, "tank/win");
   expect(confirmButton).toBeDisabled();
 
-  await userEvent.type(input, "11");
+  await user.type(input, "11");
   await waitFor(() => expect(confirmButton).toBeEnabled());
 
-  await userEvent.click(confirmButton);
+  await user.click(confirmButton);
   await waitFor(() => expect(onResult).toHaveBeenCalledWith("tank/win11"));
 });
 
@@ -70,4 +77,28 @@ it("resolves false when the operator cancels", async () => {
   await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
 
   await waitFor(() => expect(onResult).toHaveBeenCalledWith(false));
+});
+
+it("copies the selected value when the Clipboard API is unavailable", async () => {
+  const user = userEvent.setup();
+  const clipboard = vi.spyOn(navigator, "clipboard", "get").mockReturnValue(undefined);
+  const execCommand = vi.fn(() => window.getSelection().toString() === "tank/win11");
+  const original = Object.getOwnPropertyDescriptor(document, "execCommand");
+  Object.defineProperty(document, "execCommand", { configurable: true, value: execCommand });
+  try {
+    render(
+      <ConfirmDialogProvider>
+        <Trigger onResult={vi.fn()} />
+      </ConfirmDialogProvider>,
+    );
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Copy confirmation value" }));
+    expect(execCommand).toHaveBeenCalledWith("copy");
+    expect(execCommand).toHaveReturnedWith(true);
+    expect(screen.getByRole("button", { name: "Delete disk" })).toBeDisabled();
+  } finally {
+    clipboard.mockRestore();
+    if (original) Object.defineProperty(document, "execCommand", original);
+    else delete document.execCommand;
+  }
 });

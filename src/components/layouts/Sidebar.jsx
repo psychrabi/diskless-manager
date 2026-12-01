@@ -44,7 +44,7 @@ export default function Sidebar() {
                 <span className="truncate text-sm font-semibold tracking-[-0.015em] text-sidebar-foreground">
                   Diskless Manager
                 </span>
-                <span className="mt-1 truncate text-[10px] font-medium tracking-[0.14em] uppercase text-sidebar-foreground/45">
+                <span className="mt-1 truncate text-[10px] font-medium tracking-[0.14em] uppercase text-sidebar-foreground/65">
                   Boot server
                 </span>
               </div>
@@ -69,7 +69,7 @@ export default function Sidebar() {
                       tooltip={item.label}
                       aria-label={item.label}
                       onClick={closeMobile}
-                      className="relative h-9 rounded-md px-2.5 text-[13px] text-sidebar-foreground/70 xl:h-10 xl:text-sm transition-colors duration-150 ease-out before:absolute before:inset-y-1.5 before:left-0 before:w-[2px] before:rounded-full before:bg-sidebar-primary before:opacity-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground data-active:bg-sidebar-accent data-active:font-medium data-active:text-sidebar-accent-foreground data-active:before:opacity-100 [&_svg]:text-sidebar-foreground/50 [&_svg]:transition-colors data-active:[&_svg]:text-sidebar-primary"
+                      className="relative h-9 rounded-md px-2.5 text-[13px] text-sidebar-foreground/80 xl:h-10 xl:text-sm transition-colors duration-150 ease-out before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-full before:bg-sidebar-primary before:opacity-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground data-active:bg-sidebar-accent data-active:font-semibold data-active:text-sidebar-accent-foreground data-active:before:opacity-100 [&_svg]:text-sidebar-foreground/50 [&_svg]:transition-colors data-active:[&_svg]:text-sidebar-primary"
                     >
                       <item.icon />
                       <span>{item.label}</span>

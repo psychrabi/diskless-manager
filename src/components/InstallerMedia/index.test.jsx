@@ -68,11 +68,11 @@ describe("Installer Media page", () => {
 
   it("keeps the installer catalog free of client test and boot-result controls", async () => {
     render(<InstallerMedia />);
-    const article = await screen.findByRole("article");
-    expect(within(article).getByText("Default: No")).toBeInTheDocument();
-    expect(within(article).queryByLabelText("Test client")).not.toBeInTheDocument();
-    expect(within(article).queryByLabelText("Boot result")).not.toBeInTheDocument();
-    expect(within(article).queryByRole("button", { name: "Record observed boot result" })).not.toBeInTheDocument();
+    const row = await screen.findByRole("row", { name: /WinPE test/ });
+    expect(within(row).getByRole("cell", { name: "No" })).toBeInTheDocument();
+    expect(within(row).queryByLabelText("Test client")).not.toBeInTheDocument();
+    expect(within(row).queryByLabelText("Boot result")).not.toBeInTheDocument();
+    expect(within(row).queryByRole("button", { name: "Record observed boot result" })).not.toBeInTheDocument();
   });
 
   it("uploads the chosen media type and displays the upload result", async () => {
@@ -157,8 +157,8 @@ describe("Installer Media page", () => {
   it("sets the single global default", async () => {
     const user = userEvent.setup();
     render(<InstallerMedia />);
-    const article = await screen.findByRole("article");
-    await user.click(within(article).getByRole("button", { name: "Set as default" }));
+    const row = await screen.findByRole("row", { name: /WinPE test/ });
+    await user.click(within(row).getByRole("button", { name: "Set as default" }));
     expect(api.setDefault).toHaveBeenCalledWith("media-1");
     expect(toast.success).toHaveBeenCalledWith("Installer media", "WinPE test is now the default installer ISO.");
   });
@@ -166,9 +166,9 @@ describe("Installer Media page", () => {
   it("reports a referenced-media delete refusal", async () => {
     const user = userEvent.setup();
     render(<InstallerMedia />);
-    await screen.findByRole("article");
+    const row = await screen.findByRole("row", { name: /WinPE test/ });
     api.remove.mockRejectedValueOnce(new Error("Media is selected or in use"));
-    await user.click(within(await screen.findByRole("article")).getByRole("button", { name: "Delete" }));
+    await user.click(within(row).getByRole("button", { name: "Delete" }));
     expect(api.remove).toHaveBeenCalledWith("media-1");
     expect(toast.error).toHaveBeenCalledWith("Installer media", "Media is selected or in use");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();

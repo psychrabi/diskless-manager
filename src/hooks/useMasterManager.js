@@ -32,6 +32,10 @@ export const useMasterManager = () => {
         cancelText: "Cancel",
         confirmVariant: "destructive",
         size: "2xl",
+        showInput: true,
+        inputLabel: "Snapshot name",
+        requireTyping: true,
+        typingValue: snapshot,
       });
       if (!ok) return;
 

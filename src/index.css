@@ -6,9 +6,8 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
- * Instrument panel: a cool graphite console with one signal violet. Surfaces are
- * separated by hairlines (never by shadows), data sits on a faint dot grid, and
- * colour is reserved for the primary action and for status.
+ * The graphite rail frames a flat workspace. Use hairlines between surfaces
+ * and reserve color for actions, selection, and status.
  */
 @layer base {
   html {
@@ -81,16 +80,11 @@
   }
 }
 
-@layer utilities {
-  /* Work surface: a 24px dot grid, quiet enough to sit under dense data. */
-  .app-canvas {
-    background-image: radial-gradient(
-      color-mix(in oklab, var(--border) 72%, transparent) 1px,
-      transparent 1px
-    );
-    background-size: 24px 24px;
-  }
+@utility table-panel {
+  @apply overflow-hidden rounded-2xl border border-border/80 bg-card shadow-[0_1px_2px_rgb(0_0_0/0.035)];
+}
 
+@layer utilities {
   /* Small structural label above titles and inside panel headers. */
   .text-eyebrow {
     @apply text-[10px] font-semibold tracking-[0.16em] uppercase;
@@ -141,11 +135,9 @@
   }
 
   .hero-grid {
-    background-image:
-      linear-gradient(to right, rgb(255 255 255 / 0.05) 1px, transparent 1px),
-      linear-gradient(to bottom, rgb(255 255 255 / 0.05) 1px, transparent 1px);
-    background-size: 48px 48px;
-    mask-image: radial-gradient(ellipse 85% 70% at 25% 35%, black, transparent 78%);
+    background-image: linear-gradient(to bottom, var(--sidebar-border) 1px, transparent 1px);
+    background-size: 100% 2rem;
+    mask-image: linear-gradient(to left, black, transparent 75%);
   }
 
   .surface-grid {
@@ -243,18 +235,18 @@
   --muted-foreground: #5b606b;
   --accent: #eae6fb;
   --accent-foreground: #3a2a9e;
-  --destructive: #c0392b;
-  --success: #1d7a4a;
-  --warning: #9a6400;
+  --destructive: #a32d22;
+  --success: #1b6941;
+  --warning: #805500;
   --info: #1f5fa8;
   --border: #e0e3e9;
   --input: #d8dce4;
   --ring: #6f5ce0;
-  --chart-1: #4c36c8;
-  --chart-2: #1d7a4a;
-  --chart-3: #9a6400;
-  --chart-4: #1f5fa8;
-  --chart-5: #c0392b;
+  --chart-1: var(--primary);
+  --chart-2: var(--success);
+  --chart-3: var(--warning);
+  --chart-4: var(--info);
+  --chart-5: var(--destructive);
   --radius: 0.625rem;
 
   /* The rail is graphite in both themes: it reads as the rack, not the page. */
@@ -290,11 +282,11 @@
   --border: rgb(255 255 255 / 0.09);
   --input: rgb(255 255 255 / 0.14);
   --ring: #8b7ae8;
-  --chart-1: #b9a5ff;
-  --chart-2: #4ade80;
-  --chart-3: #f5b942;
-  --chart-4: #7cc4ff;
-  --chart-5: #ff7a6b;
+  --chart-1: var(--primary);
+  --chart-2: var(--success);
+  --chart-3: var(--warning);
+  --chart-4: var(--info);
+  --chart-5: var(--destructive);
 
   --sidebar: #0b0c10;
   --sidebar-foreground: #cfd3db;
