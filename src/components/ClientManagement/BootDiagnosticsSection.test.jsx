@@ -19,6 +19,7 @@ const diagnostics = {
   chap_enabled: false,
   ibft_gateway: "0.0.0.0",
   boot_nic_ids: ["PCI\\VEN_8086&DEV_1533"],
+  boot_nic_instance_id: "PCI\\VEN_8086&DEV_1533\\3&11583659&0&FE",
   hardware_architecture: "x64",
   hardware_firmware: "uefi",
   handoff: {
@@ -43,6 +44,7 @@ it("shows the gateway, target and live handoff", async () => {
   expect(screen.getByText("iqn.2026-01.client:pc001")).toBeInTheDocument();
   expect(screen.getByText("iqn.2026-01.client:client.pc001")).toBeInTheDocument();
   expect(screen.getByText("Boot script served")).toBeInTheDocument();
+  expect(screen.getByText(diagnostics.boot_nic_instance_id)).toBeInTheDocument();
   expect(screen.getByText("attempt-7")).toBeInTheDocument();
 });
 
