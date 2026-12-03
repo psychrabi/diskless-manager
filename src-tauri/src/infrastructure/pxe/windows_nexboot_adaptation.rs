@@ -36,17 +36,17 @@ pub fn stage(image_root: &Path, driver_root: &Path, recursive: bool) -> Result<u
     Ok(count)
 }
 
-fn write_driver_bundle(output: &Path, root: &Path, recursive: bool) -> Result<usize> {
-    let file = fs::File::create(output).context("failed to create NexBoot driver bundle")?;
+pub(crate) fn write_driver_bundle(output: &Path, root: &Path, recursive: bool) -> Result<usize> {
+    let file = fs::File::create(output).context("failed to create driver bundle")?;
     let mut archive = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut count = 0usize;
     add_directory(&mut archive, options, root, root, recursive, &mut count)?;
     archive
         .finish()
-        .context("failed to finalize NexBoot driver bundle")?;
+        .context("failed to finalize driver bundle")?;
     if count == 0 {
-        bail!("NexBoot adaptation driver root contains no files");
+        bail!("driver root contains no files");
     }
     Ok(count)
 }
@@ -414,7 +414,15 @@ foreach ($item in @($path, $file)) {
         fs::create_dir_all(drivers.path().join("nested")).unwrap();
         fs::write(drivers.path().join("nested/test.inf"), "[Version]").unwrap();
         assert_eq!(stage(root.path(), drivers.path(), true).unwrap(), 1);
-        assert!(root.path().join("ndadapt/bundle.zip").is_file());
+        let bundle = fs::File::open(root.path().join("ndadapt/bundle.zip")).unwrap();
+        let mut archive = zip::ZipArchive::new(bundle).unwrap();
+        let mut content = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("nested/test.inf").unwrap(),
+            &mut content,
+        )
+        .unwrap();
+        assert_eq!(content, "[Version]");
         assert!(root.path().join("ndadapt/adapt.ps1").is_file());
         assert!(root
             .path()
