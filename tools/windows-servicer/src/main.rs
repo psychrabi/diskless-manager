@@ -37,6 +37,8 @@ mod windows_nexboot_adaptation;
 mod windows_personalization;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_volume_safety.rs"]
 mod windows_volume_safety;
+#[cfg(any(windows, test))]
+mod winpe_inventory;
 
 pub use windows_boot_arming::{WindowsBootArmConfig, WindowsBootArmResult, WindowsBootArmer};
 pub use windows_driver_injection::WindowsDriverInjector;
@@ -76,6 +78,7 @@ commands:
   collect-drivers <dest>             export every third-party driver package
   install-nic-drivers <root>         install the INF packages under <root>
   report-service [config]            run the boot-time reporter service
+  winpe-inventory <host:port file>  report the routed NIC to the enrollment listener
 
 Run without arguments on a Windows client to open the worker GUI.";
 
@@ -303,6 +306,14 @@ fn main() {
                 }
             }
         }
+        #[cfg(windows)]
+        Some("winpe-inventory") => match winpe_inventory::run() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("WinPE inventory failed: {error:#}");
+                1
+            }
+        },
         Some("report-service") => {
             let args = std::env::args().skip(2).collect::<Vec<_>>();
             match parse_report_service_config(&args).and_then(start_report_service) {

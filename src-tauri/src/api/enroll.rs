@@ -1325,41 +1325,17 @@ mod tests {
 
     #[test]
     fn winpe_payload_paths_match_the_build_instructions() {
-        let inventory =
-            include_str!("../../../tools/windows-servicer/client-report/winpe-inventory.ps1");
         let startnet =
             include_str!("../../../tools/windows-servicer/client-report/winpe-startnet.cmd");
         let build = include_str!("../../../tools/windows-servicer/client-report/BUILD-WINPE.md");
 
-        assert!(inventory.starts_with("#Requires -RunAsAdministrator\n<#"));
-        assert!(inventory.contains("Join-Path $PSScriptRoot \"diskless-server.txt\""));
-        assert!(startnet.contains("%SYSTEMROOT%\\System32\\winpe-inventory.ps1"));
-        assert!(build.contains("Windows\\System32\\diskless-server.txt"));
-        assert!(build.contains("Windows\\System32\\startnet.cmd"));
-    }
-
-    #[test]
-    fn winpe_inventory_requires_only_the_documented_wmi_components() {
-        let inventory =
-            include_str!("../../../tools/windows-servicer/client-report/winpe-inventory.ps1");
-        for unsupported in [
-            "Get-NetIPAddress",
-            "Get-NetAdapter",
-            "Get-PnpDevice",
-            "Get-ComputerInfo",
-        ] {
-            assert!(
-                !inventory.contains(unsupported),
-                "WinPE lacks {unsupported}"
-            );
-        }
-        for class in [
-            "Win32_NetworkAdapterConfiguration",
-            "Win32_NetworkAdapter",
-            "Win32_PnPEntity",
-        ] {
-            assert!(inventory.contains(class), "inventory requires WMI {class}");
-        }
+        assert!(startnet.contains(
+            r#""%SYSTEMROOT%\System32\diskless-windows-servicer.exe" winpe-inventory "%SYSTEMROOT%\System32\diskless-server.txt""#
+        ));
+        assert_eq!(startnet.lines().last(), Some("wpeutil reboot"));
+        assert!(!startnet.to_ascii_lowercase().contains("powershell"));
+        assert!(build.contains(r"Windows\System32\diskless-server.txt"));
+        assert!(build.contains(r"Windows\System32\startnet.cmd"));
     }
 
     #[tokio::test]
