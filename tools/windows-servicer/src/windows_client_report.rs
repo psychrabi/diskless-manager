@@ -408,22 +408,7 @@ pub fn test_server_connection(config_path: &Path) -> Result<()> {
 fn test_server_connection_with_log(config: &ReporterConfig, log: &ClientLog) -> Result<()> {
     let endpoint = config.report_endpoint()?;
     log.write(&format!("testing server connection to {endpoint}"));
-    // Same catch pattern as `post_verification`: Windows PowerShell raises on
-    // any non-success status, so the status code is printed from both paths.
-    // Only a request that never reached the server (no response object) fails.
-    let script = format!(
-        "try {{ $r=Invoke-WebRequest -Uri '{endpoint}' -Method Head -UseBasicParsing -TimeoutSec {} }} catch {{ $r=$_.Exception.Response; if ($null -eq $r) {{ throw }} }}; [Console]::Out.WriteLine([int]$r.StatusCode)",
-        COMMAND_TIMEOUT.as_secs(),
-    );
-    let response = run_bounded(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-    )?;
-    let status = response.trim();
-    anyhow::ensure!(
-        !status.is_empty() && status.chars().all(|c| c.is_ascii_digit()),
-        "connection test returned no HTTP status"
-    );
+    let (status, _) = report_http(&endpoint, None, false)?;
     log.write(&format!("server responded with HTTP {status}"));
     Ok(())
 }
@@ -597,20 +582,8 @@ fn post_verification(config: &ReporterConfig, report: &ClientReport, mac: &str) 
             "boot_nic_mac": mac,
         }))?,
     )?;
-    let script = format!(
-        "$body=[IO.File]::ReadAllText('{}'); try {{ $r=Invoke-WebRequest -Uri '{endpoint}' -Method Post -ContentType 'application/json' -Body $body -UseBasicParsing -TimeoutSec {}; $s=[int]$r.StatusCode; $c=$r.Content }} catch {{ $r=$_.Exception.Response; if ($null -eq $r) {{ throw }}; $s=[int]$r.StatusCode; $c='' }}; [Console]::Out.WriteLine(\"$s`n$c\")",
-        body_path.display().to_string().replace('\'', "''"),
-        COMMAND_TIMEOUT.as_secs(),
-    );
-    let response = run_bounded(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-    )?;
-    let (status, body) = response
-        .trim_end()
-        .split_once('\n')
-        .context("verification response omitted its HTTP status")?;
-    verification_response(status.trim().parse()?, body.trim())
+    let (status, body) = report_http(&endpoint, Some(("application/json", &body_path)), true)?;
+    verification_response(status, &body)
 }
 
 fn retry_report<F>(attempts: usize, delay: Duration, mut report: F) -> Result<()>
@@ -939,20 +912,8 @@ fn export_driver_packages(inf_names: &[String]) -> Result<(tempfile::TempDir, Pa
         .with_context(|| format!("failed to export driver package {inf_name}"))?;
     }
     let archive = staging.path().join("driver.zip");
-    run_bounded(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "Compress-Archive -Path '{}/*' -DestinationPath '{}' -Force",
-                target.display().to_string().replace('\'', "''"),
-                archive.display().to_string().replace('\'', "''")
-            ),
-        ],
-    )
-    .context("failed to archive the exported driver package")?;
+    crate::windows_nexboot_adaptation::write_driver_bundle(&archive, &target, true)
+        .context("failed to archive the exported driver package")?;
     Ok((staging, archive))
 }
 
@@ -966,22 +927,78 @@ fn post_report(endpoint: &str, report: &ClientReport, archive: Option<&Path>) ->
     write_multipart_body(&mut body, report, archive, boundary)?;
     drop(body);
 
-    let response = run_bounded(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "$response = Invoke-WebRequest -Uri '{}' -Method Post -ContentType 'multipart/form-data; boundary={}' -InFile '{}' -UseBasicParsing -TimeoutSec {}; if ($response.StatusCode -ge 400) {{ throw \"report rejected: $($response.StatusCode)\" }}",
-                endpoint.replace('\'', "''"),
-                boundary,
-                body_path.display().to_string().replace('\'', "''"),
-                COMMAND_TIMEOUT.as_secs(),
-            ),
-        ],
+    let (status, _) = report_http(
+        endpoint,
+        Some((
+            &format!("multipart/form-data; boundary={boundary}"),
+            &body_path,
+        )),
+        false,
+    )?;
+    ensure_report_accepted(status)
+}
+
+fn report_http(
+    endpoint: &str,
+    post: Option<(&str, &Path)>,
+    read_body: bool,
+) -> Result<(u16, String)> {
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let mut endpoint = reqwest::Url::parse(endpoint)?;
+    let origin = endpoint.origin();
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    for _ in 0..=5 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "report request timed out");
+        let request = if let Some((content_type, path)) = post {
+            let file = std::fs::File::open(path)?;
+            let length = file.metadata()?.len();
+            client
+                .post(endpoint.clone())
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(reqwest::blocking::Body::sized(file, length))
+        } else {
+            client.head(endpoint.clone())
+        };
+        let response = request
+            .timeout(remaining)
+            .send()
+            .context("report request failed")?;
+        let status = response.status().as_u16();
+        if matches!(status, 307 | 308) || (post.is_none() && matches!(status, 301..=303)) {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .context("report redirect omitted its location")?
+                .to_str()?;
+            endpoint = endpoint.join(location)?;
+            anyhow::ensure!(
+                endpoint.origin() == origin,
+                "report redirected outside the configured server origin"
+            );
+            continue;
+        }
+        let mut body = String::new();
+        if read_body && status == 200 {
+            response.take(64 * 1024 + 1).read_to_string(&mut body)?;
+            anyhow::ensure!(
+                body.len() <= 64 * 1024,
+                "verification response exceeds 64 KiB"
+            );
+        }
+        return Ok((status, body));
+    }
+    bail!("report exceeded the redirect limit")
+}
+
+fn ensure_report_accepted(status: u16) -> Result<()> {
+    anyhow::ensure!(
+        (200..300).contains(&status),
+        "report rejected with HTTP {status}"
     );
-    response.map(|_| ())
+    Ok(())
 }
 
 fn write_multipart_body(
@@ -1014,6 +1031,51 @@ fn write_multipart_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_resends_post_body_after_redirect() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/verify", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for (path, response) in [
+                ("/verify", "HTTP/1.1 307 Temporary Redirect\r\nLocation: /verified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("/verified", "HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"status\":\"verified\"}"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut input = BufReader::new(&mut stream);
+                let mut request_line = String::new();
+                input.read_line(&mut request_line).unwrap();
+                assert_eq!(request_line, format!("POST {path} HTTP/1.1\r\n"));
+                loop {
+                    let mut header = String::new();
+                    input.read_line(&mut header).unwrap();
+                    assert!(!header.is_empty());
+                    if header == "\r\n" { break; }
+                }
+                let mut body = [0; 2];
+                input.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"{}");
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"{}").unwrap();
+        let (status, body) =
+            report_http(&endpoint, Some(("application/json", file.path())), true).unwrap();
+        assert!(verification_response(status, &body).unwrap());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn report_upload_requires_http_success() {
+        assert!(ensure_report_accepted(201).is_ok());
+        assert!(ensure_report_accepted(302).is_err());
+        assert!(ensure_report_accepted(403).is_err());
+    }
 
     #[test]
     fn client_inventory_resolves_the_nic_from_its_selected_iscsi_session() {
