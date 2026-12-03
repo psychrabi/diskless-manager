@@ -147,6 +147,7 @@ pub fn critical_device_for_boot_nic(
                 && package
                     .hardware_ids
                     .iter()
+                    .chain(&package.compatible_ids)
                     .any(|candidate| super::pnp_id_matches(candidate, id))
         }));
     }
@@ -392,6 +393,12 @@ pub enum RegistryArmValue {
     String(String),
     ExpandString(String),
     MultiString(Vec<String>),
+    /// Raw registry bytes with an explicit REG_* kind (e.g. REG_BINARY=3,
+    /// REG_QWORD=11, or DEVPROP types used by Enum device properties).
+    Raw {
+        kind: u32,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -954,59 +961,113 @@ impl WindowsBootArmer {
 
     fn apply_change(&self, mount: &str, change: &RegistryArmChange) -> Result<()> {
         let key = format!("{mount}\\{}", change.key);
+        let name_flag: &[&str] = if change.name.is_empty() {
+            &["/ve"]
+        } else {
+            &["/v", &change.name]
+        };
         let output = match &change.value {
-            RegistryArmValue::ExpandString(value) => self.query(&[
-                "add",
-                &key,
-                "/v",
-                &change.name,
-                "/t",
-                "REG_EXPAND_SZ",
-                "/d",
-                value,
-                "/f",
-            ])?,
-            RegistryArmValue::String(value) => self.query(&[
-                "add",
-                &key,
-                "/v",
-                &change.name,
-                "/t",
-                "REG_SZ",
-                "/d",
-                value,
-                "/f",
-            ])?,
-            RegistryArmValue::Dword(value) => self.query(&[
-                "add",
-                &key,
-                "/v",
-                &change.name,
-                "/t",
-                "REG_DWORD",
-                "/d",
-                &value.to_string(),
-                "/f",
-            ])?,
+            RegistryArmValue::ExpandString(value) => {
+                let mut args = vec!["add", &key];
+                args.extend_from_slice(name_flag);
+                args.extend_from_slice(&["/t", "REG_EXPAND_SZ", "/d", value, "/f"]);
+                self.query(&args)?
+            }
+            RegistryArmValue::String(value) => {
+                let mut args = vec!["add", &key];
+                args.extend_from_slice(name_flag);
+                args.extend_from_slice(&["/t", "REG_SZ", "/d", value, "/f"]);
+                self.query(&args)?
+            }
+            RegistryArmValue::Dword(value) => {
+                let data = value.to_string();
+                let mut args = vec!["add", &key];
+                args.extend_from_slice(name_flag);
+                args.extend_from_slice(&["/t", "REG_DWORD", "/d", &data, "/f"]);
+                self.query(&args)?
+            }
             RegistryArmValue::MultiString(values) => {
                 let data = values.join("\\0");
-                self.query(&[
-                    "add",
-                    &key,
-                    "/v",
-                    &change.name,
-                    "/t",
-                    "REG_MULTI_SZ",
-                    "/d",
-                    &data,
-                    "/f",
-                ])?
+                let mut args = vec!["add", &key];
+                args.extend_from_slice(name_flag);
+                args.extend_from_slice(&["/t", "REG_MULTI_SZ", "/d", &data, "/f"]);
+                self.query(&args)?
+            }
+            RegistryArmValue::Raw { kind, bytes } => {
+                // reg.exe supports REG_BINARY (3) and REG_QWORD (11) natively.
+                // DEVPROP and other custom kinds require reg import.
+                if *kind == 3 {
+                    let data = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                    let mut args = vec!["add", &key];
+                    args.extend_from_slice(name_flag);
+                    args.extend_from_slice(&["/t", "REG_BINARY", "/d", &data, "/f"]);
+                    self.query(&args)?
+                } else if *kind == 11 && bytes.len() == 8 {
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(bytes);
+                    let data = u64::from_le_bytes(raw).to_string();
+                    let mut args = vec!["add", &key];
+                    args.extend_from_slice(name_flag);
+                    args.extend_from_slice(&["/t", "REG_QWORD", "/d", &data, "/f"]);
+                    self.query(&args)?
+                } else {
+                    return self.import_raw_change(mount, change);
+                }
             }
         };
 
         if !output.status.success() {
             bail!(
                 "failed to apply {}\\{}: {}",
+                change.key,
+                change.name,
+                command_error(&output)
+            );
+        }
+        Ok(())
+    }
+
+    fn import_raw_change(&self, mount: &str, change: &RegistryArmChange) -> Result<()> {
+        let RegistryArmValue::Raw { kind, bytes } = &change.value else {
+            bail!("import_raw_change called with non-raw value");
+        };
+        let full_key = format!("{mount}\\{}", change.key);
+        let full_key = full_key.replacen("HKLM\\", "HKEY_LOCAL_MACHINE\\", 1);
+        let name = if change.name.is_empty() {
+            "@".to_string()
+        } else {
+            format!(
+                "\"{}\"",
+                change.name.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        };
+        let hex_bytes = bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let reg_content = format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[{full_key}]\r\n{name}=hex({kind:x}):{hex_bytes}\r\n\r\n"
+        );
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("diskless-reg-{}-{suffix}.reg", std::process::id(),));
+        // reg import expects UTF-16LE or ANSI; write UTF-16LE for safety.
+        let mut encoded: Vec<u8> = vec![0xFF, 0xFE];
+        for unit in reg_content.encode_utf16() {
+            encoded.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&tmp, &encoded)
+            .with_context(|| format!("failed to write temporary reg file {}", tmp.display()))?;
+        let output = self.query(&["import", &tmp.display().to_string()]);
+        let _ = fs::remove_file(&tmp);
+        let output = output?;
+        if !output.status.success() {
+            bail!(
+                "failed to import {}\\{}: {}",
                 change.key,
                 change.name,
                 command_error(&output)

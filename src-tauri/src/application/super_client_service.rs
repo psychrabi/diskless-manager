@@ -620,21 +620,33 @@ impl SuperClientService {
         client: &Client,
         session: &SuperSession,
     ) -> Result<()> {
-        let target = client
-            .target_iqn
-            .as_deref()
-            .context("client has no persisted iSCSI target")?;
-        anyhow::ensure!(
-            self.iscsi
-                .active_session_peer_ips(target, &client.name)?
-                .is_empty(),
-            "client has an active iSCSI session"
-        );
         let prior = self.prior_assignment(client, session).await?;
         let prior_storage = self.normal_spec(&prior).await?;
-        self.storage
-            .validate_unmounted(&prior_storage.dataset)
-            .context("prior assigned client storage must be unmounted before recovery")
+        self.validate_normal_storage_offline(&prior, &prior_storage)
+    }
+
+    fn validate_normal_storage_offline(
+        &self,
+        client: &Client,
+        spec: &ClientStorageSpec,
+    ) -> Result<()> {
+        // Offline cleanup can remove a non-persistent writeback and its target.
+        let disposable_writeback =
+            !client.keep_writeback && matches!(spec.source, StorageSource::Snapshot(_));
+        if !disposable_writeback || self.iscsi.target_exists(&spec.target_iqn)? {
+            anyhow::ensure!(
+                self.iscsi
+                    .active_session_peer_ips(&spec.target_iqn, &client.name)?
+                    .is_empty(),
+                SuperSessionConflict::ActiveSession
+            );
+        }
+        if !disposable_writeback || self.storage.volume_exists(&spec.dataset)? {
+            self.storage
+                .validate_unmounted(&spec.dataset)
+                .context("assigned client storage must be unmounted before Super mode")?;
+        }
+        Ok(())
     }
 
     async fn validate_no_pending_storage_recovery(&self, client_id: &str) -> Result<()> {
@@ -681,16 +693,6 @@ impl SuperClientService {
             client.mode == BootMode::Normal,
             "client is already in Super mode"
         );
-        let target_iqn = client
-            .target_iqn
-            .as_deref()
-            .context("client has no persisted iSCSI target")?;
-        anyhow::ensure!(
-            self.iscsi
-                .active_session_peer_ips(target_iqn, &client.name)?
-                .is_empty(),
-            SuperSessionConflict::ActiveSession
-        );
         if let Some(existing) = self.sessions.get_for_client(client_id).await? {
             anyhow::ensure!(
                 existing.state == SuperSessionState::Completed,
@@ -699,9 +701,7 @@ impl SuperClientService {
         }
         self.validate_no_pending_storage_recovery(client_id).await?;
         let prior_storage = self.normal_spec(&client).await?;
-        self.storage
-            .validate_unmounted(&prior_storage.dataset)
-            .context("assigned client storage must be unmounted before Super mode")?;
+        self.validate_normal_storage_offline(&client, &prior_storage)?;
         anyhow::ensure!(
             !self.clients.has_other_storage_owner(&client).await?,
             "client storage is shared with another client"
@@ -1644,10 +1644,18 @@ mod tests {
         fail_create_once: AtomicBool,
         extra_after_create: AtomicBool,
         active_session: AtomicBool,
+        require_target_for_session_lookup: AtomicBool,
         seen_lun_counts: Mutex<Vec<usize>>,
     }
     impl IscsiProvisioner for FakeIscsi {
-        fn active_session_peer_ips(&self, _: &str, _: &str) -> Result<Vec<std::net::IpAddr>> {
+        fn active_session_peer_ips(&self, target: &str, _: &str) -> Result<Vec<std::net::IpAddr>> {
+            anyhow::ensure!(
+                !self
+                    .require_target_for_session_lookup
+                    .load(Ordering::SeqCst)
+                    || self.target_exists(target)?,
+                "named iSCSI ACL session state unavailable"
+            );
             Ok(if self.active_session.load(Ordering::SeqCst) {
                 vec!["192.0.2.99".parse().unwrap()]
             } else {
@@ -2330,7 +2338,7 @@ mod tests {
 
         let error = service.recover_incomplete().await.unwrap_err().to_string();
         assert!(
-            error.contains("prior assigned client storage must be unmounted"),
+            error.contains("assigned client storage must be unmounted"),
             "{error}"
         );
     }
@@ -2572,6 +2580,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tokio::fs::read_to_string(menu).await.unwrap(), normal_menu);
+    }
+
+    #[tokio::test]
+    async fn non_persistent_client_can_enter_super_after_offline_cleanup() {
+        let (service, clients, _, backend, iscsi, mut client, _root) = fixture().await;
+        client.keep_writeback = false;
+        clients.update(&client).await.unwrap();
+        iscsi
+            .remove_target(client.target_iqn.as_deref().unwrap())
+            .unwrap();
+        backend
+            .destroy(client.writeback.as_deref().unwrap())
+            .unwrap();
+        iscsi
+            .require_target_for_session_lookup
+            .store(true, Ordering::SeqCst);
+
+        let session = service
+            .enter(client.id.as_str(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(session.state, SuperSessionState::Active);
+        assert_eq!(session.working_origin_snapshot, client.snapshot);
+        assert!(!backend
+            .exists(client.writeback.as_deref().unwrap())
+            .unwrap());
     }
 
     #[tokio::test]

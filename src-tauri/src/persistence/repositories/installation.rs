@@ -370,7 +370,7 @@ impl InstallationRepository {
             ),
             "adapting" => matches!(
                 state,
-                "saving" | "failed" | "cancelled" | "recovery_required"
+                "adapting" | "saving" | "failed" | "cancelled" | "recovery_required"
             ),
             "saving" => matches!(state, "verifying" | "recovery_required"),
             "verifying" => matches!(
@@ -396,7 +396,9 @@ impl InstallationRepository {
         let deadline = match state {
             "waiting" => Some((Utc::now() + chrono::Duration::hours(1)).to_rfc3339()),
             "installing" => Some((Utc::now() + chrono::Duration::hours(4)).to_rfc3339()),
-            "adapting" => Some((Utc::now() + chrono::Duration::hours(1)).to_rfc3339()),
+            "adapting" if s.state != "adapting" => {
+                Some((Utc::now() + chrono::Duration::hours(1)).to_rfc3339())
+            }
             "saving" | "verifying" => {
                 Some((Utc::now() + chrono::Duration::minutes(30)).to_rfc3339())
             }
@@ -646,6 +648,27 @@ mod tests {
         r.insert(&next).await.unwrap();
         assert_eq!(r.events("session-a").await.unwrap().len(), 5);
     }
+    #[tokio::test]
+    async fn installer_can_report_nic_binding_progress_before_saving() {
+        let r = database().await;
+        let s = session();
+        r.insert(&s).await.unwrap();
+        for (state, progress) in [
+            ("waiting", 5),
+            ("installing", 10),
+            ("adapting", 78),
+            ("adapting", 80),
+            ("saving", 88),
+        ] {
+            let current = r.get(&s.id).await.unwrap().unwrap();
+            r.transition(&current, state, progress, "installer progress")
+                .await
+                .unwrap();
+        }
+        let saved = r.get(&s.id).await.unwrap().unwrap();
+        assert_eq!((saved.state.as_str(), saved.progress), ("saving", 88));
+    }
+
     #[tokio::test]
     async fn verification_failure_can_be_cancelled_without_publishing() {
         let r = database().await;

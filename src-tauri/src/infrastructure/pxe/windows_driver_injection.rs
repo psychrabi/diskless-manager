@@ -6,6 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -69,7 +70,8 @@ impl WindowsDriverInjector {
 
         self.mount_index(&request.image_path, &mount_path, request.image_index)?;
 
-        let result = self.add_drivers(&mount_path, &request.driver_root, request.recursive);
+        let (resolved_driver_root, _driver_root_temp) = resolve_driver_root(&request.driver_root)?;
+        let result = self.add_drivers(&mount_path, &resolved_driver_root, request.recursive);
 
         let drivers_added = match result {
             Ok(count) => count,
@@ -181,9 +183,11 @@ fn validate_request(request: &WindowsDriverInjectionRequest) -> Result<()> {
             request.image_path.display()
         );
     }
-    if !request.driver_root.is_dir() {
+    if !request.driver_root.is_dir()
+        && !(request.driver_root.is_file() && has_zip_extension(&request.driver_root))
+    {
         bail!(
-            "driver root does not exist: {}",
+            "driver root does not exist or is not a directory/zip: {}",
             request.driver_root.display()
         );
     }
@@ -232,6 +236,89 @@ fn collect_files(root: &Path, recursive: bool, callback: &mut impl FnMut(&Path))
         } else {
             callback(&path);
         }
+    }
+    Ok(())
+}
+
+/// Accepts a driver directory or a .zip bundle. Zip bundles are extracted to a
+/// temporary directory that the caller must keep alive for the returned path.
+pub(super) fn resolve_driver_root(driver_root: &Path) -> Result<(PathBuf, Option<TempDir>)> {
+    if driver_root.is_dir() {
+        return Ok((driver_root.to_path_buf(), None));
+    }
+    if driver_root.is_file() && has_zip_extension(driver_root) {
+        let temp = tempfile::tempdir().context("failed to create driver extraction directory")?;
+        extract_driver_archive(driver_root, temp.path())?;
+        return Ok((temp.path().to_path_buf(), Some(temp)));
+    }
+    bail!(
+        "driver root does not exist or is not a directory/zip: {}",
+        driver_root.display()
+    )
+}
+
+fn has_zip_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("zip"))
+}
+
+fn extract_driver_archive(source: &Path, destination: &Path) -> Result<()> {
+    let file =
+        fs::File::open(source).with_context(|| format!("failed to open {}", source.display()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).context("driver archive is not a valid ZIP file")?;
+    let mut total_bytes: u64 = 0;
+    const MAX_ENTRIES: usize = 10_000;
+    const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
+    if archive.len() > MAX_ENTRIES {
+        bail!(
+            "driver archive has too many entries ({} > {})",
+            archive.len(),
+            MAX_ENTRIES
+        );
+    }
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let Some(enclosed) = entry.enclosed_name().map(|path| path.to_path_buf()) else {
+            bail!(
+                "unsafe path in driver archive: {}",
+                entry.name().replace('\\', "/")
+            );
+        };
+        if entry.is_symlink() {
+            bail!("symlink in driver archive: {}", enclosed.display());
+        }
+
+        let out_path = destination.join(&enclosed);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+
+        let remaining_total = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+        let limit = MAX_ENTRY_BYTES.min(remaining_total);
+        if limit == 0 {
+            bail!("driver archive exceeds extraction size limit");
+        }
+
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut output = fs::File::create(&out_path)
+            .with_context(|| format!("failed to create {}", out_path.display()))?;
+        let written = io::copy(&mut (&mut entry).take(limit + 1), &mut output)
+            .with_context(|| format!("failed to extract {}", enclosed.display()))?;
+        if written > limit {
+            bail!(
+                "driver archive entry too large or exceeds extraction limit: {}",
+                enclosed.display()
+            );
+        }
+        total_bytes = total_bytes.saturating_add(written);
     }
     Ok(())
 }
@@ -286,5 +373,51 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, contents) in entries {
+            zip.start_file(*name, options).unwrap();
+            std::io::Write::write_all(&mut zip, contents).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn resolve_driver_root_accepts_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let (resolved, temp) = resolve_driver_root(root.path()).unwrap();
+        assert_eq!(resolved, root.path());
+        assert!(temp.is_none());
+    }
+
+    #[test]
+    fn resolve_driver_root_extracts_zip_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("drivers.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("driver_package/net.inf", b"[Version]\r\nClass=Net\r\n"),
+                ("driver_package/net.sys", b"driver"),
+            ],
+        );
+        let (resolved, temp) = resolve_driver_root(&zip_path).unwrap();
+        assert!(temp.is_some());
+        assert!(resolved.join("driver_package/net.inf").is_file());
+        let infs = collect_inf_files_with_recursion(&resolved, true).unwrap();
+        assert_eq!(infs.len(), 1);
+    }
+
+    #[test]
+    fn resolve_driver_root_rejects_zip_slip() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("evil.zip");
+        write_test_zip(&zip_path, &[("../escape.inf", b"bad")]);
+        let err = resolve_driver_root(&zip_path).unwrap_err().to_string();
+        assert!(err.contains("unsafe path") || err.contains("driver archive"));
     }
 }

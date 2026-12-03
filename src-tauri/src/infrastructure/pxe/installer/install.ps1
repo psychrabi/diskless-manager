@@ -11,9 +11,134 @@ $TemporaryMounts = @()
 function Report([string]$State, [int]$Progress, [string]$Message) {
     Invoke-RestMethod -Uri "$Base/report" -Method Post -ContentType 'application/json' -Body (@{state=$State;progress=$Progress;message=$Message} | ConvertTo-Json -Compress) | Out-Null
 }
-function Run([string]$File, [string[]]$Arguments) {
+function Run([string]$File, [string[]]$Arguments, [string]$Operation = $File) {
     & $File @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "$File failed with exit code $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { throw "$Operation failed with exit code $LASTEXITCODE" }
+}
+function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
+    if ($InstanceId -notmatch '^PCI\\[A-Z0-9_&.-]+\\[A-Z0-9_&.-]+$') { return 'The WinPE adapter has no usable PCI instance ID' }
+    $ClassGuid = '{4d36e972-e325-11ce-bfc1-08002be10318}'
+    $Source = 'SYSTEM\CurrentControlSet'
+    $Device = "Enum\$InstanceId"
+    $Adapter = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Source\$Device"
+    if ($Adapter.Driver -notmatch ('^' + [regex]::Escape($ClassGuid) + '\\[0-9]{4}$') -or
+        $Adapter.Service -notmatch '^[A-Z0-9_.-]+$') { return 'The WinPE adapter has no usable network class or driver service' }
+    $Class = "Control\Class\$($Adapter.Driver)"
+    $Driver = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Source\$Class"
+    $Guid = [guid]::Empty
+    if (-not [guid]::TryParseExact($Driver.NetCfgInstanceId, 'B', [ref]$Guid) -or
+        $Driver.InfPath -notmatch '^[A-Z0-9_.-]+\.inf$' -or
+        $Driver.NetLuidIndex -le 0) { return 'The WinPE adapter has no usable interface identity or INF' }
+    $NicGuid = $Guid.ToString('B').ToUpperInvariant()
+    $Interface = "Control\NetworkSetup2\Interfaces\$NicGuid"
+    $Connection = "Control\Network\$ClassGuid\$NicGuid"
+    if (-not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Kernel") -or
+        -not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Properties") -or
+        -not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Connection\Connection")) { return 'The WinPE network interface registry state is incomplete' }
+    # WinPE and the offline image can publish the same package under different OEM INF names.
+    $SourceInf = Join-Path "$env:SystemRoot\INF" $Driver.InfPath
+    $Hash = (Get-FileHash -LiteralPath $SourceInf).Hash
+    $Candidates = @(Get-ChildItem -LiteralPath "$WindowsRoot\Windows\INF" -Filter 'oem*.inf' -File)
+    if ($Driver.InfPath -notmatch '^oem[0-9]+\.inf$') {
+        $Candidates = @(Get-Item -LiteralPath "$WindowsRoot\Windows\INF\$($Driver.InfPath)" -ErrorAction SilentlyContinue)
+    }
+    $MatchingInfs = @($Candidates | Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $Hash })
+    if ($MatchingInfs.Count -ne 1) { return 'The offline image lacks a unique matching WinPE driver INF' }
+
+    $Hive = 'DM_INSTALL_NIC'
+    Run 'reg.exe' @('load', "HKLM\$Hive", "$WindowsRoot\Windows\System32\config\SYSTEM") 'Load offline NIC SYSTEM hive' | Out-Null
+    try {
+        $Select = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Hive\Select"
+        if ($Select.Current -ne $Select.Default -or $Select.Current -notin 1..999) { return 'The offline SYSTEM hive has different current and default control sets or an invalid control set' }
+        $Target = "$Hive\ControlSet{0:d3}" -f $Select.Current
+        $TargetClass = "Control\Class\$ClassGuid"
+        $TargetService = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\Services\$($Adapter.Service)" -ErrorAction SilentlyContinue
+        if (-not $TargetService -or $TargetService.Type -ne 1 -or $TargetService.Start -ne 0) { return 'The WinPE NIC driver service is missing or is not a boot-start driver in the offline image' }
+        if ((Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\$Device") -or
+            (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface") -or
+            (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\$Connection")) { return 'The offline image already contains the WinPE device or interface identity' }
+        # Preserve the source GUID and LUID together with Windows' binary network properties.
+        $ClassPath = "Registry::HKEY_LOCAL_MACHINE\$Target\$TargetClass"
+        $Slots = @(Get-ChildItem $ClassPath | ForEach-Object {
+            try { $_.PSChildName } finally { $_.Close() }
+        } | Where-Object { $_ -match '^[0-9]{4}$' })
+        $UsedIndices = @($Slots | ForEach-Object {
+            (Get-ItemProperty "$ClassPath\$_").NetLuidIndex
+        })
+        $InterfacesPath = "Registry::HKEY_LOCAL_MACHINE\$Target\Control\NetworkSetup2\Interfaces"
+        $UsedIndices += @(Get-ChildItem $InterfacesPath | ForEach-Object {
+            try {
+                (Get-ItemProperty "$InterfacesPath\$($_.PSChildName)\Kernel" -ErrorAction SilentlyContinue).NetLuidIndex
+            } finally { $_.Close() }
+        })
+        $NetLuidIndex = [int]$Driver.NetLuidIndex
+        $LuidProperty = $null
+        if ($UsedIndices -contains $NetLuidIndex) {
+            $Kernel = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Kernel"
+            $Allocator = "Registry::HKEY_LOCAL_MACHINE\$Target\Services\NDIS\IfTypes\6"
+            if ($Kernel.IfType -ne 6 -or $Kernel.NetLuidIndex -ne $NetLuidIndex -or
+                $NetLuidIndex -gt 0xffffff -or (Test-Path $Allocator)) {
+                return 'The colliding WinPE interface does not have a supported Ethernet LUID layout'
+            }
+
+            # This NetworkSetup2 property stores the packed LUID as DEVPROP_TYPE_UINT64.
+            $LuidProperty = "$Interface\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\0004"
+            $ExportPath = 'X:\diskless-nic-luid-export.reg'
+            try {
+                Run 'reg.exe' @('export', "HKLM\$Source\$LuidProperty", $ExportPath, '/y') 'Read WinPE network LUID property' | Out-Null
+                $Encoded = Get-Content -LiteralPath $ExportPath | Where-Object { $_ -match '^@=hex\(ffff0009\):([0-9a-f]{2},){7}[0-9a-f]{2}$' }
+            } finally {
+                if (Test-Path -LiteralPath $ExportPath) { Remove-Item -LiteralPath $ExportPath }
+            }
+            if (@($Encoded).Count -ne 1) { return 'The WinPE Ethernet interface has an unsupported LUID property' }
+            $Bytes = [byte[]](($Encoded -split ':', 2)[1].Split(',') | ForEach-Object { [Convert]::ToByte($_, 16) })
+            $PackedLuid = [BitConverter]::ToUInt64($Bytes, 0)
+            $PropertyIndex = [int](($PackedLuid -shr 24) -band 0xffffff)
+            $Offset = $NetLuidIndex - $PropertyIndex
+            if (($PackedLuid -shr 48) -ne 6 -or ($PackedLuid -band 0xffffff) -ne 0 -or $Offset -notin 0, 1) {
+                return 'The WinPE Ethernet interface has inconsistent LUID values'
+            }
+            # Existing interface properties can also refer to the index immediately below their class index.
+            $ReservedIndices = $UsedIndices + @($UsedIndices | ForEach-Object { [int]$_ - 1 })
+            do { $NetLuidIndex++ } while ($NetLuidIndex -le 0xffffff -and
+                ($ReservedIndices -contains $NetLuidIndex -or $ReservedIndices -contains ($NetLuidIndex - $Offset)))
+            if ($NetLuidIndex -gt 0xffffff) { return 'The offline image has no free Ethernet LUID index' }
+            $PackedLuid = ([uint64]6 -shl 48) -bor ([uint64]($NetLuidIndex - $Offset) -shl 24)
+            $LuidBytes = ([BitConverter]::GetBytes($PackedLuid) | ForEach-Object { $_.ToString('x2') }) -join ','
+        }
+        $Slot = 0
+        while ($Slots -contains ('{0:d4}' -f $Slot)) { $Slot++ }
+        if ($Slot -gt 9999) { return 'The offline network class has no free adapter slot' }
+        $TargetDriver = '{0}\{1:d4}' -f $ClassGuid, $Slot
+        $Copies = @(@($Class, "Control\Class\$TargetDriver"), @($Device, $Device), @($Interface, $Interface), @($Connection, $Connection))
+        for ($Index = 0; $Index -lt $Copies.Count; $Index++) {
+            $Copy = $Copies[$Index]
+            Run 'reg.exe' @('copy', "HKLM\$Source\$($Copy[0])", "HKLM\$Target\$($Copy[1])", '/s', '/f') "Copy boot NIC registry subtree $($Index + 1)" | Out-Null
+        }
+        Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\Control\Class\$TargetDriver" InfPath $MatchingInfs[0].Name
+        Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Device" Driver $TargetDriver
+        if ($LuidProperty) {
+            Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\Control\Class\$TargetDriver" NetLuidIndex $NetLuidIndex
+            Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface\Kernel" NetLuidIndex $NetLuidIndex
+            $ImportPath = 'X:\diskless-nic-luid-import.reg'
+            try {
+                @('Windows Registry Editor Version 5.00', '', "[HKEY_LOCAL_MACHINE\$Target\$LuidProperty]", "@=hex(ffff0009):$LuidBytes", '') |
+                    Set-Content -LiteralPath $ImportPath -Encoding Unicode
+                Run 'reg.exe' @('import', $ImportPath) 'Write offline network LUID property' | Out-Null
+            } finally {
+                if (Test-Path -LiteralPath $ImportPath) { Remove-Item -LiteralPath $ImportPath }
+            }
+        }
+        foreach ($Protocol in @('Tcpip', 'Tcpip6')) {
+            $TcpInterface = "$Target\Services\$Protocol\Parameters\Interfaces\$NicGuid"
+            Run 'reg.exe' @('add', "HKLM\$TcpInterface", '/v', 'EnableDHCP', '/t', 'REG_DWORD', '/d', '1', '/f') "Enable boot NIC DHCP ($Protocol)" | Out-Null
+        }
+        return $null
+    } finally {
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        Run 'reg.exe' @('unload', "HKLM\$Hive") 'Unload offline NIC SYSTEM hive' | Out-Null
+    }
 }
 function Get-TargetDisks($Session) {
     $Disks = @($Session | Get-Disk -ErrorAction SilentlyContinue)
@@ -83,8 +208,9 @@ try {
     $Disk = $Disks[0]
     Report 'installing' 10 'Verified target IQN, iSCSI bus, UEFI and exact disk size'
     if ($AdaptExisting) {
-        $Disk | Set-Disk -IsOffline $false
-        $Disk | Set-Disk -IsReadOnly $false
+        # Windows can mark the populated iBFT LUN critical and reject even no-op state changes.
+        if ($Disk.IsOffline) { $Disk | Set-Disk -IsOffline $false }
+        if ((Get-Disk -Number $Disk.Number).IsReadOnly) { $Disk | Set-Disk -IsReadOnly $false }
         $Candidates = @()
         # Enumerate partitions only through the exact session-owned clone disk.
         foreach ($Partition in @(Get-Partition -DiskNumber $Disk.Number)) {
@@ -195,17 +321,23 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Shared Windows adaptation failed' }
     $AdaptResult = Get-Content -Raw 'X:\adapt-result.json' | ConvertFrom-Json
     if ($AdaptResult.ok -ne $true) { throw 'Shared Windows adaptation did not commit' }
+    $NicIdentityFallback = Install-BootNicIdentity ($WindowsRoot.TrimEnd('\')) $BootDevices[0].PNPDeviceID
+    if (-not $NicIdentityFallback) {
+        Report 'adapting' 80 'Installed the WinPE boot NIC device and network interface state into the draft'
+    } else {
+        Report 'adapting' 80 "Using hardware-ID boot binding. $NicIdentityFallback"
+    }
     Remove-Item 'X:\drivers' -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($Mount in $TemporaryMounts) { Remove-PartitionAccessPath @Mount }
     $TemporaryMounts = @()
-    $Disk | Set-Disk -IsOffline $true
+    if (-not $AdaptExisting) { $Disk | Set-Disk -IsOffline $true }
     Report 'installed' 88 'Installation and offline adaptation completed; waiting for server save and verification boot'
     wpeutil shutdown
 } catch {
     foreach ($Mount in $TemporaryMounts) {
         try { Remove-PartitionAccessPath @Mount } catch { Write-Warning 'Could not remove temporary Windows mount' }
     }
-    if ($Disk) {
+    if ($Disk -and -not $AdaptExisting) {
         try { $Disk | Set-Disk -IsOffline $true } catch { Write-Warning 'Could not offline the private target disk' }
     }
     if ($ImagePath -and (Test-Path $ImagePath)) {

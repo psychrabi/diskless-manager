@@ -185,7 +185,7 @@ pub async fn verify_normal_boot(
     };
     if session.state != "verifying"
         || report.os_family != expected_family
-        || !matches!(report.architecture.as_str(), "amd64" | "x86_64")
+        || !matches!(report.architecture.as_str(), "amd64" | "x86_64" | "x64")
         || session.source_ip.parse::<std::net::IpAddr>().ok() != Some(peer.ip())
     {
         return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));

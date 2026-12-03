@@ -222,13 +222,12 @@ impl InstallationService {
     pub fn resume_published_cleanup(&self, id: String) {
         let service = self.clone();
         tokio::spawn(async move {
-            if service.cleanup_published(&id).await.is_err() {
+            if let Err(error) = service.cleanup_published(&id).await {
+                tracing::warn!(session_id = %id, %error, "published image cleanup remains pending");
                 if let Err(record_error) =
                     service.repository.record_published_cleanup_error(&id).await
                 {
                     tracing::warn!(session_id = %id, %record_error, "failed to record published image cleanup error");
-                } else {
-                    tracing::warn!(session_id = %id, "published image cleanup remains pending");
                 }
             }
         });
@@ -275,16 +274,16 @@ impl InstallationService {
             "published cleanup is not pending"
         );
         let deadline = Utc::now() + Duration::minutes(30);
-        let target = session
-            .verification_target_iqn
-            .clone()
-            .context("published verification target is missing")?;
+        let target = session.verification_target_iqn.clone();
         loop {
-            let target_check = target.clone();
-            let active = tokio::task::spawn_blocking(move || {
-                crate::infrastructure::iscsi::target_has_active_sessions(&target_check)
-            })
-            .await??;
+            let active = if let Some(target_check) = target.clone() {
+                tokio::task::spawn_blocking(move || {
+                    crate::infrastructure::iscsi::target_has_active_sessions(&target_check)
+                })
+                .await??
+            } else {
+                false
+            };
             let client = self.client(&session.client_id).await?;
             if !active && !client.is_online() {
                 break;
@@ -324,16 +323,31 @@ impl InstallationService {
             )
             .await?;
         }
-        let storage = self.state.application.storage.clone();
-        let target_to_remove = target.clone();
-        tokio::task::spawn_blocking(move || storage.remove_owned_session_target(&target_to_remove))
-            .await??;
+        if let Some(target_to_remove) = target {
+            let storage = self.state.application.storage.clone();
+            tokio::task::spawn_blocking(move || {
+                storage.remove_owned_session_target(&target_to_remove)
+            })
+            .await?
+            .context("failed to remove published verification target")?;
+        }
         if let Some(candidate) = session.verification_image_id.as_deref() {
+            sqlx::query(
+                "UPDATE installation_sessions SET verification_image_id = NULL WHERE id = ? AND verification_image_id = ? AND state = 'published' AND closed_at IS NULL",
+            )
+            .bind(&session.id)
+            .bind(candidate)
+            .execute(&self.state.db_pool)
+            .await
+            .context("failed to clear published session verification candidate reference")?;
             self.state
                 .application
                 .images
                 .delete_session_image(candidate, "verifying")
-                .await?;
+                .await
+                .with_context(|| {
+                    format!("failed to delete verification candidate image {candidate}")
+                })?;
         }
         if let (Some(draft), Some(snapshot)) = (
             session.draft_image_id.as_deref(),
@@ -343,7 +357,10 @@ impl InstallationService {
                 .application
                 .images
                 .delete_session_snapshot(draft, snapshot)
-                .await?;
+                .await
+                .with_context(|| {
+                    format!("failed to delete verification snapshot {snapshot} for draft {draft}")
+                })?;
         }
         self.remove_adaptation_bundle(&session.id).await;
         let assignment_error = if session.assign_on_ready {
@@ -360,6 +377,7 @@ impl InstallationService {
         self.repository
             .finish_published_cleanup(&session, assignment_error.as_deref())
             .await
+            .context("failed to finalize published cleanup")
     }
     /// Bundles live outside the Apache-served boot root so they stay token-scoped.
     fn driver_bundle_root(&self) -> std::path::PathBuf {

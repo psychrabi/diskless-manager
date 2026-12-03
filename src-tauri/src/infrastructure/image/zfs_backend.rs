@@ -85,6 +85,7 @@ impl ZfsImageBackend {
         let number: f64 = number.parse()?;
 
         let multiplier = match suffix.to_ascii_lowercase().as_str() {
+            "b" => 1_f64,
             "k" | "kb" => 1024_f64,
 
             "m" | "mb" => 1024_f64.powi(2),
@@ -533,6 +534,8 @@ mod tests {
             ZfsImageBackend::parse_size("1073741824").unwrap(),
             1_073_741_824
         );
+        assert_eq!(ZfsImageBackend::parse_size("0B").unwrap(), 0);
+        assert_eq!(ZfsImageBackend::parse_size("512B").unwrap(), 512);
     }
 
     #[test]

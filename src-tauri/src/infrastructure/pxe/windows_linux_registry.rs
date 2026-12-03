@@ -279,6 +279,16 @@ fn same_value(left: &RegistryArmValue, right: &RegistryArmValue) -> bool {
         (RegistryArmValue::String(a), RegistryArmValue::String(b))
         | (RegistryArmValue::ExpandString(a), RegistryArmValue::ExpandString(b)) => a == b,
         (RegistryArmValue::MultiString(a), RegistryArmValue::MultiString(b)) => a == b,
+        (
+            RegistryArmValue::Raw {
+                kind: ak,
+                bytes: ab,
+            },
+            RegistryArmValue::Raw {
+                kind: bk,
+                bytes: bb,
+            },
+        ) => ak == bk && ab == bb,
         _ => false,
     }
 }
@@ -341,7 +351,7 @@ fn parse_value(input: &str) -> Result<Option<RegistryArmValue>> {
         }
     }
     if !matches!(kind, 1 | 2 | 7) {
-        return Ok(None);
+        return Ok(Some(RegistryArmValue::Raw { kind, bytes }));
     }
     if bytes.len() % 2 != 0 {
         bail!("odd UTF-16 registry byte count");
@@ -468,10 +478,25 @@ fn encode_changes(changes: &[RegistryArmChange]) -> Result<String> {
             if change.key.is_empty() { "" } else { "\\" },
             change.key
         ));
-        let name = change.name.replace('\\', "\\\\").replace('"', "\\\"");
-        output.push_str(&format!("\"{name}\"="));
+        let name = if change.name.is_empty() {
+            "@".to_string()
+        } else {
+            let escaped = change.name.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        };
+        output.push_str(&format!("{name}="));
         match &change.value {
             RegistryArmValue::Dword(value) => output.push_str(&format!("dword:{value:08x}")),
+            RegistryArmValue::Raw { kind, bytes } => {
+                let kind_label = if *kind == 3 {
+                    "hex:".to_string()
+                } else {
+                    format!("hex({kind:x}):")
+                };
+                output.push_str(&kind_label);
+                let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                output.push_str(&hex.join(","));
+            }
             value => {
                 let (kind, text) = match value {
                     RegistryArmValue::String(text) => (1, format!("{text}\0")),
@@ -482,7 +507,9 @@ fn encode_changes(changes: &[RegistryArmChange]) -> Result<String> {
                         }
                         (7, format!("{}\0\0", values.join("\0")))
                     }
-                    RegistryArmValue::Dword(_) => unreachable!("DWORD encoded separately"),
+                    RegistryArmValue::Dword(_) | RegistryArmValue::Raw { .. } => {
+                        unreachable!("encoded separately")
+                    }
                 };
                 if matches!(value, RegistryArmValue::String(s) | RegistryArmValue::ExpandString(s) if s.contains('\0'))
                 {

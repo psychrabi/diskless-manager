@@ -395,6 +395,48 @@ mod tests {
     }
 
     #[test]
+    fn winpe_adapt_preserves_the_ibft_disk_state_until_shutdown() {
+        let script = include_str!("installer/install.ps1");
+        let adapt = script.split_once("if ($AdaptExisting)").unwrap().1;
+        let adapt = adapt.split_once("$Candidates = @()").unwrap().0;
+        assert!(adapt.contains("if ($Disk.IsOffline)"));
+        assert!(adapt.contains("if ((Get-Disk -Number $Disk.Number).IsReadOnly)"));
+        assert!(script.contains("if (-not $AdaptExisting) { $Disk | Set-Disk -IsOffline $true }"));
+        assert!(script.contains("if ($Disk -and -not $AdaptExisting)"));
+    }
+
+    #[test]
+    fn windows_adaptation_carries_only_the_verified_boot_adapter_to_the_draft() {
+        let script = include_str!("installer/install.ps1");
+        let identity = script
+            .split_once("function Install-BootNicIdentity")
+            .unwrap()
+            .1
+            .split_once("function Get-TargetDisks")
+            .unwrap()
+            .0;
+        assert!(identity.contains("Get-FileHash -LiteralPath $SourceInf"));
+        assert!(identity.contains(r#"@('load', "HKLM\$Hive","#));
+        assert!(identity.contains(r#"@('copy', "HKLM\$Source\"#));
+        assert!(identity.contains("Copy boot NIC registry subtree"));
+        assert!(identity.contains("Unload offline NIC SYSTEM hive"));
+        assert!(identity.contains("try { $_.PSChildName } finally { $_.Close() }"));
+        assert!(identity.contains("Control\\NetworkSetup2\\Interfaces\\$NicGuid"));
+        assert!(identity.contains("if ($UsedIndices -contains $NetLuidIndex)"));
+        assert!(identity.contains("$ReservedIndices -contains ($NetLuidIndex - $Offset)"));
+        assert_eq!(identity.matches("NetLuidIndex $NetLuidIndex").count(), 2);
+        assert!(identity.contains("@=hex(ffff0009):$LuidBytes"));
+        assert!(!identity.contains("DhcpIPAddress"));
+        let call = script
+            .find("Install-BootNicIdentity ($WindowsRoot")
+            .unwrap();
+        assert!(script[..call].ends_with("\n    $NicIdentityFallback = "));
+        assert!(script.contains("Using hardware-ID boot binding. $NicIdentityFallback"));
+        assert!(script.find("$AdaptResult.ok -ne $true").unwrap() < call);
+        assert!(call < script.find("Report 'installed'").unwrap());
+    }
+
+    #[test]
     fn winpe_disk_mismatch_reports_found_sizes() {
         let script = include_str!("installer/install.ps1");
         assert!(script.contains("$SessionDisks = @(Get-TargetDisks $Sessions[0])"));
