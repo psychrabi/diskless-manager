@@ -68,13 +68,14 @@ usage: diskless-windows-servicer <command> [args]
 commands:
   capabilities                       print the capability JSON
   version                            print the helper version JSON
-  prepare                            prepare a Windows image (JSON on stdin)
+  prepare | merge-nic-drivers        service an offline Windows image (JSON on stdin, or: merge-nic-drivers <image> <drivers.zip|dir> [--index N] [--commit])
   prepare-volume | adapt-volume      service a job-owned volume (JSON on stdin)
   check-volume | check-volume-local  volume safety checks (JSON on stdin)
   list-boot-nics                     list local network adapters as JSON
   prepare-client                     prepare this client (JSON on stdin)
   report-client [config] [--retry]   upload the session-bound client report
   collect-nic <config>               collect and upload all local NIC packages
+  export-nic <dest.zip>              export NIC packages and boot binding metadata
   collect-drivers <dest>             export every third-party driver package
   install-nic-drivers <root>         install the INF packages under <root>
   report-service [config]            run the boot-time reporter service
@@ -174,8 +175,9 @@ fn main() {
             println!("{USAGE}");
             0
         }
-        Some(command @ ("prepare" | "prepare-volume" | "adapt-volume")) => {
-            match run_prepare(command) {
+        Some(command @ ("prepare" | "merge-nic-drivers" | "prepare-volume" | "adapt-volume")) => {
+            let extra_args: Vec<String> = std::env::args().skip(2).collect();
+            match run_prepare(command, &extra_args) {
                 Ok(result) => write_json(&WindowsServicerResponse {
                     protocol_version: PROTOCOL_VERSION,
                     ok: true,
@@ -262,6 +264,24 @@ fn main() {
                         "ok": false,
                         "error": format!("{error:#}"),
                     }));
+                    1
+                }
+            }
+        }
+        Some("export-nic") => {
+            let args: Vec<_> = std::env::args_os().skip(2).collect();
+            let result = match args.as_slice() {
+                [destination] => {
+                    windows_client_report::export_nic_bundle(std::path::Path::new(destination))
+                }
+                _ => Err(anyhow::anyhow!(
+                    "export-nic requires one destination ZIP path"
+                )),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("NIC export failed: {error:#}");
                     1
                 }
             }
@@ -459,18 +479,79 @@ fn run_gpt(command: &str) -> anyhow::Result<windows_gpt_identity::GptIdentity> {
     windows_gpt_identity::capture(&mut disk, request.size_bytes, request.sector_size)
 }
 
-fn run_prepare(command: &str) -> anyhow::Result<WindowsImagePreparationResult> {
-    let payload = read_request()?;
-
-    let request: WindowsImagePreparationRequest = serde_json::from_slice(&payload)
-        .map_err(|error| anyhow::anyhow!("invalid WindowsImagePreparationRequest JSON: {error}"))?;
+fn run_prepare(
+    command: &str,
+    extra_args: &[String],
+) -> anyhow::Result<WindowsImagePreparationResult> {
+    let request = if !extra_args.is_empty() {
+        parse_prepare_args(command, extra_args)?
+    } else {
+        let payload = read_request()?;
+        serde_json::from_slice(&payload).map_err(|error| {
+            anyhow::anyhow!("invalid WindowsImagePreparationRequest JSON: {error}")
+        })?
+    };
 
     let preparer = WindowsImagePreparer::new()?;
     if matches!(command, "prepare-volume" | "adapt-volume") {
         preparer.prepare_volume(request, command == "adapt-volume")
+    } else if command == "merge-nic-drivers" && request.image_path.is_dir() {
+        preparer.prepare_volume(request, false)
     } else {
         preparer.prepare(request)
     }
+}
+
+fn parse_prepare_args(
+    command: &str,
+    args: &[String],
+) -> anyhow::Result<WindowsImagePreparationRequest> {
+    let mut image_path: Option<std::path::PathBuf> = None;
+    let mut driver_root: Option<std::path::PathBuf> = None;
+    let mut image_index: u32 = 1;
+    let mut commit = false;
+    let mut recursive = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--index" => {
+                i += 1;
+                image_index = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--index requires a value"))?
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--index must be a positive integer"))?;
+            }
+            "--commit" => commit = true,
+            "--no-recursive" => recursive = false,
+            "--recursive" => recursive = true,
+            value if !value.starts_with("--") && image_path.is_none() => {
+                image_path = Some(std::path::PathBuf::from(value));
+            }
+            value if !value.starts_with("--") && driver_root.is_none() => {
+                driver_root = Some(std::path::PathBuf::from(value));
+            }
+            other => anyhow::bail!("unknown {command} argument: {other}"),
+        }
+        i += 1;
+    }
+    let image_path = image_path
+        .ok_or_else(|| anyhow::anyhow!("{command} requires <image-path> <driver-root>"))?;
+    let driver_root = driver_root
+        .ok_or_else(|| anyhow::anyhow!("{command} requires <image-path> <driver-root>"))?;
+    Ok(WindowsImagePreparationRequest {
+        image_path,
+        driver_root,
+        mount_root: None,
+        image_index,
+        recursive,
+        commit,
+        boot_arm: Default::default(),
+        iscsi: None,
+        reporter: None,
+        driver_install_strategy: Default::default(),
+        personalization: None,
+    })
 }
 
 fn write_json(value: &impl Serialize) -> std::io::Result<()> {
@@ -576,5 +657,35 @@ mod report_service_tests {
         );
         assert!(parse_report_client_args(&["a".into(), "b".into()]).is_err());
         assert!(parse_report_client_args(&["--rety".into()]).is_err());
+    }
+
+    #[test]
+    fn merge_nic_drivers_cli_args_build_request() {
+        let request = parse_prepare_args(
+            "merge-nic-drivers",
+            &[
+                "image.wim".to_string(),
+                "drivers.zip".to_string(),
+                "--index".to_string(),
+                "2".to_string(),
+                "--commit".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(request.image_path, std::path::PathBuf::from("image.wim"));
+        assert_eq!(request.driver_root, std::path::PathBuf::from("drivers.zip"));
+        assert_eq!(request.image_index, 2);
+        assert!(request.commit);
+        assert!(request.recursive);
+    }
+
+    #[test]
+    fn merge_nic_drivers_cli_args_require_paths() {
+        assert!(parse_prepare_args("merge-nic-drivers", &["image.wim".into()]).is_err());
+        assert!(parse_prepare_args(
+            "merge-nic-drivers",
+            &["image.wim".into(), "drivers".into(), "--bad".into()]
+        )
+        .is_err());
     }
 }

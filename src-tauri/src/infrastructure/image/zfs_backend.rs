@@ -85,6 +85,7 @@ impl ZfsImageBackend {
         let number: f64 = number.parse()?;
 
         let multiplier = match suffix.to_ascii_lowercase().as_str() {
+            "b" => 1_f64,
             "k" | "kb" => 1024_f64,
 
             "m" | "mb" => 1024_f64.powi(2),
@@ -164,6 +165,13 @@ impl Default for ZfsImageBackend {
 impl ImageBackend for ZfsImageBackend {
     fn validate_unmounted(&self, name: &str) -> Result<()> {
         let device = format!("/dev/zvol/{name}");
+        // A client writeback disk can be a raw file inside a mounted dataset
+        // instead of a ZVOL. Without a device node there is nothing the server
+        // can mount, and `lsblk` would fail on the missing path and turn a
+        // successful assignment into a bogus "must be unmounted" error.
+        if !Path::new(&device).exists() {
+            return Ok(());
+        }
         // Include descendants: a mounted partition or device-mapper alias also holds the ZVOL.
         let mountpoints = crate::infrastructure::command::run_command_output_no_sudo([
             "lsblk",
@@ -523,6 +531,15 @@ mod tests {
     }
 
     #[test]
+    fn file_backed_writeback_disk_has_no_device_to_be_mounted() {
+        // /dev/zvol paths are symlinks; a file-backed writeback disk is not
+        // present there, so assignment must not fail on the missing device.
+        assert!(ZfsImageBackend::new()
+            .validate_unmounted("diskless/writeback-disk/absent-file-disk")
+            .is_ok());
+    }
+
+    #[test]
     fn backend_has_default_constructor() {
         let _backend = ZfsImageBackend::new();
     }
@@ -533,6 +550,8 @@ mod tests {
             ZfsImageBackend::parse_size("1073741824").unwrap(),
             1_073_741_824
         );
+        assert_eq!(ZfsImageBackend::parse_size("0B").unwrap(), 0);
+        assert_eq!(ZfsImageBackend::parse_size("512B").unwrap(), 512);
     }
 
     #[test]

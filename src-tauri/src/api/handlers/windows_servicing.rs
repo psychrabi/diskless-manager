@@ -1268,6 +1268,11 @@ mod automatic_assignment_tests {
         subsystem_only[0].hardware_ids = vec![groups[0][1].clone()];
         let critical =
             critical_device_for_boot_nic(&subsystem_only, &selected, &groups[0]).unwrap();
+        assert_eq!(critical.hardware_ids, groups[0]);
+
+        subsystem_only[0].compatible_ids.clear();
+        let critical =
+            critical_device_for_boot_nic(&subsystem_only, &selected, &groups[0]).unwrap();
         assert_eq!(critical.hardware_ids, groups[0][..2]);
     }
 

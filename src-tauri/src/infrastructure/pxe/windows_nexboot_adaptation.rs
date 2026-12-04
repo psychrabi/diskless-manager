@@ -341,7 +341,12 @@ mod tests {
     #[test]
     fn installer_does_not_set_win32_iscsi_service_to_boot_start() {
         let installer = include_str!("installer/install.ps1");
-        assert!(!installer.contains("'MSiSCSI'"));
+        // The deployed operating system's boot arming only covers the in-box
+        // iScsiPrt driver; the Win32 iSCSI service must never become a
+        // boot-start driver in the published image.
+        assert!(installer.contains("foreach ($Service in @('iScsiPrt'))"));
+        assert!(!installer.contains("@('MSiSCSI"));
+        assert!(!installer.contains(", 'MSiSCSI'"));
     }
 
     #[test]

@@ -183,9 +183,13 @@ impl RenderContext<'_> {
         } else {
             ""
         };
+        // The WinPE image boots without the session's iSCSI disk: a firmware
+        // SAN hook makes Windows Boot Manager wait minutes for a disk it does
+        // not need until the scoped installer script runs, and the script logs
+        // in to the same target itself from inside WinPE.
         let commands=match s.recipe.as_str() {
             "interactive"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nsanboot --no-describe iscsi:{}:::1:{} || goto failed\n",self.server,s.target_iqn,self.server,s.target_iqn),
-            "windows"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.server,s.target_iqn,self.base,self.base,self.base,self.base),
+            "windows"=>format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.base,self.base,self.base,self.base),
             "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             "rhel"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             _=>"goto failed\n".to_owned(),
@@ -241,6 +245,16 @@ impl RenderContext<'_> {
                         .and_then(|value| value.as_bool())
                 })
                 == Some(true);
+        // CHAP rides the same server-generated credentials as the iPXE script;
+        // the installer presents them when it logs in to its target.
+        let (chap_user, chap_secret) = if self.client.chap_enabled {
+            (
+                self.client.chap_user.as_deref().unwrap_or(""),
+                self.client.chap_secret.as_deref().unwrap_or(""),
+            )
+        } else {
+            ("", "")
+        };
         include_str!("installer/install.ps1")
             .replace(
                 "@@ADAPT_EXISTING@@",
@@ -252,6 +266,13 @@ impl RenderContext<'_> {
                 &self.session.expected_bytes.unwrap_or_default().to_string(),
             )
             .replace("@@URL@@", &self.url())
+            .replace("@@PORTAL@@", self.server)
+            .replace(
+                "@@INITIATOR@@",
+                &crate::infrastructure::pxe::client_initiator_iqn(&self.client.name),
+            )
+            .replace("@@CHAP_USER@@", chap_user)
+            .replace("@@CHAP_SECRET@@", chap_secret)
     }
     pub fn ubuntu(&self) -> String {
         let url = self.url();
@@ -312,7 +333,67 @@ mod tests {
             assert!(!script.contains("@@"));
             assert!(script.contains("$ExpectedIqn = 'iqn.test:clone'"));
             assert!(script.contains("$ExpectedBytes = [UInt64]'123'"));
+            assert!(script.contains("$Portal = '192.0.2.1'"));
+            assert!(script.contains("$InitiatorIqn = 'iqn.2026-01.client:client.pc001'"));
+            assert!(script.contains("$ChapUser = ''\n$ChapSecret = ''"));
         }
+    }
+
+    #[test]
+    fn windows_installer_carries_the_client_chap_credentials() {
+        let mut client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        client.chap_enabled = true;
+        client.chap_user = Some("synthetic-user".into());
+        client.chap_secret = Some("synthetic-secret".into());
+        let session = InstallationSession {
+            recipe: "windows".into(),
+            target_iqn: "iqn.test:clone".into(),
+            ..Default::default()
+        };
+        let script = RenderContext {
+            session: &session,
+            base: "http://boot",
+            api: "http://installer",
+            server: "192.0.2.1",
+            client: &client,
+            username: "",
+            password_hash: "",
+        }
+        .windows_script();
+        assert!(script.contains("$ChapUser = 'synthetic-user'\n$ChapSecret = 'synthetic-secret'"));
+    }
+
+    #[test]
+    fn windows_winpe_boots_without_the_firmware_iscsi_disk() {
+        let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        let session = InstallationSession {
+            recipe: "windows".into(),
+            target_iqn: "iqn.test:clone".into(),
+            ..Default::default()
+        };
+        let script = RenderContext {
+            session: &session,
+            base: "http://boot",
+            api: "http://installer",
+            server: "192.0.2.1",
+            client: &client,
+            username: "",
+            password_hash: "",
+        }
+        .boot();
+        // A firmware SAN hook makes Windows Boot Manager wait on a slow iSCSI
+        // disk before startnet.cmd; WinPE boots without it and install.ps1 logs
+        // in to the same target itself.
+        assert!(!script.contains("sanhook"), "{script}");
+        assert!(
+            script.contains("kernel http://boot/boot/winpe/wimboot"),
+            "{script}"
+        );
+        assert!(script.contains("initrd http://installer/api/installer/"));
     }
 
     #[test]
@@ -392,6 +473,48 @@ mod tests {
         assert!(failure.contains("Remove-PartitionAccessPath @Mount"));
         assert!(failure.contains("Set-Disk -IsOffline $true"));
         assert!(!failure.contains("Write-Error -ErrorRecord"));
+    }
+
+    #[test]
+    fn winpe_adapt_preserves_the_published_disk_state_until_shutdown() {
+        let script = include_str!("installer/install.ps1");
+        let adapt = script.split_once("if ($AdaptExisting)").unwrap().1;
+        let adapt = adapt.split_once("$Candidates = @()").unwrap().0;
+        assert!(adapt.contains("if ($Disk.IsOffline)"));
+        assert!(adapt.contains("if ((Get-Disk -Number $Disk.Number).IsReadOnly)"));
+        assert!(script.contains("if (-not $AdaptExisting) { $Disk | Set-Disk -IsOffline $true }"));
+        assert!(script.contains("if ($Disk -and -not $AdaptExisting)"));
+    }
+
+    #[test]
+    fn windows_adaptation_carries_only_the_verified_boot_adapter_to_the_draft() {
+        let script = include_str!("installer/install.ps1");
+        let identity = script
+            .split_once("function Install-BootNicIdentity")
+            .unwrap()
+            .1
+            .split_once("function Get-TargetDisks")
+            .unwrap()
+            .0;
+        assert!(identity.contains("Get-FileHash -LiteralPath $SourceInf"));
+        assert!(identity.contains(r#"@('load', "HKLM\$Hive","#));
+        assert!(identity.contains(r#"@('copy', "HKLM\$Source\"#));
+        assert!(identity.contains("Copy boot NIC registry subtree"));
+        assert!(identity.contains("Unload offline NIC SYSTEM hive"));
+        assert!(identity.contains("try { $_.PSChildName } finally { $_.Close() }"));
+        assert!(identity.contains("Control\\NetworkSetup2\\Interfaces\\$NicGuid"));
+        assert!(identity.contains("if ($UsedIndices -contains $NetLuidIndex)"));
+        assert!(identity.contains("$ReservedIndices -contains ($NetLuidIndex - $Offset)"));
+        assert_eq!(identity.matches("NetLuidIndex $NetLuidIndex").count(), 2);
+        assert!(identity.contains("@=hex(ffff0009):$LuidBytes"));
+        assert!(!identity.contains("DhcpIPAddress"));
+        let call = script
+            .find("Install-BootNicIdentity ($WindowsRoot")
+            .unwrap();
+        assert!(script[..call].ends_with("\n    $NicIdentityFallback = "));
+        assert!(script.contains("Using hardware-ID boot binding. $NicIdentityFallback"));
+        assert!(script.find("$AdaptResult.ok -ne $true").unwrap() < call);
+        assert!(call < script.find("Report 'installed'").unwrap());
     }
 
     #[test]
@@ -557,5 +680,69 @@ mod tests {
         assert!(linux.contains("[ \"$FOUND\" = 1 ]"));
         assert!(!linux.contains("wipefs"));
         assert!(!linux.contains("parted"));
+    }
+
+    #[test]
+    fn winpe_installer_logs_in_to_its_own_target_after_startup() {
+        let script = include_str!("installer/install.ps1");
+        assert!(script.contains("$Portal = '@@PORTAL@@'"));
+        assert!(script.contains("$InitiatorIqn = '@@INITIATOR@@'"));
+        // A failed login must report the tool's error, never its arguments.
+        assert!(script.contains("Never echo the arguments"));
+        for login in [
+            "function Invoke-Iscsi",
+            "function Get-TargetSessions",
+            "Get-IscsiSession -ErrorAction Stop | Where-Object TargetNodeAddress -EQ $Target",
+            "Services\\MSiSCSI",
+            "-Name InitiatorName -Value $InitiatorIqn",
+            "function Enable-IscsiInitiator",
+            "function Start-WinPeService",
+            "Stop-Service -Name eventlog -Force",
+            "Remove-Item -Path $MiniNT -Force",
+            "New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\MiniNT' -Force",
+            "Start-WinPeService 'eventlog'",
+            "Start-WinPeService 'MSiSCSI'",
+            "The MSiSCSI service stopped after start",
+            "@('QAddTargetPortal', $Portal)",
+            "@('QAddTarget', $Target, $Portal)",
+            "@('QLoginTarget', $Target, $ChapUser, $ChapSecret)",
+            "@('QLoginTarget', $Target)",
+        ] {
+            assert!(
+                script.contains(login),
+                "the installer connects the target itself: {login}"
+            );
+        }
+        // The adapter check runs before the login so a NIC-less image reports
+        // its own cause instead of a login timeout, and the login runs before
+        // any storage lookup.
+        let adapter = script
+            .find("WinPE has no physical network adapter")
+            .unwrap();
+        let login = script.find("Connect-Target $ExpectedIqn $Portal").unwrap();
+        let session = script
+            .find(
+                "$Sessions = @(Get-IscsiSession | Where-Object TargetNodeAddress -EQ $ExpectedIqn)",
+            )
+            .unwrap();
+        assert!(adapter < login);
+        assert!(login < session);
+    }
+
+    #[test]
+    fn installer_names_missing_winpe_network_and_unconnected_iscsi_session() {
+        let windows = include_str!("installer/install.ps1");
+        // WinPE only creates the connection association after the initiator
+        // logs in, and the association query throws when it has not. A missing
+        // boot NIC driver must report its own cause instead of a CIM error.
+        let adapter = windows
+            .find("WinPE has no physical network adapter")
+            .unwrap();
+        assert!(adapter < windows.find("Connect-Target $ExpectedIqn $Portal").unwrap());
+        let unconnected = windows
+            .find("The assigned iSCSI target has no connected session")
+            .unwrap();
+        assert!(windows.find("Get-IscsiConnection -IscsiSession").unwrap() < unconnected);
+        assert!(unconnected < windows.find("Clear-Disk").unwrap());
     }
 }

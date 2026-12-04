@@ -292,8 +292,11 @@ impl ImageService {
     }
 
     /// Delete a private image only when its current lifecycle status matches the caller's.
+    /// Missing images are treated as already cleaned up so interrupted cleanup can be retried.
     pub async fn delete_session_image(&self, id: &str, status: &str) -> Result<()> {
-        let image = self.get(id).await?;
+        let Some(image) = self.get_optional(id).await? else {
+            return Ok(());
+        };
         anyhow::ensure!(image.status == status, "session image status changed");
         let id = id.to_owned();
         let status = status.to_owned();
@@ -1423,14 +1426,13 @@ impl ImageService {
         snapshot_name: &str,
     ) -> Result<()> {
         let snapshots = self.repository.list().await?;
-        let snapshot = snapshots
-            .into_iter()
-            .find(|image| {
-                image.kind == ImageKind::Snapshot
-                    && image.parent_id.as_deref() == Some(source_id)
-                    && image.name == snapshot_name
-            })
-            .context("session snapshot record is missing")?;
+        let Some(snapshot) = snapshots.into_iter().find(|image| {
+            image.kind == ImageKind::Snapshot
+                && image.parent_id.as_deref() == Some(source_id)
+                && image.name == snapshot_name
+        }) else {
+            return Ok(());
+        };
         self.delete_session_image(&snapshot.id, "verifying").await
     }
 

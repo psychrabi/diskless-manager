@@ -428,20 +428,33 @@ pub fn restart_client() -> Result<()> {
 /// cancelled UAC prompt surfaces as an error instead.
 #[cfg(all(windows, feature = "gui"))]
 pub fn restart_elevated() -> Result<()> {
-    anyhow::ensure!(cfg!(windows), "elevated restarts run on Windows");
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
     anyhow::ensure!(
         !crate::is_elevated(),
         "this application is already elevated"
     );
     let exe = std::env::current_exe().context("failed to resolve this executable")?;
-    let script = format!(
-        "Start-Process -FilePath '{}' -Verb RunAs",
-        exe.display().to_string().replace('\'', "''")
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
+    // Both strings are NUL-terminated and live through the synchronous launch call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    anyhow::ensure!(
+        result as isize > 32,
+        "elevated relaunch failed (ShellExecuteW returned {})",
+        result as isize
     );
-    run_bounded(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-    )?;
     std::process::exit(0);
 }
 
@@ -882,6 +895,51 @@ fn collect_all_drivers_with_log(dest: &Path, log: &ClientLog) -> Result<usize> {
     Ok(infs.len())
 }
 
+/// Export the same driver bundle used by the managed-client upload.
+pub fn export_nic_bundle(destination: &Path) -> Result<()> {
+    anyhow::ensure!(cfg!(windows), "NIC collection runs on Windows");
+    let (_staging, archive) = export_driver_packages(&collect_published_nic_infs()?)?;
+    let directory = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut output = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::copy(&mut std::fs::File::open(archive)?, &mut output)?;
+    output.as_file().sync_all()?;
+    output.persist_noclobber(destination)?;
+    Ok(())
+}
+
+fn write_nic_registry_manifest(
+    root: &Path,
+    adapters: &[crate::windows_local_boot::BootAdapter],
+    flags: &std::collections::BTreeMap<String, u32>,
+) -> Result<()> {
+    let bindings: Vec<_> = adapters
+        .iter()
+        .map(|adapter| {
+            serde_json::json!({
+                "instance_id": adapter.id,
+                "hardware_ids": adapter.hardware_ids,
+                "service": adapter.service,
+                "boot_flags": flags.get(&adapter.service.to_ascii_lowercase()),
+            })
+        })
+        .collect();
+    let mut manifest = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(root.join("diskless-nic-registry.json"))?;
+    serde_json::to_writer_pretty(
+        &mut manifest,
+        &serde_json::json!({
+            "schema_version": 1,
+            "bindings": bindings,
+        }),
+    )?;
+    Ok(())
+}
+
 /// Export published third-party NIC packages with pnputil. Export failure is
 /// fatal: the caller must not report a successful collection with partial data.
 fn export_driver_packages(inf_names: &[String]) -> Result<(tempfile::TempDir, PathBuf)> {
@@ -910,6 +968,19 @@ fn export_driver_packages(inf_names: &[String]) -> Result<(tempfile::TempDir, Pa
             ],
         )
         .with_context(|| format!("failed to export driver package {inf_name}"))?;
+    }
+    // Best-effort: include NIC binding/boot registry metadata in the bundle.
+    if let Ok(adapters) = crate::windows_local_boot::list_adapters() {
+        let services: Vec<_> = adapters
+            .iter()
+            .map(|adapter| adapter.service.clone())
+            .collect();
+        if let Ok(armer) = crate::WindowsBootArmer::new() {
+            if let Ok(inventory) = armer.inspect_running(&services) {
+                let _ =
+                    write_nic_registry_manifest(&target, &adapters, &inventory.driver_boot_flags);
+            }
+        }
     }
     let archive = staging.path().join("driver.zip");
     crate::windows_nexboot_adaptation::write_driver_bundle(&archive, &target, true)
@@ -1389,5 +1460,35 @@ mod tests {
         let error = run_with_timeout("sleep", &["5"], Duration::from_millis(100)).unwrap_err();
         assert!(error.to_string().contains("timeout"));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn nic_registry_manifest_records_adapter_bindings_and_boot_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapters = vec![crate::windows_local_boot::BootAdapter {
+            id: r"PCI\VEN_8086&DEV_15F3\0".to_string(),
+            name: "Ethernet".to_string(),
+            description: "Intel".to_string(),
+            mac: "AA-BB-CC-DD-EE-FF".to_string(),
+            status: "Up".to_string(),
+            service: "e1dexpress".to_string(),
+            hardware_ids: vec!["PCI\\VEN_8086&DEV_15F3".to_string()],
+        }];
+        let mut flags = std::collections::BTreeMap::new();
+        flags.insert("e1dexpress".to_string(), 0u32);
+
+        write_nic_registry_manifest(dir.path(), &adapters, &flags).unwrap();
+
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("diskless-nic-registry.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["schema_version"], 1);
+        assert_eq!(manifest["bindings"][0]["service"], "e1dexpress");
+        assert_eq!(manifest["bindings"][0]["boot_flags"], 0);
+        assert_eq!(
+            manifest["bindings"][0]["hardware_ids"][0],
+            "PCI\\VEN_8086&DEV_15F3"
+        );
     }
 }

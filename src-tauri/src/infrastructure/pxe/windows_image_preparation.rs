@@ -127,12 +127,14 @@ impl WindowsImagePreparer {
             .mount_index(&request.image_path, &mount_path, request.image_index)?;
 
         let operation = (|| -> Result<(usize, PathBuf, WindowsBootArmResult)> {
+            let (resolved_driver_root, _driver_archive_temp) =
+                super::windows_driver_injection::resolve_driver_root(&request.driver_root)?;
             let architecture = windows_image_architecture(&mount_path)?;
             let selected_services =
-                selected_driver_services(&request.driver_root, request.recursive, architecture)?;
+                selected_driver_services(&resolved_driver_root, request.recursive, architecture)?;
             let drivers_added = self.driver_injector.add_drivers(
                 &mount_path,
-                &request.driver_root,
+                &resolved_driver_root,
                 request.recursive,
             )?;
 
@@ -141,7 +143,7 @@ impl WindowsImagePreparer {
                 armer: &self.boot_armer,
                 hive: &system_hive,
                 root: &mount_path,
-                drivers: &request.driver_root,
+                drivers: &resolved_driver_root,
                 recursive: request.recursive,
                 selected: &selected_services,
                 architecture,
@@ -209,14 +211,25 @@ impl WindowsImagePreparer {
         }
         // A personalization-only run carries no driver folder: the clone keeps
         // its installed drivers and only its identity is edited.
-        let drivers_supplied = request.driver_root.is_dir();
-        let personalization_only = !drivers_supplied && request.personalization.is_some();
-        if !drivers_supplied && !personalization_only {
-            bail!("offline Windows volume and driver directories are required");
+        let has_driver_root = request.driver_root.is_dir()
+            || (request.driver_root.is_file()
+                && request
+                    .driver_root
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value.eq_ignore_ascii_case("zip")));
+        let personalization_only = !has_driver_root && request.personalization.is_some();
+        if !has_driver_root && !personalization_only {
+            bail!("offline Windows volume and driver directory/zip are required");
         }
+        let (resolved_driver_root, _driver_archive_temp) = if has_driver_root {
+            super::windows_driver_injection::resolve_driver_root(&request.driver_root)?
+        } else {
+            (request.driver_root.clone(), None)
+        };
         let architecture = windows_image_architecture(&request.image_path)?;
-        let selected = if drivers_supplied {
-            selected_driver_services(&request.driver_root, request.recursive, architecture)?
+        let selected = if has_driver_root {
+            selected_driver_services(&resolved_driver_root, request.recursive, architecture)?
         } else {
             Vec::new()
         };
@@ -238,7 +251,7 @@ impl WindowsImagePreparer {
         } else {
             self.driver_injector.add_drivers(
                 &request.image_path,
-                &request.driver_root,
+                &resolved_driver_root,
                 request.recursive,
             )?
         };
@@ -246,7 +259,7 @@ impl WindowsImagePreparer {
             armer: &self.boot_armer,
             hive: &system_hive,
             root: &request.image_path,
-            drivers: &request.driver_root,
+            drivers: &resolved_driver_root,
             recursive: request.recursive,
             selected: &selected,
             architecture,
@@ -276,7 +289,7 @@ impl WindowsImagePreparer {
         if request.driver_install_strategy == WindowsDriverInstallStrategy::NexbootBootTime {
             super::windows_nexboot_adaptation::stage(
                 &request.image_path,
-                &request.driver_root,
+                &resolved_driver_root,
                 request.recursive,
             )?;
         }
@@ -686,9 +699,16 @@ fn validate_request(request: &WindowsImagePreparationRequest) -> Result<()> {
             request.image_path.display()
         );
     }
-    if !request.driver_root.is_dir() {
+    if !request.driver_root.is_dir()
+        && !(request.driver_root.is_file()
+            && request
+                .driver_root
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("zip")))
+    {
         bail!(
-            "driver root does not exist: {}",
+            "driver root does not exist or is not a directory/zip: {}",
             request.driver_root.display()
         );
     }
@@ -1004,5 +1024,35 @@ mod tests {
             error.to_string().contains("offline Windows volume"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn validate_request_accepts_zip_driver_root() {
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("image.wim");
+        fs::write(&image, b"synthetic WIM placeholder").unwrap();
+        let zip_path = root.path().join("drivers.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("driver.inf", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, b"[Version]\r\nClass=Net\r\n").unwrap();
+        zip.finish().unwrap();
+
+        let request = WindowsImagePreparationRequest {
+            image_path: image,
+            driver_root: zip_path,
+            mount_root: None,
+            image_index: 1,
+            recursive: true,
+            commit: false,
+            boot_arm: WindowsBootArmConfig::default(),
+            iscsi: None,
+            reporter: None,
+            driver_install_strategy: WindowsDriverInstallStrategy::OfflineDism,
+            personalization: None,
+        };
+
+        assert!(validate_request(&request).is_ok());
     }
 }
