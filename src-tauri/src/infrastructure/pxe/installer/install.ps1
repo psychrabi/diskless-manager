@@ -5,6 +5,10 @@ $Base = '@@URL@@'
 $ExpectedIqn = '@@IQN@@'
 $ExpectedBytes = [UInt64]'@@BYTES@@'
 $AdaptExisting = @@ADAPT_EXISTING@@
+$Portal = '@@PORTAL@@'
+$InitiatorIqn = '@@INITIATOR@@'
+$ChapUser = '@@CHAP_USER@@'
+$ChapSecret = '@@CHAP_SECRET@@'
 $Disk = $null
 $ImagePath = $null
 $TemporaryMounts = @()
@@ -14,6 +18,114 @@ function Report([string]$State, [int]$Progress, [string]$Message) {
 function Run([string]$File, [string[]]$Arguments, [string]$Operation = $File) {
     & $File @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Operation failed with exit code $LASTEXITCODE" }
+}
+function Invoke-Iscsi([string[]]$Arguments, [string]$Operation) {
+    $Output = @(& 'iscsicli.exe' @Arguments 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        # Never echo the arguments: QLoginTarget carries the CHAP secret.
+        # The version banner is the first line; the failure text comes last.
+        $Detail = @($Output | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
+        if (-not $Detail) { $Detail = "exit code $LASTEXITCODE" }
+        throw "$Operation failed: $Detail"
+    }
+}
+function Start-WinPeService([string]$Name) {
+    # Start-Service reports only a generic failure, and this WinPE image has no
+    # sc.exe, so drive the service through WMI and report its numeric result.
+    $Filter = "Name='$Name'"
+    $Service = Get-CimInstance Win32_Service -Filter $Filter
+    if (-not $Service) { throw "The $Name service is missing from this WinPE image" }
+    if ($Service.State -eq 'Running') { return }
+    $Result = Invoke-CimMethod -InputObject $Service -MethodName StartService
+    $Code = [int]$Result.ReturnValue
+    $Deadline = (Get-Date).AddSeconds(60)
+    $Now = $Service
+    do {
+        Start-Sleep -Seconds 2
+        $Now = Get-CimInstance Win32_Service -Filter $Filter
+    } while ($Now.State -notin @('Running', 'Stopped') -and (Get-Date) -lt $Deadline)
+    if ($Code -ne 0 -or $Now.State -ne 'Running') {
+        $Events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddMinutes(-1) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'iSCSI' } | Select-Object -First 1 |
+            ForEach-Object { "$($_.Id): $($_.Message -replace '\s+', ' ')" })
+        throw "The $Name service did not start: result $Code, state $($Now.State), exit $($Now.ExitCode). $($Events -join ' ')"
+    }
+}
+function Enable-IscsiInitiator {
+    # Windows 11 WinPE disables the event log, and the iSCSI initiator service
+    # cannot start without it. The supported workaround is to clear the WinPE
+    # marker, start the log and the initiator, then restore the marker so
+    # WinPE-only tools (wpeutil) keep working for the rest of the session.
+    $MiniNT = 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT'
+    $script:WinPeMarker = Test-Path $MiniNT
+    Stop-Service -Name eventlog -Force -ErrorAction SilentlyContinue
+    Set-Service -Name eventlog -StartupType Manual -ErrorAction SilentlyContinue
+    Set-Service -Name 'MSiSCSI' -StartupType Manual -ErrorAction SilentlyContinue
+    if ($script:WinPeMarker) { Remove-Item -Path $MiniNT -Force }
+    Start-WinPeService 'eventlog'
+    Start-WinPeService 'MSiSCSI'
+    # The initiator runs asynchronously, so a service that reports running and
+    # then quits points at a missing WinPE dependency rather than a slow start.
+    $Deadline = (Get-Date).AddSeconds(15)
+    do {
+        Start-Sleep -Seconds 3
+        $Now = Get-CimInstance Win32_Service -Filter "Name='MSiSCSI'"
+    } while ($Now.State -eq 'Running' -and (Get-Date) -lt $Deadline)
+    if ($Now.State -ne 'Running') {
+        $Events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddMinutes(-1) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'iSCSI' } | Select-Object -First 1 |
+            ForEach-Object { "$($_.Id): $($_.Message -replace '\s+', ' ')" })
+        throw "The MSiSCSI service stopped after start: state $($Now.State), exit $($Now.ExitCode). $($Events -join ' ')"
+    }
+}
+function Get-TargetSessions([string]$Target) {
+    # The iSCSI service is demand-start in WinPE, so the first probe can fail
+    # instead of returning nothing; a stopped service is not a logged-in target.
+    try {
+        return @(Get-IscsiSession -ErrorAction Stop | Where-Object TargetNodeAddress -EQ $Target)
+    } catch {
+        return @()
+    }
+}
+function Connect-Target([string]$Target, [string]$Portal) {
+    $Sessions = @(Get-TargetSessions $Target)
+    if ($Sessions.Count -gt 1) { throw 'Expected exactly one assigned iSCSI target session' }
+    if ($Sessions.Count -eq 1) { return }
+    # WinPE boots without the firmware iSCSI disk so wpeinit and this script do
+    # not wait minutes on a SAN boot that the installer does not need yet. The
+    # installer logs in to the same target itself once WinPE is up.
+    if (-not (Get-Command 'iscsicli.exe' -ErrorAction SilentlyContinue)) {
+        throw 'Dedicated WinPE requires the iSCSI Initiator (WinPE-iSCSI optional component) to connect the installer target: iscsicli.exe unavailable'
+    }
+    # The initiator's node name lives in its service parameters, and the
+    # WinPE default would fall back to a read-only dynamic ACL instead of the
+    # target's named ACL. Set it before the demand-start service reads it;
+    # the iscsidsc node-name call is not available from WinPE.
+    $IscsiService = 'HKLM:\SYSTEM\CurrentControlSet\Services\MSiSCSI'
+    if (-not (Test-Path $IscsiService)) {
+        throw 'Dedicated WinPE lacks the iSCSI Initiator service (WinPE-iSCSI optional component)'
+    }
+    New-Item -Path "$IscsiService\Parameters" -Force | Out-Null
+    Set-ItemProperty -Path "$IscsiService\Parameters" -Name InitiatorName -Value $InitiatorIqn
+    if ((Get-Service -Name 'MSiSCSI' -ErrorAction SilentlyContinue).Status -ne 'Running') {
+        Enable-IscsiInitiator
+    }
+    # Discovery only seeds the portal list, and the session target is known by
+    # name; a discovery session the target refuses must not stop the explicit
+    # login below.
+    & 'iscsicli.exe' @('QAddTargetPortal', $Portal) 2>$null | Out-Null
+    Invoke-Iscsi @('QAddTarget', $Target, $Portal) 'Add the installer iSCSI target'
+    if ($ChapUser) {
+        Invoke-Iscsi @('QLoginTarget', $Target, $ChapUser, $ChapSecret) 'Log in to the installer iSCSI target'
+    } else {
+        Invoke-Iscsi @('QLoginTarget', $Target) 'Log in to the installer iSCSI target'
+    }
+    for ($Attempt = 0; $Attempt -lt 12; $Attempt++) {
+        $Sessions = @(Get-TargetSessions $Target)
+        if ($Sessions.Count -eq 1) { return }
+        Start-Sleep -Seconds 5
+    }
+    throw 'The installer iSCSI login did not produce exactly one target session'
 }
 function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
     if ($InstanceId -notmatch '^PCI\\[A-Z0-9_&.-]+\\[A-Z0-9_&.-]+$') { return 'The WinPE adapter has no usable PCI instance ID' }
@@ -144,8 +256,9 @@ function Get-TargetDisks($Session) {
     $Disks = @($Session | Get-Disk -ErrorAction SilentlyContinue)
     if ($Disks.Count -gt 0) { return $Disks }
     # A disk with no iSCSI session makes the association query terminate, and
-    # WinPE can omit the association for an iBFT disk entirely, so identity is
-    # checked in order: session association, then the server-issued LUN size.
+    # WinPE can omit the association for a session-owned disk entirely, so
+    # identity is checked in order: session association, then the
+    # server-issued LUN size.
     $Candidates = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object {
         $_.BusType -eq 'iSCSI' -and $_.Size -eq $ExpectedBytes
     })
@@ -165,17 +278,40 @@ try {
     }
     $Servicer = 'X:\Windows\System32\diskless-windows-servicer.exe'
     New-Item -ItemType Directory -Path 'X:\drivers' -Force | Out-Null
-    # The iBFT session attached by iPXE must identify the disk; local SATA/NVMe disks never qualify.
+    # A WinPE image without the client's boot NIC driver has no adapter at all,
+    # so the installer's own iSCSI login fails and every later lookup fails.
+    # Name that cause before logging in or waiting on storage.
+    if (@(Get-CimInstance Win32_NetworkAdapter -ErrorAction SilentlyContinue | Where-Object { $_.PhysicalAdapter }).Count -eq 0) {
+        throw 'WinPE has no physical network adapter; build the installer image with the client boot NIC driver'
+    }
+    # WinPE booted without the firmware iSCSI disk; log in to the session
+    # target now so the next operation can use it.
+    Connect-Target $ExpectedIqn $Portal
+    # The session this installer logged in to must identify the disk; local
+    # SATA/NVMe disks never qualify.
     $Sessions = @(Get-IscsiSession | Where-Object TargetNodeAddress -EQ $ExpectedIqn)
     if ($Sessions.Count -ne 1) { throw 'Expected exactly one assigned iSCSI target session' }
-    # Use the iSCSI initiator address to identify the firmware boot adapter.
+    # Use the iSCSI initiator address to identify the boot adapter.
     # PNPDeviceID is an instance path; DISM boot arming needs HardwareID and
     # CompatibleID values to build a valid CriticalDeviceDatabase key.
-    $BootConnections = @(Get-IscsiConnection -IscsiSession $Sessions[0] | Where-Object { $_.InitiatorAddress })
+    # A logged-out session has no connection objects, and the association
+    # query then throws instead of returning nothing. Treat that as a
+    # reachability failure so the operator sees the real cause.
+    try {
+        $BootConnections = @(Get-IscsiConnection -IscsiSession $Sessions[0] -ErrorAction Stop | Where-Object { $_.InitiatorAddress })
+    } catch {
+        $BootConnections = @()
+    }
     $InitiatorAddresses = @($BootConnections | Select-Object -ExpandProperty InitiatorAddress -Unique)
-    if ($InitiatorAddresses.Count -ne 1) { throw 'Expected one iSCSI boot NIC address' }
-    $BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress -contains $InitiatorAddresses[0] })
-    if ($BootConfigs.Count -ne 1) { throw 'The iSCSI boot address does not identify one network adapter' }
+    if ($InitiatorAddresses.Count -gt 1) { throw 'Expected one iSCSI boot NIC address' }
+    if ($InitiatorAddresses.Count -eq 1) {
+        $BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress -contains $InitiatorAddresses[0] })
+    } else {
+        # A session logged in by the installer can omit the initiator address,
+        # so the only addressed physical adapter identifies the boot NIC.
+        $BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress })
+    }
+    if ($BootConfigs.Count -ne 1) { throw 'The assigned iSCSI target has no connected session; check the WinPE boot NIC address and network' }
     $BootAdapters = @(Get-CimInstance Win32_NetworkAdapter | Where-Object { $_.Index -eq $BootConfigs[0].Index -and $_.PhysicalAdapter -and $_.PNPDeviceID })
     if ($BootAdapters.Count -ne 1) { throw 'The iSCSI boot address does not identify one physical PnP adapter' }
     $BootDevices = @(Get-CimInstance Win32_PnPEntity -Filter "ClassGuid='{4d36e972-e325-11ce-bfc1-08002be10318}'" | Where-Object { $_.PNPDeviceID -eq $BootAdapters[0].PNPDeviceID })
@@ -208,7 +344,7 @@ try {
     $Disk = $Disks[0]
     Report 'installing' 10 'Verified target IQN, iSCSI bus, UEFI and exact disk size'
     if ($AdaptExisting) {
-        # Windows can mark the populated iBFT LUN critical and reject even no-op state changes.
+        # Windows can mark the populated session LUN critical and reject even no-op state changes.
         if ($Disk.IsOffline) { $Disk | Set-Disk -IsOffline $false }
         if ((Get-Disk -Number $Disk.Number).IsReadOnly) { $Disk | Set-Disk -IsReadOnly $false }
         $Candidates = @()
@@ -332,6 +468,8 @@ try {
     $TemporaryMounts = @()
     if (-not $AdaptExisting) { $Disk | Set-Disk -IsOffline $true }
     Report 'installed' 88 'Installation and offline adaptation completed; waiting for server save and verification boot'
+    # The WinPE marker only had to stay cleared while the initiator started.
+    if ($script:WinPeMarker) { New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT' -Force | Out-Null }
     wpeutil shutdown
 } catch {
     foreach ($Mount in $TemporaryMounts) {

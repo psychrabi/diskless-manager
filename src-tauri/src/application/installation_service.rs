@@ -275,15 +275,21 @@ impl InstallationService {
         );
         let deadline = Utc::now() + Duration::minutes(30);
         let target = session.verification_target_iqn.clone();
+        // The verification client logs in to the verification target and to
+        // the session's installer target. Both must be idle before their
+        // VOLUMEs are snapshotted or reassigned, or the assignment fails
+        // while the client is still shutting down.
+        let mut targets = vec![session.target_iqn.clone()];
+        targets.extend(target.clone());
         loop {
-            let active = if let Some(target_check) = target.clone() {
-                tokio::task::spawn_blocking(move || {
+            let mut active = false;
+            for target_check in &targets {
+                let target_check = target_check.clone();
+                active |= tokio::task::spawn_blocking(move || {
                     crate::infrastructure::iscsi::target_has_active_sessions(&target_check)
                 })
-                .await??
-            } else {
-                false
-            };
+                .await??;
+            }
             let client = self.client(&session.client_id).await?;
             if !active && !client.is_online() {
                 break;
@@ -294,6 +300,15 @@ impl InstallationService {
             );
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
+        // The session's installer target is not reused after publication, and
+        // leaving it behind holds the published VOLUME and the installer-media
+        // backstore open. Remove it with its backstores before snapshots and
+        // assignment, exactly like the cancelled/close path does.
+        let session_target = session.target_iqn.clone();
+        let storage = self.state.application.storage.clone();
+        tokio::task::spawn_blocking(move || storage.remove_owned_session_target(&session_target))
+            .await?
+            .context("failed to remove published installer target")?;
         if let Some(revision_id) = shared_driver_revision_id(&session.config_json)? {
             let image_id = session
                 .published_image_id

@@ -1627,6 +1627,60 @@ async fn stopped_session_cleanup_releases_orphaned_lun_backstores() {
     assert_eq!(fixture.session(&id).await.0, "completed");
 }
 
+/// Published cleanup must release the session's installer target and its
+/// backstores; a leftover target keeps the published VOLUME and the
+/// installer-media backstore in LIO after the session is closed.
+#[tokio::test]
+async fn published_cleanup_releases_the_session_target_and_backstores() {
+    let fixture = fixture().await;
+    let client = fixture.client_id.clone();
+    let checksum: String =
+        sqlx::query_scalar("SELECT checksum FROM installer_media WHERE id = 'media-a'")
+            .fetch_one(&fixture.state.db_pool)
+            .await
+            .expect("catalog checksum");
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO installation_sessions (id,client_id,kind,recipe,media_id,media_checksum,image_name,size_gb,published_image_id,target_iqn,assign_on_ready,assignment_state,state,progress,cleanup_state,token,config_json,source_ip,firmware,created_at,updated_at) VALUES ('published-session',?,'factory','windows','media-a',?,'diskless/windows-b',20,'image-b','iqn.2024-01.com.diskless:install.abcdef123456',0,'not_requested','published',100,'pending','','{}',?,'uefi',?,?)")
+        .bind(&client)
+        .bind(&checksum)
+        .bind(CLIENT_IP)
+        .bind(&now)
+        .bind(&now)
+        .execute(&fixture.state.db_pool)
+        .await
+        .expect("published session");
+
+    InstallationService::new(fixture.state.clone())
+        .resume_published_cleanup("published-session".into());
+    let mut closed = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let closed_at: Option<String> =
+            sqlx::query_scalar("SELECT closed_at FROM installation_sessions WHERE id = ?")
+                .bind("published-session")
+                .fetch_one(&fixture.state.db_pool)
+                .await
+                .expect("session row");
+        if closed_at.is_some() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "published cleanup did not finish");
+    let removed = fixture
+        .iscsi
+        .removed_backstores
+        .lock()
+        .expect("backstore log")
+        .clone();
+    for expected in ["install_abcdef123456", "install_media_abcdef123456"] {
+        assert!(
+            removed.contains(&expected.to_string()),
+            "{expected} was not released: {removed:?}"
+        );
+    }
+}
+
 /// A cleanup failure is recorded on the session without replacing the real
 /// error with a rejected same-state transition.
 #[tokio::test]
@@ -1753,6 +1807,9 @@ async fn windows_boot_payload_uses_the_plain_http_boot_server() {
         script.contains("initrd http://192.0.2.1:4237/api/installer/windows-plain-http/"),
         "{script}"
     );
+    // WinPE boots without the firmware iSCSI disk so startup does not wait on
+    // a slow SAN hook; the scoped installer script logs in to the target.
+    assert!(!script.contains("sanhook"), "{script}");
     assert!(
         !script.contains("https://"),
         "WinPE payloads must stay on the plain HTTP vhost: {script}"
