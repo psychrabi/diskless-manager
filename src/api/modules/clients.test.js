@@ -31,3 +31,12 @@ it("uses the managed Super session endpoints", async () => {
     ["/api/clients/client%2F1/super/discard", { method: "POST" }],
   ]);
 });
+
+it("sends the release snapshot name when saving direct master changes", async () => {
+  await saveSuper("client/1", "release-2");
+
+  expect(apiRequest).toHaveBeenCalledWith(
+    "/api/clients/client%2F1/super/save",
+    { method: "POST", body: JSON.stringify({ snapshot_name: "release-2" }) },
+  );
+});

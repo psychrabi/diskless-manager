@@ -275,9 +275,7 @@ export const useClientActions = (
       title: verificationOnly ? "Start Verification Session" : "Start Super Session",
       description: verificationOnly
         ? `Start a disposable installer boot test for ${client.name}. Its working changes will be discarded and cannot be saved.`
-        : client.snapshot?.trim()
-          ? `Start ${client.name} from a writable clone of the selected snapshot. Save publishes a new image revision.`
-          : `Start ${client.name} directly from the master image. A checkpoint lets you undo the session's changes.`,
+        : `Start ${client.name} directly from the master image. A pre-super checkpoint lets you undo the session's changes, and saving publishes a new snapshot.`,
       confirmText: verificationOnly ? "Start Test Session" : "Start Super Session",
       cancelText: "Cancel",
       confirmVariant: "primary",
@@ -309,29 +307,29 @@ export const useClientActions = (
     const ok = await confirm({
       title: retry ? "Retry Super Save" : "Save Super Changes",
       description: session.direct_master
-        ? "Keep the changes on the master image and name the snapshot you can restore to undo them."
+        ? "Create a new snapshot of the updated master image and boot this client from it. The pre-session checkpoint is removed."
         : `Publish ${client.name}'s installer changes as a new image revision and return the client to normal mode?`,
       ...(session.direct_master && !retry ? {
         showInput: true,
-        inputLabel: "Undo snapshot name",
-        inputPlaceholder: "before-driver-update",
+        inputLabel: "Snapshot name",
+        inputPlaceholder: "driver-update-2",
       } : {}),
       confirmText: "Save Changes",
       cancelText: "Cancel",
       confirmVariant: "primary",
       size: "2xl",
     });
-    const undoName = session.direct_master && !retry && typeof ok === "string" ? ok.trim() : "";
-    if (session.direct_master && !retry && typeof ok === "string" && !undoName) {
-      showError("Client Management", "Enter an undo snapshot name.");
+    const snapshotName = session.direct_master && !retry && typeof ok === "string" ? ok.trim() : "";
+    if (session.direct_master && !retry && typeof ok === "string" && !snapshotName) {
+      showError("Client Management", "Enter a snapshot name.");
       return;
     }
     if (!ok) return;
     try {
-      if (undoName) await saveSuperSession(client.id, undoName);
+      if (snapshotName) await saveSuperSession(client.id, snapshotName);
       else await saveSuperSession(client.id);
       success("Client Management", session.direct_master
-        ? "Super changes saved. The undo snapshot is available on the master image."
+        ? "Super changes saved. The client now boots from the new snapshot."
         : "Super changes saved as a new image revision.");
       fetchData?.();
       closeContextMenu?.();

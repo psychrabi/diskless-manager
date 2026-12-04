@@ -3,6 +3,7 @@ import {
   addClient,
   clearClientPersonalization,
   deleteClientWriteback,
+  enterSuper,
   getClientNvmeOfStatus,
   getClientPersonalization,
   prepareClientNvmeOf,
@@ -351,8 +352,34 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
           setPreparingWindowsDrivers(false);
         }
       }
+      // A client assigned a master image with no snapshot boots that image
+      // directly. Saving such an assignment starts the managed Super flow so a
+      // pre-super checkpoint protects the master before it is written to.
+      const masterOnlyAssignment =
+        Boolean(request.master) &&
+        request.master !== "pending" &&
+        !request.snapshot;
+      const masterOnlyAssignmentChanged =
+        !client?.id ||
+        Boolean(dirtyFields.master) ||
+        Boolean(dirtyFields.snapshot) ||
+        preparedAssignment;
+      let startSuper = false;
+      if (masterOnlyAssignment && masterOnlyAssignmentChanged) {
+        startSuper = await confirm({
+          title: "Boot in Super Session Mode",
+          description: `${data.name} is assigned a master image with no snapshot, so it will boot directly from the master in Super session mode. A pre-super checkpoint is created before the session starts, and saving publishes a new snapshot.`,
+          confirmText: "Save and Start Super",
+          cancelText: "Cancel",
+          confirmVariant: "primary",
+          size: "2xl",
+        });
+        if (!startSuper) return;
+      }
+      let savedClientId = client?.id ?? null;
       if (!client?.id) {
-        await addClient(request);
+        const created = await addClient(request);
+        savedClientId = created?.id ?? null;
         success("Client Management", `Client ${data.name} added successfully.${driverMessage}`);
       } else {
         const editableFields = [
@@ -405,6 +432,19 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
           "Client Management",
           `Client ${data.name} updated successfully.${driverMessage}`
         );
+      }
+      if (startSuper && savedClientId) {
+        try {
+          await enterSuper(savedClientId, { verification_only: false, confirmed: true });
+          success("Client Management", "Super session started; a pre-super checkpoint protects the master image.");
+        } catch (superError) {
+          // The assignment is already saved. Report the failed session without
+          // pretending the save itself failed or rolling the assignment back.
+          error(
+            "Client Management",
+            `Client saved, but the Super session could not start: ${superError?.message || String(superError)}`
+          );
+        }
       }
       onClose();
       reset();

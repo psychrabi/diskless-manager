@@ -604,7 +604,9 @@ pub async fn enter_super(
 }
 #[derive(Deserialize)]
 struct SaveSuperRequest {
-    undo_snapshot_name: String,
+    /// Name of the release snapshot created from the updated master image.
+    #[serde(alias = "undo_snapshot_name")]
+    snapshot_name: String,
 }
 
 pub async fn save_super(
@@ -615,7 +617,7 @@ pub async fn save_super(
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     admin(&claims)?;
     // Existing callers send an empty body with the JSON content type.
-    let undo_name = if body.is_empty() {
+    let snapshot_name = if body.is_empty() {
         None
     } else {
         let request: SaveSuperRequest = serde_json::from_slice(&body).map_err(|_| {
@@ -623,16 +625,16 @@ pub async fn save_super(
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
                     status: 400,
-                    error: "Expected an undo_snapshot_name in the request body".into(),
+                    error: "Expected a snapshot_name in the request body".into(),
                 }),
             )
         })?;
-        Some(request.undo_snapshot_name)
+        Some(request.snapshot_name)
     };
     state
         .super_client_service()
         .await
-        .save(&id, undo_name)
+        .save(&id, snapshot_name)
         .await
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| safe_error(&e))

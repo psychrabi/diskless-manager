@@ -36,11 +36,11 @@ export function enterSuper(id, options) {
   });
 }
 
-export function saveSuper(id, undoSnapshotName) {
+export function saveSuper(id, snapshotName) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/super/save`, {
     method: "POST",
-    ...(undoSnapshotName === undefined ? {} : {
-      body: JSON.stringify({ undo_snapshot_name: undoSnapshotName }),
+    ...(snapshotName === undefined ? {} : {
+      body: JSON.stringify({ snapshot_name: snapshotName }),
     }),
   });
 }

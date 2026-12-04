@@ -1597,30 +1597,46 @@ impl ImageService {
         self.backend.rollback_latest_snapshot(dataset, name)
     }
 
-    /// Retry publication after a successful ZFS rename even if the catalog insert failed.
-    pub(crate) async fn publish_super_checkpoint(
+    /// Publish an in-place Super save as a new release snapshot.
+    ///
+    /// The release is snapshotted from the live dataset *before* the pre-super
+    /// checkpoint is removed, so a failed snapshot leaves the rollback point
+    /// intact. Safe to retry: an already-created release is reused and only the
+    /// checkpoint cleanup is retried.
+    pub(crate) async fn publish_super_release(
         &self,
         image: &Image,
+        dataset: &str,
         checkpoint: &str,
         name: &str,
     ) -> Result<()> {
-        let from = format!("{}@{checkpoint}", image.name);
-        let to = format!("{}@{name}", image.name);
-        if self.backend.exists(&from)? {
+        anyhow::ensure!(
+            dataset == image.name,
+            "Super release dataset does not match the image"
+        );
+        let release = format!("{dataset}@{name}");
+        let checkpoint_ref = format!("{dataset}@{checkpoint}");
+        if !self.backend.exists(&release)? {
             anyhow::ensure!(
-                !self.backend.exists(&to)?,
-                "restore point name is already in use"
+                self.backend.exists(&checkpoint_ref)?,
+                "Super checkpoint is missing; cannot publish the release snapshot"
             );
-            self.backend.rename(&from, &to)?;
+            self.backend.create_snapshot(dataset, name)?;
         }
-        anyhow::ensure!(self.backend.exists(&to)?, "Super checkpoint is missing");
+        anyhow::ensure!(
+            self.backend.exists(&release)?,
+            "Super release snapshot was not created"
+        );
         if !self
             .snapshots(&image.id)
             .await?
             .iter()
-            .any(|s| s.name == name)
+            .any(|snapshot| snapshot.name == name)
         {
             self.record_snapshot(image, name, false).await?;
+        }
+        if self.backend.exists(&checkpoint_ref)? {
+            self.backend.destroy_snapshot(dataset, checkpoint)?;
         }
         Ok(())
     }

@@ -7,6 +7,7 @@ import {
   addClient,
   clearClientPersonalization,
   deleteClientWriteback,
+  enterSuper,
   getClientNvmeOfStatus,
   getClientBootDiagnostics,
   getClientPersonalization,
@@ -33,6 +34,7 @@ vi.mock("@/api/modules/clients", async (original) => ({
   ...await original(),
   addClient: vi.fn(),
   updateClient: vi.fn(),
+  enterSuper: vi.fn(),
   getClientNvmeOfStatus: vi.fn(),
   rotateChapSecret: vi.fn(),
   deleteClientWriteback: vi.fn(),
@@ -64,6 +66,7 @@ beforeEach(() => {
   deleteClientWriteback.mockReset();
   addClient.mockReset();
   updateClient.mockReset();  getClientBootDiagnostics.mockResolvedValue(null);
+  enterSuper.mockReset();
   getClientPersonalization.mockResolvedValue({});
   saveClientPersonalization.mockResolvedValue({});
   clearClientPersonalization.mockResolvedValue({});
@@ -212,6 +215,110 @@ it("does not offer the legacy in-place installation mode", async () => {
   await user.click(screen.getByRole("checkbox", { name: /Keep Writeback/ }));
   await user.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(updateClient).toHaveBeenCalledWith("pc002", expect.not.objectContaining({ installer_media_id: expect.anything() })));
+});
+
+it("confirms and starts a Super session when a master-only assignment is saved", async () => {
+  getClientNvmeOfStatus.mockResolvedValue(null);
+  updateClient.mockResolvedValue({});
+  enterSuper.mockResolvedValue({ state: "active" });
+  confirm.mockResolvedValueOnce(true);
+  const client = {
+    id: "master-only", name: "PC020", mac: "52:54:00:11:00:20", ip: "192.168.123.20",
+    master: "linux", snapshot: null, keep_writeback: false,
+  };
+  render(
+    <MemoryRouter>
+      <ClientFormModal
+        client={client}
+        masters={[
+          { name: "linux", os_type: "linux", snapshots: [] },
+          { name: "windows", os_type: "linux", snapshots: [] },
+        ]}
+        isOpen
+        onClose={() => {}}
+        refresh={() => {}}
+      />
+    </MemoryRouter>,
+  );
+
+  fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "windows" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: "Boot in Super Session Mode",
+    confirmText: "Save and Start Super",
+  })));
+  await waitFor(() => expect(updateClient).toHaveBeenCalledWith("master-only", {
+    master: "windows",
+    snapshot: null,
+  }));
+  expect(enterSuper).toHaveBeenCalledWith("master-only", {
+    verification_only: false,
+    confirmed: true,
+  });
+});
+
+it("does not start Super when the master-only assignment is declined", async () => {
+  getClientNvmeOfStatus.mockResolvedValue(null);
+  confirm.mockResolvedValueOnce(false);
+  const client = {
+    id: "master-only", name: "PC020", mac: "52:54:00:11:00:20", ip: "192.168.123.20",
+    master: "linux", snapshot: null, keep_writeback: false,
+  };
+  render(
+    <MemoryRouter>
+      <ClientFormModal
+        client={client}
+        masters={[
+          { name: "linux", os_type: "linux", snapshots: [] },
+          { name: "windows", os_type: "linux", snapshots: [] },
+        ]}
+        isOpen
+        onClose={() => {}}
+        refresh={() => {}}
+      />
+    </MemoryRouter>,
+  );
+
+  fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "windows" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(confirm).toHaveBeenCalled());
+  expect(updateClient).not.toHaveBeenCalled();
+  expect(enterSuper).not.toHaveBeenCalled();
+});
+
+it("boots snapshot assignments normally without starting Super", async () => {
+  getClientNvmeOfStatus.mockResolvedValue(null);
+  updateClient.mockResolvedValue({});
+  const client = {
+    id: "snapshot-client", name: "PC021", mac: "52:54:00:11:00:21", ip: "192.168.123.21",
+    master: "linux", snapshot: null, keep_writeback: false,
+  };
+  render(
+    <MemoryRouter>
+      <ClientFormModal
+        client={client}
+        masters={[{ name: "linux", os_type: "linux", snapshots: [{ name: "linux@ready" }] }]}
+        isOpen
+        onClose={() => {}}
+        refresh={() => {}}
+      />
+    </MemoryRouter>,
+  );
+
+  fireEvent.change(screen.getByLabelText("Select Snapshot"), { target: { value: "linux@ready" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(updateClient).toHaveBeenCalledWith("snapshot-client", {
+    master: "linux",
+    snapshot: "linux@ready",
+  }));
+  expect(confirm).not.toHaveBeenCalled();
+  expect(enterSuper).not.toHaveBeenCalled();
 });
 
 it("ignores an earlier client's status response after switching clients", async () => {
