@@ -274,7 +274,8 @@ fn is_public_endpoint(method: &Method, path: &str) -> bool {
 }
 
 fn user_request_is_allowed(method: &Method, path: &str) -> bool {
-    if (path.starts_with("/api/installer-media/") && method != Method::GET)
+    if path.starts_with("/ws/winpe-console/")
+        || (path.starts_with("/api/installer-media/") && method != Method::GET)
         || (path.starts_with("/api/clients/")
             && (path.contains("/super/enter")
                 || path.contains("/super/save")
@@ -318,7 +319,7 @@ pub async fn require_auth(
     // Browsers cannot attach an Authorization header to WebSocket handshakes.
     // Carry the token in the subprotocol header so it is not exposed in URLs,
     // browser history, proxy logs, or request logging.
-    let token = if path == "/ws/metrics" {
+    let token = if path == "/ws/metrics" || path.starts_with("/ws/winpe-console/") {
         websocket_token(request.headers())
     } else {
         request

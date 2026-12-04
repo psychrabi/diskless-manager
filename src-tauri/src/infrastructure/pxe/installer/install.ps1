@@ -29,53 +29,44 @@ function Invoke-Iscsi([string[]]$Arguments, [string]$Operation) {
         throw "$Operation failed: $Detail"
     }
 }
-function Start-WinPeService([string]$Name) {
-    # Start-Service reports only a generic failure, and this WinPE image has no
-    # sc.exe, so drive the service through WMI and report its numeric result.
-    $Filter = "Name='$Name'"
-    $Service = Get-CimInstance Win32_Service -Filter $Filter
-    if (-not $Service) { throw "The $Name service is missing from this WinPE image" }
+function Enable-IscsiInitiator {
+    # WinPE keeps the initiator demand-start and the service performs the WinPE
+    # event-log workaround itself (DiscpDisableEventlog/DiscpEnableEventlog), so
+    # it must be started without touching the event log or the WinPE marker.
+    $Filter = "Name='MSiSCSI'"
+    $Service = Get-CimInstance Win32_Service -Filter $Filter -ErrorAction SilentlyContinue
+    if (-not $Service) { throw 'This WinPE image lacks the Microsoft iSCSI Initiator service' }
     if ($Service.State -eq 'Running') { return }
+    # The initiator owns a root-enumerated ROOT\ISCSIPRT device that a normal
+    # installation already created; letting drvload stage iscsi.inf first gives
+    # WinPE the device the service installs its port driver onto.
+    $RootDevice = "DeviceID LIKE 'ROOT\\\\ISCSIPRT%'"
+    $DeviceBefore = @(Get-CimInstance Win32_PnPEntity -Filter $RootDevice -ErrorAction SilentlyContinue).Count
+    $DrvLoad = 'not run'
+    $IscsiInf = Join-Path $env:SystemRoot 'inf\iscsi.inf'
+    if (Test-Path $IscsiInf) {
+        # WinPE boots without a DriverStore index, and the service installs its
+        # port driver from the inbox INF, so stage the package first.
+        $PnpOutput = @(& (Join-Path $env:SystemRoot 'System32\pnputil.exe') @('/add-driver', $IscsiInf, '/install') 2>&1)
+        $PnpResult = @($PnpOutput | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
+        $DrvOutput = @(& (Join-Path $env:SystemRoot 'System32\drvload.exe') $IscsiInf 2>&1)
+        $DrvLoad = @($DrvOutput | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
+        $DrvLoad = "pnputil: $PnpResult; drvload: $DrvLoad"
+    }
+    $DeviceAfter = @(Get-CimInstance Win32_PnPEntity -Filter $RootDevice -ErrorAction SilentlyContinue).Count
     $Result = Invoke-CimMethod -InputObject $Service -MethodName StartService
-    $Code = [int]$Result.ReturnValue
-    $Deadline = (Get-Date).AddSeconds(60)
-    $Now = $Service
+    $Started = Get-Date
+    $Trace = @()
     do {
         Start-Sleep -Seconds 2
         $Now = Get-CimInstance Win32_Service -Filter $Filter
-    } while ($Now.State -notin @('Running', 'Stopped') -and (Get-Date) -lt $Deadline)
-    if ($Code -ne 0 -or $Now.State -ne 'Running') {
-        $Events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddMinutes(-1) } -ErrorAction SilentlyContinue |
-            Where-Object { $_.Message -match 'iSCSI' } | Select-Object -First 1 |
-            ForEach-Object { "$($_.Id): $($_.Message -replace '\s+', ' ')" })
-        throw "The $Name service did not start: result $Code, state $($Now.State), exit $($Now.ExitCode). $($Events -join ' ')"
-    }
-}
-function Enable-IscsiInitiator {
-    # Windows 11 WinPE disables the event log, and the iSCSI initiator service
-    # cannot start without it. The supported workaround is to clear the WinPE
-    # marker, start the log and the initiator, then restore the marker so
-    # WinPE-only tools (wpeutil) keep working for the rest of the session.
-    $MiniNT = 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT'
-    $script:WinPeMarker = Test-Path $MiniNT
-    Stop-Service -Name eventlog -Force -ErrorAction SilentlyContinue
-    Set-Service -Name eventlog -StartupType Manual -ErrorAction SilentlyContinue
-    Set-Service -Name 'MSiSCSI' -StartupType Manual -ErrorAction SilentlyContinue
-    if ($script:WinPeMarker) { Remove-Item -Path $MiniNT -Force }
-    Start-WinPeService 'eventlog'
-    Start-WinPeService 'MSiSCSI'
-    # The initiator runs asynchronously, so a service that reports running and
-    # then quits points at a missing WinPE dependency rather than a slow start.
-    $Deadline = (Get-Date).AddSeconds(15)
-    do {
-        Start-Sleep -Seconds 3
-        $Now = Get-CimInstance Win32_Service -Filter "Name='MSiSCSI'"
-    } while ($Now.State -eq 'Running' -and (Get-Date) -lt $Deadline)
+        $Trace += "$($Now.State)@$([int]((Get-Date) - $Started).TotalSeconds)s"
+    } while ($Now.State -eq 'Start Pending' -and ((Get-Date) - $Started).TotalSeconds -lt 60)
     if ($Now.State -ne 'Running') {
-        $Events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddMinutes(-1) } -ErrorAction SilentlyContinue |
-            Where-Object { $_.Message -match 'iSCSI' } | Select-Object -First 1 |
-            ForEach-Object { "$($_.Id): $($_.Message -replace '\s+', ' ')" })
-        throw "The MSiSCSI service stopped after start: state $($Now.State), exit $($Now.ExitCode). $($Events -join ' ')"
+        $Scm = @(Get-WinEvent -LogName 'System' -MaxEvents 60 -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -eq 'Service Control Manager' -and @(7000, 7023, 7009, 7043) -contains $_.Id } |
+            Select-Object -First 1 | ForEach-Object { $_.Message -replace '\s+', ' ' })
+        throw "The WinPE iSCSI initiator service ended $($Now.State) with exit $($Now.ExitCode): $($Scm -join ' '); ROOT\ISCSIPRT devices $DeviceBefore-$DeviceAfter"
     }
 }
 function Get-TargetSessions([string]$Target) {
@@ -141,12 +132,6 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
     if (-not [guid]::TryParseExact($Driver.NetCfgInstanceId, 'B', [ref]$Guid) -or
         $Driver.InfPath -notmatch '^[A-Z0-9_.-]+\.inf$' -or
         $Driver.NetLuidIndex -le 0) { return 'The WinPE adapter has no usable interface identity or INF' }
-    $NicGuid = $Guid.ToString('B').ToUpperInvariant()
-    $Interface = "Control\NetworkSetup2\Interfaces\$NicGuid"
-    $Connection = "Control\Network\$ClassGuid\$NicGuid"
-    if (-not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Kernel") -or
-        -not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Properties") -or
-        -not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Connection\Connection")) { return 'The WinPE network interface registry state is incomplete' }
     # WinPE and the offline image can publish the same package under different OEM INF names.
     $SourceInf = Join-Path "$env:SystemRoot\INF" $Driver.InfPath
     $Hash = (Get-FileHash -LiteralPath $SourceInf).Hash
@@ -166,15 +151,50 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         $TargetClass = "Control\Class\$ClassGuid"
         $TargetService = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\Services\$($Adapter.Service)" -ErrorAction SilentlyContinue
         if (-not $TargetService -or $TargetService.Type -ne 1 -or $TargetService.Start -ne 0) { return 'The WinPE NIC driver service is missing or is not a boot-start driver in the offline image' }
-        if ((Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\$Device") -or
-            (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface") -or
-            (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\$Connection")) { return 'The offline image already contains the WinPE device or interface identity' }
-        # Preserve the source GUID and LUID together with Windows' binary network properties.
+        # The adapter the image was installed with owns the TCP/IP bindings the
+        # image boots with, so this machine's adapter takes over that interface
+        # GUID instead of WinPE's own identity: the address, routes, DNS and
+        # firewall profile of the image then apply to the new NIC.
+        $Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\Services\Tcpip\Parameters\Interfaces"
+        $Inherited = @()
+        foreach ($Entry in @(Get-ChildItem "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\$TargetClass")) {
+            try { $SlotName = $Entry.PSChildName } finally { $Entry.Close() }
+            if ($SlotName -notmatch '^[0-9]{4}$') { continue }
+            $Candidate = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\$TargetClass\$SlotName"
+            $CandidateGuid = [guid]::Empty
+            if (-not [guid]::TryParseExact([string]$Candidate.NetCfgInstanceId, 'B', [ref]$CandidateGuid)) { continue }
+            # Software adapters (ROOT, SWD) never own the image's boot network.
+            if ([string]$Candidate.MatchingDeviceId -notmatch '^(PCI|VMBUS|USB)\\') { continue }
+            $CandidateGuid = $CandidateGuid.ToString('B').ToUpperInvariant()
+            if (-not (Test-Path "$Interfaces\$CandidateGuid")) { continue }
+            if ($Inherited -notcontains $CandidateGuid) { $Inherited += $CandidateGuid }
+        }
+        # Several adapters may share the inherited GUID once a machine was
+        # onboarded before; more than one GUID has no single answer.
+        if ($Inherited.Count -eq 0) { return 'The offline image has no TCP/IP-bound boot adapter to inherit the network identity from' }
+        if ($Inherited.Count -gt 1) { return 'The offline image has several TCP/IP-bound physical adapters, so its boot network identity is ambiguous' }
+        $NicGuid = $Inherited[0]
         $ClassPath = "Registry::HKEY_LOCAL_MACHINE\$Target\$TargetClass"
         $Slots = @(Get-ChildItem $ClassPath | ForEach-Object {
             try { $_.PSChildName } finally { $_.Close() }
         } | Where-Object { $_ -match '^[0-9]{4}$' })
-        $UsedIndices = @($Slots | ForEach-Object {
+        # A class instance keeps its slot when this machine was onboarded before.
+        $ExistingDevice = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\$Device"
+        $Slot = $null
+        if (Test-Path $ExistingDevice) {
+            $ExistingDriver = [string](Get-ItemProperty $ExistingDevice -Name Driver -ErrorAction SilentlyContinue).Driver
+            if ($ExistingDriver -match ('^' + [regex]::Escape($ClassGuid) + '\\([0-9]{4})$') -and $Slots -contains $Matches[1]) {
+                $Slot = [int]$Matches[1]
+            }
+        }
+        if ($null -eq $Slot) {
+            $Slot = 0
+            while ($Slots -contains ('{0:d4}' -f $Slot)) { $Slot++ }
+            if ($Slot -gt 9999) { return 'The offline network class has no free adapter slot' }
+        }
+        # The slot this machine already owns is not in the way of its own index.
+        $OwnSlot = '{0:d4}' -f $Slot
+        $UsedIndices = @($Slots | Where-Object { $_ -ne $OwnSlot } | ForEach-Object {
             (Get-ItemProperty "$ClassPath\$_").NetLuidIndex
         })
         $InterfacesPath = "Registry::HKEY_LOCAL_MACHINE\$Target\Control\NetworkSetup2\Interfaces"
@@ -183,64 +203,33 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
                 (Get-ItemProperty "$InterfacesPath\$($_.PSChildName)\Kernel" -ErrorAction SilentlyContinue).NetLuidIndex
             } finally { $_.Close() }
         })
-        $NetLuidIndex = [int]$Driver.NetLuidIndex
-        $LuidProperty = $null
-        if ($UsedIndices -contains $NetLuidIndex) {
-            $Kernel = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Kernel"
-            $Allocator = "Registry::HKEY_LOCAL_MACHINE\$Target\Services\NDIS\IfTypes\6"
-            if ($Kernel.IfType -ne 6 -or $Kernel.NetLuidIndex -ne $NetLuidIndex -or
-                $NetLuidIndex -gt 0xffffff -or (Test-Path $Allocator)) {
-                return 'The colliding WinPE interface does not have a supported Ethernet LUID layout'
-            }
-
-            # This NetworkSetup2 property stores the packed LUID as DEVPROP_TYPE_UINT64.
-            $LuidProperty = "$Interface\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\0004"
-            $ExportPath = 'X:\diskless-nic-luid-export.reg'
-            try {
-                Run 'reg.exe' @('export', "HKLM\$Source\$LuidProperty", $ExportPath, '/y') 'Read WinPE network LUID property' | Out-Null
-                $Encoded = Get-Content -LiteralPath $ExportPath | Where-Object { $_ -match '^@=hex\(ffff0009\):([0-9a-f]{2},){7}[0-9a-f]{2}$' }
-            } finally {
-                if (Test-Path -LiteralPath $ExportPath) { Remove-Item -LiteralPath $ExportPath }
-            }
-            if (@($Encoded).Count -ne 1) { return 'The WinPE Ethernet interface has an unsupported LUID property' }
-            $Bytes = [byte[]](($Encoded -split ':', 2)[1].Split(',') | ForEach-Object { [Convert]::ToByte($_, 16) })
-            $PackedLuid = [BitConverter]::ToUInt64($Bytes, 0)
-            $PropertyIndex = [int](($PackedLuid -shr 24) -band 0xffffff)
-            $Offset = $NetLuidIndex - $PropertyIndex
-            if (($PackedLuid -shr 48) -ne 6 -or ($PackedLuid -band 0xffffff) -ne 0 -or $Offset -notin 0, 1) {
-                return 'The WinPE Ethernet interface has inconsistent LUID values'
-            }
-            # Existing interface properties can also refer to the index immediately below their class index.
-            $ReservedIndices = $UsedIndices + @($UsedIndices | ForEach-Object { [int]$_ - 1 })
-            do { $NetLuidIndex++ } while ($NetLuidIndex -le 0xffffff -and
-                ($ReservedIndices -contains $NetLuidIndex -or $ReservedIndices -contains ($NetLuidIndex - $Offset)))
-            if ($NetLuidIndex -gt 0xffffff) { return 'The offline image has no free Ethernet LUID index' }
-            $PackedLuid = ([uint64]6 -shl 48) -bor ([uint64]($NetLuidIndex - $Offset) -shl 24)
-            $LuidBytes = ([BitConverter]::GetBytes($PackedLuid) | ForEach-Object { $_.ToString('x2') }) -join ','
+        # The interface the image already owns keeps its LUID index: the new
+        # class instance is the same network identity, so it follows that index.
+        $InheritedKernel = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\Control\NetworkSetup2\Interfaces\$NicGuid\Kernel"
+        $InheritedIndex = 0
+        if (Test-Path $InheritedKernel) {
+            $InheritedIndex = [int](Get-ItemProperty $InheritedKernel -Name NetLuidIndex -ErrorAction SilentlyContinue).NetLuidIndex
         }
-        $Slot = 0
-        while ($Slots -contains ('{0:d4}' -f $Slot)) { $Slot++ }
-        if ($Slot -gt 9999) { return 'The offline network class has no free adapter slot' }
+        $NetLuidIndex = [int]$Driver.NetLuidIndex
+        if ($InheritedIndex -gt 0) {
+            $NetLuidIndex = $InheritedIndex
+        } else {
+            while ($NetLuidIndex -le 0xffffff -and $UsedIndices -contains $NetLuidIndex) { $NetLuidIndex++ }
+            if ($NetLuidIndex -gt 0xffffff) { return 'The offline image has no free Ethernet LUID index' }
+        }
         $TargetDriver = '{0}\{1:d4}' -f $ClassGuid, $Slot
-        $Copies = @(@($Class, "Control\Class\$TargetDriver"), @($Device, $Device), @($Interface, $Interface), @($Connection, $Connection))
+        # Only the device and its class instance are carried over: the interface
+        # state stays the one the image already owns under the inherited GUID.
+        $Copies = @(@($Class, "Control\Class\$TargetDriver"), @($Device, $Device))
         for ($Index = 0; $Index -lt $Copies.Count; $Index++) {
             $Copy = $Copies[$Index]
             Run 'reg.exe' @('copy', "HKLM\$Source\$($Copy[0])", "HKLM\$Target\$($Copy[1])", '/s', '/f') "Copy boot NIC registry subtree $($Index + 1)" | Out-Null
         }
-        Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\Control\Class\$TargetDriver" InfPath $MatchingInfs[0].Name
+        $TargetClassPath = "Registry::HKEY_LOCAL_MACHINE\$Target\Control\Class\$TargetDriver"
+        Set-ItemProperty $TargetClassPath InfPath $MatchingInfs[0].Name
+        Set-ItemProperty $TargetClassPath NetCfgInstanceId $NicGuid
+        Set-ItemProperty $TargetClassPath NetLuidIndex $NetLuidIndex
         Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Device" Driver $TargetDriver
-        if ($LuidProperty) {
-            Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\Control\Class\$TargetDriver" NetLuidIndex $NetLuidIndex
-            Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface\Kernel" NetLuidIndex $NetLuidIndex
-            $ImportPath = 'X:\diskless-nic-luid-import.reg'
-            try {
-                @('Windows Registry Editor Version 5.00', '', "[HKEY_LOCAL_MACHINE\$Target\$LuidProperty]", "@=hex(ffff0009):$LuidBytes", '') |
-                    Set-Content -LiteralPath $ImportPath -Encoding Unicode
-                Run 'reg.exe' @('import', $ImportPath) 'Write offline network LUID property' | Out-Null
-            } finally {
-                if (Test-Path -LiteralPath $ImportPath) { Remove-Item -LiteralPath $ImportPath }
-            }
-        }
         foreach ($Protocol in @('Tcpip', 'Tcpip6')) {
             $TcpInterface = "$Target\Services\$Protocol\Parameters\Interfaces\$NicGuid"
             Run 'reg.exe' @('add', "HKLM\$TcpInterface", '/v', 'EnableDHCP', '/t', 'REG_DWORD', '/d', '1', '/f') "Enable boot NIC DHCP ($Protocol)" | Out-Null
@@ -271,6 +260,53 @@ function Get-TargetDisks($Session) {
     if ($Disks.Count -gt 0) { return $Disks }
     $Candidates
 }
+
+function Start-WinPeConsole {
+    $Directory = Join-Path $env:SystemRoot 'System32\diskless-ultravnc'
+    $Executable = Join-Path $Directory 'winvnc.exe'
+    if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { return }
+    if ($Portal -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+        Write-Warning 'WinPE console requires an IPv4 boot server'
+        return
+    }
+    # UltraVNC expects classic VNC INI password encoding, with a fixed DES key.
+    $Des = [System.Security.Cryptography.DES]::Create()
+    try {
+        $Des.Mode = 'ECB'
+        $Des.Padding = 'None'
+        $Des.Key = [byte[]]@(232, 74, 214, 96, 196, 114, 26, 224)
+        $Encryptor = $Des.CreateEncryptor()
+        try {
+            $Password = [Text.Encoding]::ASCII.GetBytes('@@VNC_PASSWORD@@')
+            $Encoded = [BitConverter]::ToString($Encryptor.TransformFinalBlock($Password, 0, 8)).Replace('-', '')
+        } finally { $Encryptor.Dispose() }
+    } finally { $Des.Dispose() }
+    @"
+[ultravnc]
+passwd=${Encoded}00
+[admin]
+UseRegistry=0
+AuthRequired=1
+MSLogonRequired=0
+SocketConnect=1
+AutoPortSelect=0
+PortNumber=5900
+HTTPConnect=0
+FileTransferEnabled=0
+InputsEnabled=1
+AuthHosts=-:+${Portal}:
+QuerySetting=2
+AllowProperties=0
+[poll]
+PollFullScreen=1
+EnableDriver=0
+"@ | Set-Content -LiteralPath (Join-Path $Directory 'ultravnc.ini') -Encoding Ascii -ErrorAction Stop
+    New-Item -ItemType File -Path (Join-Path $Directory 'ultravnc.portable') -Force -ErrorAction Stop | Out-Null
+    Start-Process -FilePath $Executable -ArgumentList '-run' -WorkingDirectory $Directory -PassThru -ErrorAction Stop
+}
+$WinPeConsole = $null
+try { $WinPeConsole = Start-WinPeConsole }
+catch { Write-Warning 'Could not start the optional WinPE console' }
 try {
     if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Windows unattended installation requires amd64 WinPE' }
     foreach ($Command in @('Get-IscsiSession', 'Get-IscsiConnection', 'Get-Disk', 'Initialize-Disk', 'New-Partition', 'Format-Volume')) {
@@ -468,8 +504,6 @@ try {
     $TemporaryMounts = @()
     if (-not $AdaptExisting) { $Disk | Set-Disk -IsOffline $true }
     Report 'installed' 88 'Installation and offline adaptation completed; waiting for server save and verification boot'
-    # The WinPE marker only had to stay cleared while the initiator started.
-    if ($script:WinPeMarker) { New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT' -Force | Out-Null }
     wpeutil shutdown
 } catch {
     foreach ($Mount in $TemporaryMounts) {
@@ -492,4 +526,9 @@ try {
     Write-Error $Failure -ErrorAction Continue
     Write-Warning 'Windows installation stopped. Do not retry against a different disk; contact the administrator.'
     exit 1
+} finally {
+    if ($WinPeConsole -and -not $WinPeConsole.HasExited) {
+        try { Stop-Process -InputObject $WinPeConsole -Force -ErrorAction Stop }
+        catch { Write-Warning 'Could not stop the WinPE console' }
+    }
 }

@@ -219,6 +219,10 @@ pub fn create_app(state: AppState) -> Router {
 
     let ws_router = Router::new()
         .route("/ws/metrics", axum::routing::get(ws_metrics_handler))
+        .route(
+            "/ws/winpe-console/{id}",
+            get(crate::api::handlers::installation::console_socket),
+        )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -251,6 +255,10 @@ pub fn create_app(state: AppState) -> Router {
         .route(
             "/api/installation-sessions/{id}/retry",
             post(crate::api::handlers::installation::retry),
+        )
+        .route(
+            "/api/installation-sessions/{id}/console",
+            get(crate::api::handlers::installation::console_credentials),
         )
         .merge(client_routes())
         .merge(image_version_routes())

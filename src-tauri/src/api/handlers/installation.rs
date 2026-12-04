@@ -1,21 +1,34 @@
 //! Authenticated management and separately scoped preboot installation endpoints.
 use crate::{
     application::installation_service::{
-        AdaptationInventory, CreateInstallation, InstallationReport, InstallationService,
+        winpe_console_active, AdaptationInventory, CreateInstallation, InstallationReport,
+        InstallationService,
     },
     state::AppState,
     types::Claims,
 };
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Path, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, Path, State,
+    },
     http::{header, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
     Extension, Json,
 };
+use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::net::SocketAddr;
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpSocket, TcpStream},
+    time,
+};
 type ApiError = (StatusCode, Json<Value>);
 fn error(status: StatusCode, message: &str) -> ApiError {
     (
@@ -62,10 +75,140 @@ pub async fn list(
             .events(&session.id)
             .await
             .map_err(service_error)?;
-        result.push(json!({"session":session,"events":events,"actions":actions}));
+        result.push(json!({"console_available":winpe_console_active(&session),"session":session,"events":events,"actions":actions}));
     }
     Ok(Json(json!(result)))
 }
+pub async fn console_credentials(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    admin(&claims)?;
+    let (_, password) = InstallationService::new(state)
+        .winpe_console(&id)
+        .await
+        .map_err(service_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"password": password})),
+    ))
+}
+
+pub async fn console_socket(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    admin(&claims)?;
+    let service = InstallationService::new(state.clone());
+    let target = service.winpe_console(&id).await.map_err(service_error)?;
+    let source = state
+        .settings
+        .read()
+        .await
+        .dhcp
+        .next_server_ip
+        .parse::<Ipv4Addr>()
+        .map_err(|_| {
+            error(
+                StatusCode::CONFLICT,
+                "WinPE console requires an IPv4 boot server address",
+            )
+        })?;
+    let tcp = time::timeout(
+        Duration::from_secs(3),
+        connect_console(source, (target.0, 5900).into()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| {
+        error(
+            StatusCode::BAD_GATEWAY,
+            "WinPE did not accept the UltraVNC connection",
+        )
+    })?;
+    Ok(ws
+        .protocols(["diskless-auth"])
+        .max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| async move {
+            let validate = async {
+                let mut interval = time::interval(Duration::from_secs(5));
+                loop {
+                    interval.tick().await;
+                    if !crate::auth::validate_session(&state.db_pool, &claims)
+                        .await
+                        .is_ok_and(|claims| claims.is_admin())
+                        || !service
+                            .winpe_console(&id)
+                            .await
+                            .is_ok_and(|current| current == target)
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = relay_console(socket, tcp) => {}
+                _ = validate => {}
+            }
+        }))
+}
+
+async fn connect_console(source: Ipv4Addr, target: SocketAddr) -> std::io::Result<TcpStream> {
+    // UltraVNC accepts only the boot server address, including on multihomed hosts.
+    let socket = TcpSocket::new_v4()?;
+    socket.bind((source, 0).into())?;
+    socket.connect(target).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn console_connection_uses_configured_source_address() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = Ipv4Addr::new(127, 0, 0, 2);
+    let client = connect_console(source, listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_, peer) = listener.accept().await.unwrap();
+    assert_eq!(peer.ip(), source);
+    drop(client);
+}
+
+async fn relay_console(socket: WebSocket, tcp: TcpStream) {
+    let (mut sender, mut receiver) = socket.split();
+    let (mut read, mut write) = tcp.into_split();
+    let to_client = async {
+        while let Some(Ok(message)) = receiver.next().await {
+            match message {
+                Message::Binary(bytes) if write.write_all(&bytes).await.is_ok() => {}
+                Message::Ping(_) | Message::Pong(_) => {}
+                _ => break,
+            }
+        }
+    };
+    let to_browser = async {
+        let mut buffer = vec![0; 16 * 1024];
+        while let Ok(count) = read.read(&mut buffer).await {
+            if count == 0
+                || sender
+                    .send(Message::Binary(buffer[..count].to_vec().into()))
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = to_client => {}
+        _ = to_browser => {}
+    }
+}
+
 pub async fn create(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,

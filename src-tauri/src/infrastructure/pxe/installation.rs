@@ -5,6 +5,17 @@ use axum::body::Body;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
+/// Classic VNC accepts eight characters. Domain separation keeps the boot token private.
+pub fn winpe_console_password(token: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"diskless-winpe-console:")
+        .chain_update(token)
+        .finalize();
+    STANDARD.encode(&digest[..6])
+}
+
 pub fn media_member(recipe: &str, asset: &str) -> Option<String> {
     let path = match (recipe, asset) {
         ("ubuntu", "vmlinuz") => "casper/vmlinuz",
@@ -257,6 +268,10 @@ impl RenderContext<'_> {
         };
         include_str!("installer/install.ps1")
             .replace(
+                "@@VNC_PASSWORD@@",
+                &winpe_console_password(&self.session.token),
+            )
+            .replace(
                 "@@ADAPT_EXISTING@@",
                 if adapt_existing { "$true" } else { "$false" },
             )
@@ -502,11 +517,27 @@ mod tests {
         assert!(identity.contains("Copy boot NIC registry subtree"));
         assert!(identity.contains("Unload offline NIC SYSTEM hive"));
         assert!(identity.contains("try { $_.PSChildName } finally { $_.Close() }"));
-        assert!(identity.contains("Control\\NetworkSetup2\\Interfaces\\$NicGuid"));
-        assert!(identity.contains("if ($UsedIndices -contains $NetLuidIndex)"));
-        assert!(identity.contains("$ReservedIndices -contains ($NetLuidIndex - $Offset)"));
-        assert_eq!(identity.matches("NetLuidIndex $NetLuidIndex").count(), 2);
-        assert!(identity.contains("@=hex(ffff0009):$LuidBytes"));
+        assert!(identity.contains(
+            r#"$Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\Services\Tcpip\Parameters\Interfaces""#
+        ));
+        assert!(identity.contains(r#"MatchingDeviceId -notmatch '^(PCI|VMBUS|USB)\\') "#));
+        assert!(identity.contains("if ($Inherited -notcontains $CandidateGuid)"));
+        assert!(identity.contains(
+            "The offline image has several TCP/IP-bound physical adapters, so its boot network identity is ambiguous"
+        ));
+        assert!(identity.contains("if ($InheritedIndex -gt 0)"));
+        assert!(identity.contains(
+            "while ($NetLuidIndex -le 0xffffff -and $UsedIndices -contains $NetLuidIndex)"
+        ));
+        assert!(identity.contains("Set-ItemProperty $TargetClassPath NetCfgInstanceId $NicGuid"));
+        assert_eq!(identity.matches("NetLuidIndex $NetLuidIndex").count(), 1);
+        assert!(identity.contains(
+            r#"$Copies = @(@($Class, "Control\Class\$TargetDriver"), @($Device, $Device))"#
+        ));
+        assert!(identity.contains(
+            r#"$InheritedKernel = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\Control\NetworkSetup2\Interfaces\$NicGuid\Kernel""#
+        ));
+        assert!(!identity.contains("@=hex(ffff0009):$LuidBytes"));
         assert!(!identity.contains("DhcpIPAddress"));
         let call = script
             .find("Install-BootNicIdentity ($WindowsRoot")
@@ -696,13 +727,7 @@ mod tests {
             "Services\\MSiSCSI",
             "-Name InitiatorName -Value $InitiatorIqn",
             "function Enable-IscsiInitiator",
-            "function Start-WinPeService",
-            "Stop-Service -Name eventlog -Force",
-            "Remove-Item -Path $MiniNT -Force",
-            "New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\MiniNT' -Force",
-            "Start-WinPeService 'eventlog'",
-            "Start-WinPeService 'MSiSCSI'",
-            "The MSiSCSI service stopped after start",
+            "The WinPE iSCSI initiator service ended",
             "@('QAddTargetPortal', $Portal)",
             "@('QAddTarget', $Target, $Portal)",
             "@('QLoginTarget', $Target, $ChapUser, $ChapSecret)",
