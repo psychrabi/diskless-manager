@@ -37,23 +37,25 @@ function Enable-IscsiInitiator {
     $Service = Get-CimInstance Win32_Service -Filter $Filter -ErrorAction SilentlyContinue
     if (-not $Service) { throw 'This WinPE image lacks the Microsoft iSCSI Initiator service' }
     if ($Service.State -eq 'Running') { return }
-    # The initiator owns a root-enumerated ROOT\ISCSIPRT device that a normal
-    # installation already created; letting drvload stage iscsi.inf first gives
-    # WinPE the device the service installs its port driver onto.
+    # msiscsi.sys is a demand-start kernel driver, and loading it creates the
+    # port device the initiator service opens. WinPE never loads it by itself,
+    # so the service alone stops after a couple of seconds with an open error.
+    # Win32_Service does not list kernel drivers, so a Win32_Service probe calls
+    # the port driver missing and leaves it unloaded.
+    $PortFilter = "Name='iScsiPrt'"
+    $Port = Get-CimInstance Win32_SystemDriver -Filter $PortFilter -ErrorAction SilentlyContinue
+    $PortNote = 'missing'
+    if ($Port -and $Port.State -ne 'Running') {
+        $PortStart = Invoke-CimMethod -InputObject $Port -MethodName StartService
+        Start-Sleep -Seconds 2
+        $Port = Get-CimInstance Win32_SystemDriver -Filter $PortFilter -ErrorAction SilentlyContinue
+        $PortNote = "$($Port.State)/$([int]$PortStart.ReturnValue)"
+    } elseif ($Port) {
+        $PortNote = 'running'
+    }
     $RootDevice = "DeviceID LIKE 'ROOT\\\\ISCSIPRT%'"
     $DeviceBefore = @(Get-CimInstance Win32_PnPEntity -Filter $RootDevice -ErrorAction SilentlyContinue).Count
-    $DrvLoad = 'not run'
-    $IscsiInf = Join-Path $env:SystemRoot 'inf\iscsi.inf'
-    if (Test-Path $IscsiInf) {
-        # WinPE boots without a DriverStore index, and the service installs its
-        # port driver from the inbox INF, so stage the package first.
-        $PnpOutput = @(& (Join-Path $env:SystemRoot 'System32\pnputil.exe') @('/add-driver', $IscsiInf, '/install') 2>&1)
-        $PnpResult = @($PnpOutput | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
-        $DrvOutput = @(& (Join-Path $env:SystemRoot 'System32\drvload.exe') $IscsiInf 2>&1)
-        $DrvLoad = @($DrvOutput | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
-        $DrvLoad = "pnputil: $PnpResult; drvload: $DrvLoad"
-    }
-    $DeviceAfter = @(Get-CimInstance Win32_PnPEntity -Filter $RootDevice -ErrorAction SilentlyContinue).Count
+    $DeviceAfter = $DeviceBefore
     $Result = Invoke-CimMethod -InputObject $Service -MethodName StartService
     $Started = Get-Date
     $Trace = @()
@@ -63,10 +65,11 @@ function Enable-IscsiInitiator {
         $Trace += "$($Now.State)@$([int]((Get-Date) - $Started).TotalSeconds)s"
     } while ($Now.State -eq 'Start Pending' -and ((Get-Date) - $Started).TotalSeconds -lt 60)
     if ($Now.State -ne 'Running') {
+        $DeviceAfter = @(Get-CimInstance Win32_PnPEntity -Filter $RootDevice -ErrorAction SilentlyContinue).Count
         $Scm = @(Get-WinEvent -LogName 'System' -MaxEvents 60 -ErrorAction SilentlyContinue |
             Where-Object { $_.ProviderName -eq 'Service Control Manager' -and @(7000, 7023, 7009, 7043) -contains $_.Id } |
             Select-Object -First 1 | ForEach-Object { $_.Message -replace '\s+', ' ' })
-        throw "The WinPE iSCSI initiator service ended $($Now.State) with exit $($Now.ExitCode): $($Scm -join ' '); ROOT\ISCSIPRT devices $DeviceBefore-$DeviceAfter"
+        throw "The WinPE iSCSI initiator service ended $($Now.State) with exit $($Now.ExitCode): $($Scm -join ' '); ROOT\ISCSIPRT devices $DeviceBefore-$DeviceAfter; iScsiPrt $PortNote"
     }
 }
 function Get-TargetSessions([string]$Target) {

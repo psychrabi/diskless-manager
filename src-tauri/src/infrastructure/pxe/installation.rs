@@ -200,9 +200,9 @@ impl RenderContext<'_> {
         // in to the same target itself from inside WinPE.
         let commands=match s.recipe.as_str() {
             "interactive"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nsanboot --no-describe iscsi:{}:::1:{} || goto failed\n",self.server,s.target_iqn,self.server,s.target_iqn),
-            // Test override: the in-WinPE iSCSI login still fails on this VM,
-            // so the firmware hook keeps the installer target attached until
-            // that is fixed. Drop it once WinPE can log in itself.
+            // Test override: the WinPE initiator still exits 2 without a
+            // ROOT\ISCSIPRT device, so the firmware hook keeps the installer
+            // target attached until the WIM can declare that device.
             "windows"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nkernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.server,s.target_iqn,self.base,self.base,self.base,self.base),
             "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             "rhel"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
@@ -403,7 +403,7 @@ mod tests {
             password_hash: "",
         }
         .boot();
-        // Test override: the in-WinPE login is still broken on this VM, so the
+        // Test override: the in-WinPE login still fails on this VM, so the
         // firmware hook attaches the target before WinPE and install.ps1 finds
         // its session ready. Remove this assertion with the override.
         let sanhook = "sanhook --drive 0x81 iscsi:192.0.2.1:::0:iqn.test:clone";
