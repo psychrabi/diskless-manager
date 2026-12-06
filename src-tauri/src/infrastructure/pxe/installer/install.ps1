@@ -155,12 +155,12 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         # image boots with, so this machine's adapter takes over that interface
         # GUID instead of WinPE's own identity: the address, routes, DNS and
         # firewall profile of the image then apply to the new NIC.
-        $Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\Services\Tcpip\Parameters\Interfaces"
+        $Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Target\Services\Tcpip\Parameters\Interfaces"
         $Inherited = @()
-        foreach ($Entry in @(Get-ChildItem "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\$TargetClass")) {
+        foreach ($Entry in @(Get-ChildItem "Registry::HKEY_LOCAL_MACHINE\$Target\$TargetClass")) {
             try { $SlotName = $Entry.PSChildName } finally { $Entry.Close() }
             if ($SlotName -notmatch '^[0-9]{4}$') { continue }
-            $Candidate = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\$TargetClass\$SlotName"
+            $Candidate = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$TargetClass\$SlotName"
             $CandidateGuid = [guid]::Empty
             if (-not [guid]::TryParseExact([string]$Candidate.NetCfgInstanceId, 'B', [ref]$CandidateGuid)) { continue }
             # Software adapters (ROOT, SWD) never own the image's boot network.
@@ -171,15 +171,27 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         }
         # Several adapters may share the inherited GUID once a machine was
         # onboarded before; more than one GUID has no single answer.
-        if ($Inherited.Count -eq 0) { return 'The offline image has no TCP/IP-bound boot adapter to inherit the network identity from' }
         if ($Inherited.Count -gt 1) { return 'The offline image has several TCP/IP-bound physical adapters, so its boot network identity is ambiguous' }
-        $NicGuid = $Inherited[0]
+        # A Windows that was never networked has nothing to inherit, so the
+        # adapter takes WinPE's own interface state instead: the firmware iBFT
+        # boot needs that registered identity to reach the disk.
+        $CopyInterface = $Inherited.Count -eq 0
+        if ($CopyInterface) {
+            $NicGuid = $Guid.ToString('B').ToUpperInvariant()
+            $Interface = "Control\NetworkSetup2\Interfaces\$NicGuid"
+            $Connection = "Control\Network\$ClassGuid\$NicGuid"
+            if (-not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Kernel") -or
+                -not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Properties") -or
+                -not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Connection\Connection")) { return 'The WinPE network interface registry state is incomplete' }
+        } else {
+            $NicGuid = $Inherited[0]
+        }
         $ClassPath = "Registry::HKEY_LOCAL_MACHINE\$Target\$TargetClass"
         $Slots = @(Get-ChildItem $ClassPath | ForEach-Object {
             try { $_.PSChildName } finally { $_.Close() }
         } | Where-Object { $_ -match '^[0-9]{4}$' })
         # A class instance keeps its slot when this machine was onboarded before.
-        $ExistingDevice = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\$Device"
+        $ExistingDevice = "Registry::HKEY_LOCAL_MACHINE\$Target\$Device"
         $Slot = $null
         if (Test-Path $ExistingDevice) {
             $ExistingDriver = [string](Get-ItemProperty $ExistingDevice -Name Driver -ErrorAction SilentlyContinue).Driver
@@ -205,7 +217,7 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         })
         # The interface the image already owns keeps its LUID index: the new
         # class instance is the same network identity, so it follows that index.
-        $InheritedKernel = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\Control\NetworkSetup2\Interfaces\$NicGuid\Kernel"
+        $InheritedKernel = "Registry::HKEY_LOCAL_MACHINE\$Target\Control\NetworkSetup2\Interfaces\$NicGuid\Kernel"
         $InheritedIndex = 0
         if (Test-Path $InheritedKernel) {
             $InheritedIndex = [int](Get-ItemProperty $InheritedKernel -Name NetLuidIndex -ErrorAction SilentlyContinue).NetLuidIndex
@@ -221,6 +233,7 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         # Only the device and its class instance are carried over: the interface
         # state stays the one the image already owns under the inherited GUID.
         $Copies = @(@($Class, "Control\Class\$TargetDriver"), @($Device, $Device))
+        if ($CopyInterface) { $Copies += @(@($Interface, $Interface), @($Connection, $Connection)) }
         for ($Index = 0; $Index -lt $Copies.Count; $Index++) {
             $Copy = $Copies[$Index]
             Run 'reg.exe' @('copy', "HKLM\$Source\$($Copy[0])", "HKLM\$Target\$($Copy[1])", '/s', '/f') "Copy boot NIC registry subtree $($Index + 1)" | Out-Null
@@ -229,6 +242,7 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         Set-ItemProperty $TargetClassPath InfPath $MatchingInfs[0].Name
         Set-ItemProperty $TargetClassPath NetCfgInstanceId $NicGuid
         Set-ItemProperty $TargetClassPath NetLuidIndex $NetLuidIndex
+        if ($CopyInterface) { Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface\Kernel" NetLuidIndex $NetLuidIndex }
         Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Device" Driver $TargetDriver
         foreach ($Protocol in @('Tcpip', 'Tcpip6')) {
             $TcpInterface = "$Target\Services\$Protocol\Parameters\Interfaces\$NicGuid"

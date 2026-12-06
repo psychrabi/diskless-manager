@@ -200,7 +200,10 @@ impl RenderContext<'_> {
         // in to the same target itself from inside WinPE.
         let commands=match s.recipe.as_str() {
             "interactive"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nsanboot --no-describe iscsi:{}:::1:{} || goto failed\n",self.server,s.target_iqn,self.server,s.target_iqn),
-            "windows"=>format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.base,self.base,self.base,self.base),
+            // Test override: the in-WinPE iSCSI login still fails on this VM,
+            // so the firmware hook keeps the installer target attached until
+            // that is fixed. Drop it once WinPE can log in itself.
+            "windows"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nkernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.server,s.target_iqn,self.base,self.base,self.base,self.base),
             "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             "rhel"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             _=>"goto failed\n".to_owned(),
@@ -381,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_winpe_boots_without_the_firmware_iscsi_disk() {
+    fn windows_winpe_test_override_attaches_the_firmware_iscsi_disk() {
         let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
             "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
         })).unwrap()).unwrap();
@@ -400,12 +403,16 @@ mod tests {
             password_hash: "",
         }
         .boot();
-        // A firmware SAN hook makes Windows Boot Manager wait on a slow iSCSI
-        // disk before startnet.cmd; WinPE boots without it and install.ps1 logs
-        // in to the same target itself.
-        assert!(!script.contains("sanhook"), "{script}");
+        // Test override: the in-WinPE login is still broken on this VM, so the
+        // firmware hook attaches the target before WinPE and install.ps1 finds
+        // its session ready. Remove this assertion with the override.
+        let sanhook = "sanhook --drive 0x81 iscsi:192.0.2.1:::0:iqn.test:clone";
+        assert!(script.contains(sanhook), "{script}");
         assert!(
-            script.contains("kernel http://boot/boot/winpe/wimboot"),
+            script.find(sanhook).unwrap()
+                < script
+                    .find("kernel http://boot/boot/winpe/wimboot")
+                    .unwrap(),
             "{script}"
         );
         assert!(script.contains("initrd http://installer/api/installer/"));
@@ -518,7 +525,7 @@ mod tests {
         assert!(identity.contains("Unload offline NIC SYSTEM hive"));
         assert!(identity.contains("try { $_.PSChildName } finally { $_.Close() }"));
         assert!(identity.contains(
-            r#"$Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\Services\Tcpip\Parameters\Interfaces""#
+            r#"$Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Target\Services\Tcpip\Parameters\Interfaces""#
         ));
         assert!(identity.contains(r#"MatchingDeviceId -notmatch '^(PCI|VMBUS|USB)\\') "#));
         assert!(identity.contains("if ($Inherited -notcontains $CandidateGuid)"));
@@ -530,12 +537,18 @@ mod tests {
             "while ($NetLuidIndex -le 0xffffff -and $UsedIndices -contains $NetLuidIndex)"
         ));
         assert!(identity.contains("Set-ItemProperty $TargetClassPath NetCfgInstanceId $NicGuid"));
-        assert_eq!(identity.matches("NetLuidIndex $NetLuidIndex").count(), 1);
+        assert!(identity.contains(
+            r#"if ($CopyInterface) { $Copies += @(@($Interface, $Interface), @($Connection, $Connection)) }"#
+        ));
+        assert!(identity.contains(
+            r#"if ($CopyInterface) { Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface\Kernel" NetLuidIndex $NetLuidIndex }"#
+        ));
+        assert_eq!(identity.matches("NetLuidIndex $NetLuidIndex").count(), 2);
         assert!(identity.contains(
             r#"$Copies = @(@($Class, "Control\Class\$TargetDriver"), @($Device, $Device))"#
         ));
         assert!(identity.contains(
-            r#"$InheritedKernel = "Registry::HKEY_LOCAL_MACHINE\$Hive\$Target\Control\NetworkSetup2\Interfaces\$NicGuid\Kernel""#
+            r#"$InheritedKernel = "Registry::HKEY_LOCAL_MACHINE\$Target\Control\NetworkSetup2\Interfaces\$NicGuid\Kernel""#
         ));
         assert!(!identity.contains("@=hex(ffff0009):$LuidBytes"));
         assert!(!identity.contains("DhcpIPAddress"));
