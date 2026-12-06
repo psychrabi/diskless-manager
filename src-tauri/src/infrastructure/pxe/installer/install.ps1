@@ -157,6 +157,7 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         # firewall profile of the image then apply to the new NIC.
         $Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Target\Services\Tcpip\Parameters\Interfaces"
         $Inherited = @()
+        $Candidates = @()
         foreach ($Entry in @(Get-ChildItem "Registry::HKEY_LOCAL_MACHINE\$Target\$TargetClass")) {
             try { $SlotName = $Entry.PSChildName } finally { $Entry.Close() }
             if ($SlotName -notmatch '^[0-9]{4}$') { continue }
@@ -167,11 +168,32 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
             if ([string]$Candidate.MatchingDeviceId -notmatch '^(PCI|VMBUS|USB)\\') { continue }
             $CandidateGuid = $CandidateGuid.ToString('B').ToUpperInvariant()
             if (-not (Test-Path "$Interfaces\$CandidateGuid")) { continue }
-            if ($Inherited -notcontains $CandidateGuid) { $Inherited += $CandidateGuid }
+            if ($Inherited -contains $CandidateGuid) { continue }
+            $Inherited += $CandidateGuid
+            $Settings = Get-ItemProperty "$Interfaces\$CandidateGuid" -ErrorAction SilentlyContinue
+            $Route = @($Settings.DefaultGateway + $Settings.DhcpDefaultGateway) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            $Candidates += [pscustomobject]@{ Guid = $CandidateGuid; Slot = [int]$SlotName; Routed = [bool]$Route; Dhcp = [bool]$Settings.EnableDHCP; Hardware = [string]$Candidate.MatchingDeviceId; Lease = [bool]$Settings.DhcpServer; Inf = [string]$Candidate.InfPath }
         }
-        # Several adapters may share the inherited GUID once a machine was
-        # onboarded before; more than one GUID has no single answer.
-        if ($Inherited.Count -gt 1) { return 'The offline image has several TCP/IP-bound physical adapters, so its boot network identity is ambiguous' }
+        # A captured image keeps every adapter it was ever cloned on beside the
+        # machine's own NIC, so several bindings do not make the boot network
+        # unknowable: take the one the image ran with.
+        $Choice = 'the only bound adapter'
+        if ($Inherited.Count -gt 1) {
+            $Routed = @($Candidates | Where-Object { $_.Routed })
+            $Leased = @($Candidates | Where-Object { $_.Lease })
+            if ($Routed.Count -eq 1) {
+                $Inherited = @($Routed[0].Guid)
+                $Choice = 'the adapter with a default route'
+            } elseif ($Leased.Count -eq 1) {
+                $Inherited = @($Leased[0].Guid)
+                $Choice = 'the adapter with a DHCP lease'
+            } else {
+                # First installed slot is the onboard NIC on a captured machine.
+                $First = @($Candidates | Sort-Object Slot)[0]
+                $Inherited = @($First.Guid)
+                $Choice = "the first installed adapter slot $('{0:d4}' -f $First.Slot)"
+            }
+        }
         # A Windows that was never networked has nothing to inherit, so the
         # adapter takes WinPE's own interface state instead: the firmware iBFT
         # boot needs that registered identity to reach the disk.
@@ -186,6 +208,7 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         } else {
             $NicGuid = $Inherited[0]
         }
+        $script:NicIdentityNote = if ($CopyInterface) { 'registered the WinPE adapter' } else { "inherited $NicGuid from the image, $Choice" }
         $ClassPath = "Registry::HKEY_LOCAL_MACHINE\$Target\$TargetClass"
         $Slots = @(Get-ChildItem $ClassPath | ForEach-Object {
             try { $_.PSChildName } finally { $_.Close() }
@@ -509,7 +532,7 @@ try {
     if ($AdaptResult.ok -ne $true) { throw 'Shared Windows adaptation did not commit' }
     $NicIdentityFallback = Install-BootNicIdentity ($WindowsRoot.TrimEnd('\')) $BootDevices[0].PNPDeviceID
     if (-not $NicIdentityFallback) {
-        Report 'adapting' 80 'Installed the WinPE boot NIC device and network interface state into the draft'
+        Report 'adapting' 80 "Installed the boot NIC network identity into the draft ($script:NicIdentityNote)"
     } else {
         Report 'adapting' 80 "Using hardware-ID boot binding. $NicIdentityFallback"
     }

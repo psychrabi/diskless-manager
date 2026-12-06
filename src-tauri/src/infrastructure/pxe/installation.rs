@@ -528,10 +528,10 @@ mod tests {
             r#"$Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Target\Services\Tcpip\Parameters\Interfaces""#
         ));
         assert!(identity.contains(r#"MatchingDeviceId -notmatch '^(PCI|VMBUS|USB)\\') "#));
-        assert!(identity.contains("if ($Inherited -notcontains $CandidateGuid)"));
-        assert!(identity.contains(
-            "The offline image has several TCP/IP-bound physical adapters, so its boot network identity is ambiguous"
-        ));
+        assert!(identity.contains("if ($Inherited -contains $CandidateGuid) { continue }"));
+        assert!(identity.contains("if ($Routed.Count -eq 1) {"));
+        assert!(identity.contains("$First = @($Candidates | Sort-Object Slot)[0]"));
+        assert!(identity.contains("the first installed adapter slot"));
         assert!(identity.contains("if ($InheritedIndex -gt 0)"));
         assert!(identity.contains(
             "while ($NetLuidIndex -le 0xffffff -and $UsedIndices -contains $NetLuidIndex)"
