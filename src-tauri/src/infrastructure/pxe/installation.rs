@@ -200,10 +200,10 @@ impl RenderContext<'_> {
         // in to the same target itself from inside WinPE.
         let commands=match s.recipe.as_str() {
             "interactive"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nsanboot --no-describe iscsi:{}:::1:{} || goto failed\n",self.server,s.target_iqn,self.server,s.target_iqn),
-            // Test override: the WinPE initiator still exits 2 without a
-            // ROOT\ISCSIPRT device, so the firmware hook keeps the installer
-            // target attached until the WIM can declare that device.
-            "windows"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nkernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.server,s.target_iqn,self.base,self.base,self.base,self.base),
+            // The installer WIM declares ROOT\ISCSIPRT itself, so WinPE
+            // starts the port driver and the initiator service logs in to the
+            // session's target without a firmware SAN hook.
+            "windows"=>format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.base,self.base,self.base,self.base),
             "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             "rhel"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             _=>"goto failed\n".to_owned(),
@@ -384,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_winpe_test_override_attaches_the_firmware_iscsi_disk() {
+    fn windows_winpe_boots_without_the_firmware_iscsi_disk() {
         let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
             "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
         })).unwrap()).unwrap();
@@ -403,16 +403,19 @@ mod tests {
             password_hash: "",
         }
         .boot();
-        // Test override: the in-WinPE login still fails on this VM, so the
-        // firmware hook attaches the target before WinPE and install.ps1 finds
-        // its session ready. Remove this assertion with the override.
-        let sanhook = "sanhook --drive 0x81 iscsi:192.0.2.1:::0:iqn.test:clone";
-        assert!(script.contains(sanhook), "{script}");
+        // The installer WIM declares the ROOT\ISCSIPRT device, so WinPE logs
+        // in to the target itself. A firmware SAN hook would make Boot Manager
+        // wait for a disk the installer does not need to boot.
+        assert_eq!(
+            script.matches("sanhook").count(),
+            0,
+            "the Windows boot must not attach the target from firmware: {script}"
+        );
         assert!(
-            script.find(sanhook).unwrap()
-                < script
-                    .find("kernel http://boot/boot/winpe/wimboot")
-                    .unwrap(),
+            script
+                .find("kernel http://boot/boot/winpe/wimboot || goto failed")
+                .unwrap()
+                < script.find("boot || goto failed").unwrap(),
             "{script}"
         );
         assert!(script.contains("initrd http://installer/api/installer/"));
@@ -765,6 +768,37 @@ mod tests {
             .unwrap();
         assert!(adapter < login);
         assert!(login < session);
+    }
+
+    #[test]
+    fn winpe_probes_the_iscsi_port_driver_as_a_kernel_driver() {
+        let script = include_str!("installer/install.ps1");
+        let enable = script
+            .split_once("function Enable-IscsiInitiator")
+            .unwrap()
+            .1
+            .split_once("function Get-TargetSessions")
+            .unwrap()
+            .0;
+        // Win32_Service lists only Win32 services; msiscsi.sys is a kernel
+        // driver, so probing it there reports it missing and the initiator
+        // service then exits with an open error. The port driver probe must
+        // therefore use Win32_SystemDriver and must run before the initiator
+        // is started.
+        assert!(enable.contains("Get-CimInstance Win32_SystemDriver -Filter $PortFilter"));
+        assert!(enable.contains("$PortFilter = \"Name='iScsiPrt'\""));
+        assert!(enable.contains("-MethodName StartService"));
+        assert!(
+            enable.find("Win32_SystemDriver").unwrap()
+                < enable
+                    .find("Invoke-CimMethod -InputObject $Service -MethodName StartService")
+                    .unwrap(),
+            "the port driver must be loaded before the initiator service starts"
+        );
+        assert!(
+            !enable.contains("$Port = Get-CimInstance Win32_Service"),
+            "a kernel driver cannot be probed through Win32_Service"
+        );
     }
 
     #[test]

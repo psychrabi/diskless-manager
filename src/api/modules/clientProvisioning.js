@@ -3,6 +3,7 @@ const clientPath = (id) => `/api/clients/${encodeURIComponent(id)}`;
 const post = (url, body = {}) => apiRequest(url, { method: "POST", body: JSON.stringify(body) });
 export const listInstallations = (id) => apiRequest(`${clientPath(id)}/installation-sessions`);
 export const startInstallation = (id, request) => post(`${clientPath(id)}/installation-sessions`, request);
+export const clearInstallations = (id) => apiRequest(`${clientPath(id)}/installation-sessions`, { method: "DELETE" });
 export const cancelInstallation = (id) => post(`/api/installation-sessions/${encodeURIComponent(id)}/cancel`);
 export const closeInstallationRecovery = (id) => post(`/api/installation-sessions/${encodeURIComponent(id)}/close-recovery`);
 export const retryInstallation = (id) => post(`/api/installation-sessions/${encodeURIComponent(id)}/retry`);

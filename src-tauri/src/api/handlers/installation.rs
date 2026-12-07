@@ -221,6 +221,20 @@ pub async fn create(
         .await
         .map_err(service_error)?)))
 }
+/// Clear the client's finished installation history. Active sessions and any
+/// storage they still reserve are kept until their recovery action runs.
+pub async fn clear(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    admin(&claims)?;
+    let cleared = InstallationService::new(state)
+        .clear_history(&id)
+        .await
+        .map_err(service_error)?;
+    Ok(Json(json!({"cleared": cleared})))
+}
 pub async fn cancel(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,

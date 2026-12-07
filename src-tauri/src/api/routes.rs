@@ -234,7 +234,8 @@ pub fn create_app(state: AppState) -> Router {
         .route(
             "/api/clients/{id}/installation-sessions",
             get(crate::api::handlers::installation::list)
-                .post(crate::api::handlers::installation::create),
+                .post(crate::api::handlers::installation::create)
+                .delete(crate::api::handlers::installation::clear),
         )
         .route(
             "/api/installation-sessions/{id}/cancel",

@@ -56,6 +56,15 @@ function Enable-IscsiInitiator {
     $RootDevice = "DeviceID LIKE 'ROOT\\\\ISCSIPRT%'"
     $DeviceBefore = @(Get-CimInstance Win32_PnPEntity -Filter $RootDevice -ErrorAction SilentlyContinue).Count
     $DeviceAfter = $DeviceBefore
+    # The initiator service reads its discovery state from the software hive,
+    # and a WinPE image carries no iSCSI key at all. Create the empty keys the
+    # service opens at startup so it does not fail on a missing key.
+    $Iscsi = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\iSCSI'
+    foreach ($Key in @($Iscsi, "$Iscsi\Discovery", "$Iscsi\Discovery\Send Targets",
+        "$Iscsi\Discovery\Static Targets", "$Iscsi\Discovery\Authentication Cache",
+        "$Iscsi\Discovery\Tunnel Address", "$Iscsi\Radius")) {
+        New-Item -Path $Key -Force | Out-Null
+    }
     $Result = Invoke-CimMethod -InputObject $Service -MethodName StartService
     $Started = Get-Date
     $Trace = @()
@@ -69,7 +78,15 @@ function Enable-IscsiInitiator {
         $Scm = @(Get-WinEvent -LogName 'System' -MaxEvents 60 -ErrorAction SilentlyContinue |
             Where-Object { $_.ProviderName -eq 'Service Control Manager' -and @(7000, 7023, 7009, 7043) -contains $_.Id } |
             Select-Object -First 1 | ForEach-Object { $_.Message -replace '\s+', ' ' })
-        throw "The WinPE iSCSI initiator service ended $($Now.State) with exit $($Now.ExitCode): $($Scm -join ' '); ROOT\ISCSIPRT devices $DeviceBefore-$DeviceAfter; iScsiPrt $PortNote"
+        $EnumRoot = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\Root' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.PSChildName }) -join ','
+        $RootDevices = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |
+            Where-Object { $_.DeviceID -like 'ROOT\*' } |
+            ForEach-Object { "$($_.DeviceID)[$($_.ConfigManagerErrorCode)]" }) -join ' '
+        $IscsiKeys = @(Get-ChildItem $Iscsi -Recurse -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.PSChildName }) -join ','
+        $DevicePath = Test-Path -LiteralPath '\\.\ISCSIPRT'
+        throw "The WinPE iSCSI initiator service ended $($Now.State) with exit $($Now.ExitCode): $($Scm -join ' '); ROOT\ISCSIPRT devices $DeviceBefore-$DeviceAfter; iScsiPrt $PortNote; EnumRoot $EnumRoot; present $RootDevices; iscsi keys $IscsiKeys; device path $DevicePath"
     }
 }
 function Get-TargetSessions([string]$Target) {
@@ -560,7 +577,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($Detail)) { $Detail = 'unknown installer error' }
     $Detail = ($Detail -split "`r?`n")[0]
     $Detail = $Detail -replace 'https?://\S+', '<url>'
-    if ($Detail.Length -gt 400) { $Detail = $Detail.Substring(0, 400) }
+    if ($Detail.Length -gt 1000) { $Detail = $Detail.Substring(0, 1000) }
     $Failure = "Windows installation failed: $Detail. The private draft is retained for recovery; inspect the session event."
     try { Report 'failed' 10 $Failure } catch { Write-Warning 'Could not record installer failure' }
     Write-Error $Failure -ErrorAction Continue

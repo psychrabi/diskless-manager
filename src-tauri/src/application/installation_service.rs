@@ -1344,6 +1344,12 @@ impl InstallationService {
             )
             .await
     }
+    /// Drop this client's finished session history. A session the installer
+    /// still owns stays: deleting it would discard the recovery record that
+    /// releases its storage reservation.
+    pub async fn clear_history(&self, client_id: &str) -> Result<u64> {
+        self.repository.clear_history(client_id).await
+    }
     pub async fn cancel(&self, id: &str) -> Result<()> {
         let s = self
             .repository

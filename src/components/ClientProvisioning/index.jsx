@@ -6,7 +6,7 @@ import { useConfirm } from "@/contexts/confirmDialog";
 import { useAppStore } from "@/store/useAppStore";
 import { useToastStore } from "@/store/useToastStore";
 import {
-  listInstallations, startInstallation, cancelInstallation, closeInstallationRecovery, retryInstallation,
+  listInstallations, startInstallation, clearInstallations, cancelInstallation, closeInstallationRecovery, retryInstallation,
   getHardwareIdentity, captureHardwareIdentity, applyHardwareIdentity,
   removeHardwareIdentity, requestHardwareInventory,
 } from "@/api/modules/clientProvisioning";
@@ -290,7 +290,19 @@ export default function ClientProvisioning() {
 
               {sessions.length > 0 && (
                 <div className="grid gap-3 border-t border-border/60 pt-4">
-                  <p className="text-xs font-medium text-muted-foreground">Installation sessions</p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-muted-foreground">Installation sessions</p>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || sessions.every(({ actions = [] }) => actions.includes("cancel"))}
+                      onClick={() => run(() => clearInstallations(clientId), "Installation history cleared.", {
+                        title: "Clear installation history",
+                        description: "Removes this client's finished installation records. Sessions an installer still owns are kept, and storage is released only by clearing its recovery.",
+                        destructive: true,
+                      })}
+                    >Clear history</Button>
+                  </div>
                   {sessions.map(({ session, events, actions = [], console_available }) => {
                     const phase = factoryPhaseIndex[session.state];
                     return (
