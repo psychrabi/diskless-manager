@@ -6,13 +6,14 @@ import { useConfirm } from "@/contexts/confirmDialog";
 import { useAppStore } from "@/store/useAppStore";
 import { useToastStore } from "@/store/useToastStore";
 import {
-  listInstallations, startInstallation, cancelInstallation, closeInstallationRecovery, retryInstallation,
+  listInstallations, startInstallation, clearInstallations, cancelInstallation, closeInstallationRecovery, retryInstallation,
   getHardwareIdentity, captureHardwareIdentity, applyHardwareIdentity,
   removeHardwareIdentity, requestHardwareInventory,
 } from "@/api/modules/clientProvisioning";
 import { listMasters } from "@/api/modules/images";
 import { listInstallerMedia } from "@/api/modules/installerMedia";
 import { ArrowRight, CheckCircle2, Disc3, HardDrive, MonitorCheck } from "lucide-react";
+import WinPeConsole from "./WinPeConsole";
 import { cn } from "@/lib/utils";
 
 const selectClass = "h-10 w-full rounded-lg border border-input bg-background px-3 text-[13px] text-foreground shadow-xs outline-none transition focus:border-ring focus:ring-2 focus:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-60";
@@ -53,6 +54,7 @@ export default function ClientProvisioning() {
   const [imageName, setImageName] = useState("");
   const [sizeGb, setSizeGb] = useState("");
   const [assignOnReady, setAssignOnReady] = useState(false);
+  const [consoleId, setConsoleId] = useState(null);
   const [sessions, setSessions] = useState([]);
   const [identity, setIdentity] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -97,7 +99,7 @@ export default function ClientProvisioning() {
   };
   const chooseClient = (id) => {
     selectedClient.current = id;
-    setClientId(id); setIdentity(null); setSessions([]); setPasswordHash(""); setImageName(""); setAssignOnReady(false); setLoading(!!id);
+    setClientId(id); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setImageName(""); setAssignOnReady(false); setLoading(!!id);
   };
   const start = () => run(async () => {
     await startInstallation(clientId, { recipe: adapting ? "windows" : recipe, media_id: mediaId, ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}), ...(recipe !== "interactive" ? { image_name: imageName } : {}), ...(!adapting && sizeGb ? { size_gb: Number(sizeGb) } : {}), assign_on_ready: recipe !== "interactive" && assignOnReady, confirm_erase: true, ...(linux ? { username, password_hash: passwordHash } : {}) });
@@ -288,8 +290,20 @@ export default function ClientProvisioning() {
 
               {sessions.length > 0 && (
                 <div className="grid gap-3 border-t border-border/60 pt-4">
-                  <p className="text-xs font-medium text-muted-foreground">Installation sessions</p>
-                  {sessions.map(({ session, events, actions = [] }) => {
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-muted-foreground">Installation sessions</p>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || sessions.every(({ actions = [] }) => actions.includes("cancel"))}
+                      onClick={() => run(() => clearInstallations(clientId), "Installation history cleared.", {
+                        title: "Clear installation history",
+                        description: "Removes this client's finished installation records. Sessions an installer still owns are kept, and storage is released only by clearing its recovery.",
+                        destructive: true,
+                      })}
+                    >Clear history</Button>
+                  </div>
+                  {sessions.map(({ session, events, actions = [], console_available }) => {
                     const phase = factoryPhaseIndex[session.state];
                     return (
                       <article key={session.id} className="grid gap-3 rounded-xl border border-border/80 bg-muted/10 p-4">
@@ -314,11 +328,13 @@ export default function ClientProvisioning() {
                         {session.published_image_id && <p className="break-all text-[12px] text-foreground">Published image: {session.image_name || session.published_image_id} · Assignment: {session.assignment_state}{session.assignment_error ? ` — ${session.assignment_error}` : ""}</p>}
                         {session.error && <p className="text-[12px] text-destructive">{session.error}</p>}
                         <div className="flex flex-wrap gap-2">
+                          {console_available && consoleId !== session.id && <Button variant="outline" size="sm" onClick={() => setConsoleId(session.id)}>Open WinPE console</Button>}
                           {actions.includes("retry") && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => retryInstallation(session.id), "Installation retry started.", { title: "Retry installation", description: "The server checks that the client is off and has no active session before starting the retry." })}>Retry</Button>}
                           {actions.includes("cancel") && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => cancelInstallation(session.id), "New installer requests stopped. Shut down the client before clearing recovery.", { title: "Cancel installation session", description: "An installer already running can continue writing. Shut down the client and clear recovery only after it has stopped.", destructive: true })}>Cancel session</Button>}
                           {actions.includes("close") && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => closeInstallationRecovery(session.id), "Installation recovery closed.", { title: "Close installation recovery", description: "Confirm the client is shut down and its installer has stopped. The server checks for active storage sessions before releasing this operation." })}>Clear recovery</Button>}
                           {actions.includes("retry_cleanup") && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => closeInstallationRecovery(session.id), "Cleanup retry started.", { title: "Retry cleanup", description: "The server will retry cleanup only when the client and session targets are offline." })}>Retry cleanup</Button>}
                         </div>
+                        {console_available && consoleId === session.id && <WinPeConsole sessionId={session.id} onClose={() => setConsoleId(null)} />}
                         {events?.length > 0 && <details><summary className="cursor-pointer text-[11px] text-muted-foreground">Installation events</summary><ol className="mt-2 space-y-1 font-mono-data text-[10px] text-muted-foreground">{events.map((event, index) => <li key={event.id || index}>{event.created_at}: {event.message || event.state}</li>)}</ol></details>}
                       </article>
                     );

@@ -5,6 +5,17 @@ use axum::body::Body;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
+/// Classic VNC accepts eight characters. Domain separation keeps the boot token private.
+pub fn winpe_console_password(token: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"diskless-winpe-console:")
+        .chain_update(token)
+        .finalize();
+    STANDARD.encode(&digest[..6])
+}
+
 pub fn media_member(recipe: &str, asset: &str) -> Option<String> {
     let path = match (recipe, asset) {
         ("ubuntu", "vmlinuz") => "casper/vmlinuz",
@@ -189,6 +200,9 @@ impl RenderContext<'_> {
         // in to the same target itself from inside WinPE.
         let commands=match s.recipe.as_str() {
             "interactive"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nsanboot --no-describe iscsi:{}:::1:{} || goto failed\n",self.server,s.target_iqn,self.server,s.target_iqn),
+            // The installer WIM declares ROOT\ISCSIPRT itself, so WinPE
+            // starts the port driver and the initiator service logs in to the
+            // session's target without a firmware SAN hook.
             "windows"=>format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.base,self.base,self.base,self.base),
             "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             "rhel"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
@@ -256,6 +270,10 @@ impl RenderContext<'_> {
             ("", "")
         };
         include_str!("installer/install.ps1")
+            .replace(
+                "@@VNC_PASSWORD@@",
+                &winpe_console_password(&self.session.token),
+            )
             .replace(
                 "@@ADAPT_EXISTING@@",
                 if adapt_existing { "$true" } else { "$false" },
@@ -385,12 +403,19 @@ mod tests {
             password_hash: "",
         }
         .boot();
-        // A firmware SAN hook makes Windows Boot Manager wait on a slow iSCSI
-        // disk before startnet.cmd; WinPE boots without it and install.ps1 logs
-        // in to the same target itself.
-        assert!(!script.contains("sanhook"), "{script}");
+        // The installer WIM declares the ROOT\ISCSIPRT device, so WinPE logs
+        // in to the target itself. A firmware SAN hook would make Boot Manager
+        // wait for a disk the installer does not need to boot.
+        assert_eq!(
+            script.matches("sanhook").count(),
+            0,
+            "the Windows boot must not attach the target from firmware: {script}"
+        );
         assert!(
-            script.contains("kernel http://boot/boot/winpe/wimboot"),
+            script
+                .find("kernel http://boot/boot/winpe/wimboot || goto failed")
+                .unwrap()
+                < script.find("boot || goto failed").unwrap(),
             "{script}"
         );
         assert!(script.contains("initrd http://installer/api/installer/"));
@@ -502,11 +527,33 @@ mod tests {
         assert!(identity.contains("Copy boot NIC registry subtree"));
         assert!(identity.contains("Unload offline NIC SYSTEM hive"));
         assert!(identity.contains("try { $_.PSChildName } finally { $_.Close() }"));
-        assert!(identity.contains("Control\\NetworkSetup2\\Interfaces\\$NicGuid"));
-        assert!(identity.contains("if ($UsedIndices -contains $NetLuidIndex)"));
-        assert!(identity.contains("$ReservedIndices -contains ($NetLuidIndex - $Offset)"));
+        assert!(identity.contains(
+            r#"$Interfaces = "Registry::HKEY_LOCAL_MACHINE\$Target\Services\Tcpip\Parameters\Interfaces""#
+        ));
+        assert!(identity.contains(r#"MatchingDeviceId -notmatch '^(PCI|VMBUS|USB)\\') "#));
+        assert!(identity.contains("if ($Inherited -contains $CandidateGuid) { continue }"));
+        assert!(identity.contains("if ($Routed.Count -eq 1) {"));
+        assert!(identity.contains("$First = @($Candidates | Sort-Object Slot)[0]"));
+        assert!(identity.contains("the first installed adapter slot"));
+        assert!(identity.contains("if ($InheritedIndex -gt 0)"));
+        assert!(identity.contains(
+            "while ($NetLuidIndex -le 0xffffff -and $UsedIndices -contains $NetLuidIndex)"
+        ));
+        assert!(identity.contains("Set-ItemProperty $TargetClassPath NetCfgInstanceId $NicGuid"));
+        assert!(identity.contains(
+            r#"if ($CopyInterface) { $Copies += @(@($Interface, $Interface), @($Connection, $Connection)) }"#
+        ));
+        assert!(identity.contains(
+            r#"if ($CopyInterface) { Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface\Kernel" NetLuidIndex $NetLuidIndex }"#
+        ));
         assert_eq!(identity.matches("NetLuidIndex $NetLuidIndex").count(), 2);
-        assert!(identity.contains("@=hex(ffff0009):$LuidBytes"));
+        assert!(identity.contains(
+            r#"$Copies = @(@($Class, "Control\Class\$TargetDriver"), @($Device, $Device))"#
+        ));
+        assert!(identity.contains(
+            r#"$InheritedKernel = "Registry::HKEY_LOCAL_MACHINE\$Target\Control\NetworkSetup2\Interfaces\$NicGuid\Kernel""#
+        ));
+        assert!(!identity.contains("@=hex(ffff0009):$LuidBytes"));
         assert!(!identity.contains("DhcpIPAddress"));
         let call = script
             .find("Install-BootNicIdentity ($WindowsRoot")
@@ -696,13 +743,7 @@ mod tests {
             "Services\\MSiSCSI",
             "-Name InitiatorName -Value $InitiatorIqn",
             "function Enable-IscsiInitiator",
-            "function Start-WinPeService",
-            "Stop-Service -Name eventlog -Force",
-            "Remove-Item -Path $MiniNT -Force",
-            "New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\MiniNT' -Force",
-            "Start-WinPeService 'eventlog'",
-            "Start-WinPeService 'MSiSCSI'",
-            "The MSiSCSI service stopped after start",
+            "The WinPE iSCSI initiator service ended",
             "@('QAddTargetPortal', $Portal)",
             "@('QAddTarget', $Target, $Portal)",
             "@('QLoginTarget', $Target, $ChapUser, $ChapSecret)",
@@ -727,6 +768,37 @@ mod tests {
             .unwrap();
         assert!(adapter < login);
         assert!(login < session);
+    }
+
+    #[test]
+    fn winpe_probes_the_iscsi_port_driver_as_a_kernel_driver() {
+        let script = include_str!("installer/install.ps1");
+        let enable = script
+            .split_once("function Enable-IscsiInitiator")
+            .unwrap()
+            .1
+            .split_once("function Get-TargetSessions")
+            .unwrap()
+            .0;
+        // Win32_Service lists only Win32 services; msiscsi.sys is a kernel
+        // driver, so probing it there reports it missing and the initiator
+        // service then exits with an open error. The port driver probe must
+        // therefore use Win32_SystemDriver and must run before the initiator
+        // is started.
+        assert!(enable.contains("Get-CimInstance Win32_SystemDriver -Filter $PortFilter"));
+        assert!(enable.contains("$PortFilter = \"Name='iScsiPrt'\""));
+        assert!(enable.contains("-MethodName StartService"));
+        assert!(
+            enable.find("Win32_SystemDriver").unwrap()
+                < enable
+                    .find("Invoke-CimMethod -InputObject $Service -MethodName StartService")
+                    .unwrap(),
+            "the port driver must be loaded before the initiator service starts"
+        );
+        assert!(
+            !enable.contains("$Port = Get-CimInstance Win32_Service"),
+            "a kernel driver cannot be probed through Win32_Service"
+        );
     }
 
     #[test]

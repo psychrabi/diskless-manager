@@ -196,6 +196,20 @@ impl InstallationRepository {
         tx.commit().await?;
         Ok(())
     }
+    /// Remove a client's finished session records. Sessions an installer still
+    /// owns are never deleted: their storage reservation and recovery record
+    /// outlive the history until cleanup completes. Storage itself is released
+    /// by the recovery actions, not here.
+    pub async fn clear_history(&self, client_id: &str) -> Result<u64> {
+        let deleted = sqlx::query(
+            "DELETE FROM installation_sessions WHERE client_id=? AND state NOT IN ('preparing','waiting','installing','adapting','saving','verifying','manual')",
+        )
+        .bind(client_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(deleted)
+    }
     pub async fn events(&self, id: &str) -> Result<Vec<InstallationEvent>> {
         Ok(sqlx::query_as("SELECT sequence,state,progress,message,actor,created_at FROM installation_events WHERE session_id=? ORDER BY sequence DESC LIMIT 200").bind(id).fetch_all(&self.pool).await?)
     }
@@ -739,6 +753,49 @@ mod tests {
             .unwrap();
         assert!(r.get(&s.id).await.unwrap().is_none());
         assert!(r.events(&s.id).await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn clearing_history_keeps_sessions_an_installer_still_owns() {
+        let repo = database().await;
+        for (id, client, state, closed) in [
+            ("done-a", "client-a", "completed", Some("now")),
+            ("live-a", "client-a", "installing", None),
+            ("failed-b", "client-b", "failed", None),
+        ] {
+            sqlx::query("INSERT INTO installation_sessions (id,client_id,kind,recipe,media_id,source_ip,firmware,state,progress,closed_at,created_at,updated_at) VALUES (?,?,'factory','windows','media-a','192.0.2.10','uefi',?,20,?,'now','now')")
+                .bind(id)
+                .bind(client)
+                .bind(state)
+                .bind(closed)
+                .execute(&repo.pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,created_at) VALUES (?,?,20,'event','now')")
+                .bind(id)
+                .bind(state)
+                .execute(&repo.pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(repo.clear_history("client-a").await.unwrap(), 1);
+
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM installation_sessions ORDER BY id")
+                .fetch_all(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            remaining,
+            vec!["failed-b".to_string(), "live-a".to_string()]
+        );
+        let cleared_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM installation_events WHERE session_id='done-a'",
+        )
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
+        assert_eq!(cleared_events, 0, "cleared sessions must not leave events");
     }
     #[test]
     fn management_serialization_omits_boot_credentials_and_linux_password_hash() {

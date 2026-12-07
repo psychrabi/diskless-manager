@@ -1051,6 +1051,28 @@ impl InstallationService {
         );
         Ok(())
     }
+    /// Resolve the console against the current client and the boot session's address.
+    pub async fn winpe_console(&self, id: &str) -> Result<(IpAddr, String)> {
+        let session = self
+            .repository
+            .get(id)
+            .await?
+            .context("Installation session missing")?;
+        ensure!(
+            winpe_console_active(&session),
+            "WinPE console is unavailable"
+        );
+        let client = self.client(&session.client_id).await?;
+        let ip = session.source_ip.parse()?;
+        ensure!(
+            client.enabled
+                && client.ip.to_string() == session.source_ip
+                && client.pxe_mode.as_str() == session.firmware,
+            "Installer client identity changed"
+        );
+        Ok((ip, installation::winpe_console_password(&session.token)))
+    }
+
     /// Scope checks precede opening any file, rendering credentials, or accepting progress.
     pub async fn authorize(
         &self,
@@ -1321,6 +1343,12 @@ impl InstallationService {
                 "Normal boot verification target is ready",
             )
             .await
+    }
+    /// Drop this client's finished session history. A session the installer
+    /// still owns stays: deleting it would discard the recovery record that
+    /// releases its storage reservation.
+    pub async fn clear_history(&self, client_id: &str) -> Result<u64> {
+        self.repository.clear_history(client_id).await
     }
     pub async fn cancel(&self, id: &str) -> Result<()> {
         let s = self
@@ -1742,6 +1770,37 @@ impl InstallationService {
         Ok(axum::body::Body::from(self.text(&s, &c, asset).await?))
     }
 }
+pub(crate) fn winpe_console_active(session: &InstallationSession) -> bool {
+    session.recipe == "windows"
+        && !session.legacy
+        && session.closed_at.is_none()
+        && matches!(session.state.as_str(), "installing" | "adapting")
+        && chrono::DateTime::parse_from_rfc3339(&session.expires_at)
+            .is_ok_and(|deadline| deadline > Utc::now())
+}
+
+#[cfg(test)]
+#[test]
+fn winpe_console_is_only_available_during_a_current_windows_install() {
+    let mut session = InstallationSession {
+        recipe: "windows".into(),
+        state: "installing".into(),
+        expires_at: (Utc::now() + Duration::hours(1)).to_rfc3339(),
+        ..InstallationSession::default()
+    };
+    assert!(winpe_console_active(&session));
+    session.state = "adapting".into();
+    assert!(winpe_console_active(&session));
+    session.state = "cancelled".into();
+    assert!(!winpe_console_active(&session));
+    session.state = "installing".into();
+    session.recipe = "ubuntu".into();
+    assert!(!winpe_console_active(&session));
+    session.recipe = "windows".into();
+    session.expires_at = (Utc::now() - Duration::hours(1)).to_rfc3339();
+    assert!(!winpe_console_active(&session));
+}
+
 fn safe_word(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 240
