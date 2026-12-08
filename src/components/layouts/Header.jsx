@@ -21,7 +21,7 @@ export default function Header() {
       : "border-border text-muted-foreground";
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-4 sm:px-6 lg:px-8">
+    <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-4 sm:px-7 lg:px-10">
       <div className="flex min-w-0 items-center gap-3">
         <SidebarTrigger className="-ml-1 text-muted-foreground hover:text-foreground" aria-label="Toggle navigation" />
         <Separator orientation="vertical" className="data-vertical:h-4 data-vertical:self-auto" />
@@ -44,7 +44,7 @@ export default function Header() {
       </div>
       <div className="flex items-center gap-2">
         <div
-          className={`hidden items-center gap-1.5 rounded-md border bg-muted/40 px-2 py-1 sm:flex ${statusTone}`}
+          className={`hidden items-center gap-2 rounded-full border px-2.5 py-1 sm:flex ${statusTone}`}
           role="status"
           aria-live="polite"
           title={isConnected ? "Live telemetry connected" : error ? "Telemetry disconnected" : "Connecting to telemetry"}
