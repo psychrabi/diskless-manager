@@ -23,6 +23,7 @@ import {
   Edit,
   History,
   Layers,
+  Maximize2,
   MoreHorizontal,
   PlusCircle,
   Search,
@@ -45,6 +46,7 @@ import CreateSnapshotModal from "./CreateSnapshotModal";
 import ImageHealthDialog from "./ImageHealthDialog";
 import ImageSshModal from "./ImageSshModal";
 import RenameImageModal from "./RenameImageModal";
+import ResizeImageModal from "./ResizeImageModal";
 import { SnapshotsList } from "./SnapshotsList";
 import ImageVersionModal from "./ImageVersionModal";
 import CopyImageModal from "./CopyImageModal";
@@ -70,6 +72,7 @@ export const ImagesList = ({ masters, canManageSsh }) => {
   const [openSnapshotCreateModal, setOpenSnapshotCreateModal] = useState(false);
   const [selectedImage, setSelectedImage] = useState("");
   const [openRenameModal, setOpenRenameModal] = useState(false);
+  const [resizeTarget, setResizeTarget] = useState(null);
   const [recoveryImageName, setRecoveryImageName] = useState(null);
   const [sshImage, setSshImage] = useState(null);
   const [healthImage, setHealthImage] = useState(null);
@@ -279,6 +282,13 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                               Rename image
                             </DropdownMenuItem>
                             <DropdownMenuItem
+                              onClick={() => setResizeTarget(master)}
+                              disabled={master.status !== "ready"}
+                            >
+                              <Maximize2 />
+                              Increase size
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
                               onClick={() => {
                                 setSelectedImage(master);
                                 setOpenCopyModal(true);
@@ -345,6 +355,15 @@ export const ImagesList = ({ masters, canManageSsh }) => {
           openRenameModal={openRenameModal}
           setOpenRenameModal={setOpenRenameModal}
           selectedImage={selectedImage}
+        />
+      )}
+      {resizeTarget && (
+        <ResizeImageModal
+          openResizeModal={Boolean(resizeTarget)}
+          setOpenResizeModal={(open) => {
+            if (!open) setResizeTarget(null);
+          }}
+          selectedImage={resizeTarget}
         />
       )}
       {openCopyModal && (

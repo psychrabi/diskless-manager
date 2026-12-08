@@ -501,12 +501,15 @@ pub async fn resize_image(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(request): Json<ResizeImageRequest>,
-) -> Result<Json<Image>, StatusCode> {
+) -> Result<Json<Image>, ImageApiError> {
     if image_reserved(&state, &id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| image_api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
     {
-        return Err(StatusCode::CONFLICT);
+        return Err(image_api_error(
+            StatusCode::CONFLICT,
+            "Image storage is reserved by an unfinished client installation session",
+        ));
     }
     let service = image_service(&state);
 
@@ -515,9 +518,21 @@ pub async fn resize_image(
         .await
         .map(Json)
         .map_err(|error| {
-            log::error!("Failed to resize image '{}': {}", id, error);
+            let message = format!("{error:#}");
 
-            StatusCode::INTERNAL_SERVER_ERROR
+            log::error!("Failed to resize image '{}': {message}", id);
+
+            let status = if message.contains("cannot shrink")
+                || message.contains("must be greater than zero")
+            {
+                StatusCode::BAD_REQUEST
+            } else if message.contains("Image not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+
+            image_api_error(status, message)
         })
 }
 

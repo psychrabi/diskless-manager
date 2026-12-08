@@ -64,6 +64,13 @@ export async function renameImage(id, newName) {
   });
 }
 
+export async function resizeImage(id, newSizeGb) {
+  return apiRequest(`/api/images/${encodeURIComponent(id)}/resize`, {
+    method: "POST",
+    body: JSON.stringify({ new_size_gb: newSizeGb }),
+  });
+}
+
 export async function createImage(request) {
   return apiRequest("/api/images", {
     method: "POST",
