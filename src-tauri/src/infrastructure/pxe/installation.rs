@@ -802,6 +802,99 @@ mod tests {
     }
 
     #[test]
+    fn installer_never_recreates_the_initiator_service_parameters_key() {
+        let script = include_str!("installer/install.ps1");
+        // New-Item -Force deletes an existing key with all of its values, so it
+        // would drop the ServiceDll registration the image ships and MSiSCSI
+        // would then end with "System error 2" before any iSCSI work happens.
+        let guarded = script
+            .find("if (-not (Test-Path \"$IscsiService\\Parameters\"))")
+            .expect("creating the service parameters key must be guarded");
+        let create = script
+            .find("New-Item -Path \"$IscsiService\\Parameters\" -Force")
+            .expect("the guard creates a missing parameters key");
+        assert!(guarded < create);
+        assert!(
+            create - guarded < 120,
+            "the creation must sit inside the guard"
+        );
+    }
+
+    #[test]
+    fn installer_never_recreates_existing_registry_keys() {
+        let script = include_str!("installer/install.ps1");
+        // New-Item -Force deletes an existing registry key together with its
+        // values, so every key this script creates must be guarded by
+        // Test-Path; an image that persists iSCSI discovery or RADIUS state
+        // would otherwise lose it silently.
+        let mut rest = script;
+        let mut seen = 0;
+        while let Some(index) = rest.find("New-Item -Path") {
+            seen += 1;
+            let guard = rest[..index].rfind("Test-Path");
+            assert!(
+                guard.is_some_and(|guard| index - guard < 120),
+                "registry key creation must be guarded: {}",
+                rest[index..].chars().take(120).collect::<String>()
+            );
+            rest = &rest[index + 1..];
+        }
+        assert!(seen > 0, "the registry key creation probes must remain");
+    }
+
+    #[test]
+    fn installer_retries_the_initiator_after_the_winpe_marker_workaround() {
+        let script = include_str!("installer/install.ps1");
+        let enable = script
+            .split_once("function Enable-IscsiInitiator")
+            .unwrap()
+            .1
+            .split_once("function Get-TargetSessions")
+            .unwrap()
+            .0;
+        // Images that keep the WinPE marker deny the event-log open the service
+        // performs at startup, so the failure needs one retry after the marker
+        // is removed and the event log restarted.
+        assert!(enable.contains("Control\\MiniNT"));
+        assert!(enable.contains("net.exe stop eventlog"));
+        assert!(enable.contains("net.exe start eventlog"));
+        assert!(
+            enable.find("Control\\MiniNT").unwrap()
+                < enable
+                    .rfind("Invoke-CimMethod -InputObject $Service -MethodName StartService")
+                    .unwrap(),
+            "the workaround must run between the two start attempts"
+        );
+    }
+
+    #[test]
+    fn installer_ignores_the_unspecified_initiator_address() {
+        let script = include_str!("installer/install.ps1");
+        // WinPE reports the initiator address as 0.0.0.0 when the login follows
+        // the default route. Keeping it as an address matches no adapter, so a
+        // connected target is then reported as unconnected.
+        let addresses = script
+            .find("Select-Object -ExpandProperty InitiatorAddress -Unique")
+            .unwrap();
+        let unspecified = script
+            .find("$_ -ne '0.0.0.0'")
+            .expect("the unspecified initiator address must be dropped");
+        assert!(addresses < unspecified);
+        assert!(
+            unspecified - addresses < 200,
+            "the unspecified address must be filtered where the address list is built"
+        );
+        // With no usable address the single addressed adapter identifies the
+        // boot NIC, which is the only remaining way to arm the iSCSI boot.
+        let fallback = script
+            .find(
+                "$BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress })",
+            )
+            .unwrap();
+        assert!(unspecified < fallback);
+    }
+
+    #[test]
     fn installer_names_missing_winpe_network_and_unconnected_iscsi_session() {
         let windows = include_str!("installer/install.ps1");
         // WinPE only creates the connection association after the initiator

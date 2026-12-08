@@ -30,9 +30,10 @@ function Invoke-Iscsi([string[]]$Arguments, [string]$Operation) {
     }
 }
 function Enable-IscsiInitiator {
-    # WinPE keeps the initiator demand-start and the service performs the WinPE
-    # event-log workaround itself (DiscpDisableEventlog/DiscpEnableEventlog), so
-    # it must be started without touching the event log or the WinPE marker.
+    # WinPE keeps the initiator demand-start. The plain start is tried first
+    # because a properly built image needs nothing else; an image that keeps the
+    # WinPE marker together with a stale event-log service is retried once after
+    # the workaround its own startnet.cmd ships (see below).
     $Filter = "Name='MSiSCSI'"
     $Service = Get-CimInstance Win32_Service -Filter $Filter -ErrorAction SilentlyContinue
     if (-not $Service) { throw 'This WinPE image lacks the Microsoft iSCSI Initiator service' }
@@ -58,21 +59,37 @@ function Enable-IscsiInitiator {
     $DeviceAfter = $DeviceBefore
     # The initiator service reads its discovery state from the software hive,
     # and a WinPE image carries no iSCSI key at all. Create the empty keys the
-    # service opens at startup so it does not fail on a missing key.
+    # service opens at startup so it does not fail on a missing key. New-Item
+    # -Force would delete an existing key with all of its values, so an image
+    # that already persists discovery targets or RADIUS state keeps them.
     $Iscsi = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\iSCSI'
     foreach ($Key in @($Iscsi, "$Iscsi\Discovery", "$Iscsi\Discovery\Send Targets",
         "$Iscsi\Discovery\Static Targets", "$Iscsi\Discovery\Authentication Cache",
         "$Iscsi\Discovery\Tunnel Address", "$Iscsi\Radius")) {
-        New-Item -Path $Key -Force | Out-Null
+        if (-not (Test-Path $Key)) {
+            New-Item -Path $Key -Force | Out-Null
+        }
     }
-    $Result = Invoke-CimMethod -InputObject $Service -MethodName StartService
-    $Started = Get-Date
-    $Trace = @()
-    do {
-        Start-Sleep -Seconds 2
-        $Now = Get-CimInstance Win32_Service -Filter $Filter
-        $Trace += "$($Now.State)@$([int]((Get-Date) - $Started).TotalSeconds)s"
-    } while ($Now.State -eq 'Start Pending' -and ((Get-Date) - $Started).TotalSeconds -lt 60)
+    $Now = $null
+    for ($Attempt = 1; $Attempt -le 2 -and $Now.State -ne 'Running'; $Attempt++) {
+        if ($Attempt -eq 2) {
+            # The initiator service opens the Windows event log while it starts.
+            # An image that still carries the WinPE marker and has the event log
+            # service already running answers that open with access denied, so
+            # the service exits 5 before it touches iSCSI at all. Remove the
+            # marker and restart the event log, exactly as vendor startnet.cmd
+            # files for such images do, then try the start once more.
+            Remove-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT' -Recurse -Force -ErrorAction SilentlyContinue
+            & net.exe stop eventlog 2>&1 | Out-Null
+            & net.exe start eventlog 2>&1 | Out-Null
+        }
+        $Result = Invoke-CimMethod -InputObject $Service -MethodName StartService
+        $Started = Get-Date
+        do {
+            Start-Sleep -Seconds 2
+            $Now = Get-CimInstance Win32_Service -Filter $Filter
+        } while ($Now.State -eq 'Start Pending' -and ((Get-Date) - $Started).TotalSeconds -lt 60)
+    }
     if ($Now.State -ne 'Running') {
         $DeviceAfter = @(Get-CimInstance Win32_PnPEntity -Filter $RootDevice -ErrorAction SilentlyContinue).Count
         $Scm = @(Get-WinEvent -LogName 'System' -MaxEvents 60 -ErrorAction SilentlyContinue |
@@ -116,7 +133,12 @@ function Connect-Target([string]$Target, [string]$Portal) {
     if (-not (Test-Path $IscsiService)) {
         throw 'Dedicated WinPE lacks the iSCSI Initiator service (WinPE-iSCSI optional component)'
     }
-    New-Item -Path "$IscsiService\Parameters" -Force | Out-Null
+    # New-Item -Force deletes an existing key together with its values, which
+    # would drop the ServiceDll registration the image ships; the service then
+    # fails to start with "System error 2". Only create a missing key.
+    if (-not (Test-Path "$IscsiService\Parameters")) {
+        New-Item -Path "$IscsiService\Parameters" -Force | Out-Null
+    }
     Set-ItemProperty -Path "$IscsiService\Parameters" -Name InitiatorName -Value $InitiatorIqn
     if ((Get-Service -Name 'MSiSCSI' -ErrorAction SilentlyContinue).Status -ne 'Running') {
         Enable-IscsiInitiator
@@ -395,7 +417,12 @@ try {
     } catch {
         $BootConnections = @()
     }
-    $InitiatorAddresses = @($BootConnections | Select-Object -ExpandProperty InitiatorAddress -Unique)
+    # A login that follows the default route reports the unspecified address
+    # 0.0.0.0 instead of the boot NIC address. Treating that as an address
+    # matches no adapter and drops the installer into the unconnected-session
+    # failure even though the target is logged in and connected.
+    $InitiatorAddresses = @($BootConnections | Select-Object -ExpandProperty InitiatorAddress -Unique |
+        Where-Object { $_ -and $_ -ne '0.0.0.0' -and $_ -ne '::' })
     if ($InitiatorAddresses.Count -gt 1) { throw 'Expected one iSCSI boot NIC address' }
     if ($InitiatorAddresses.Count -eq 1) {
         $BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress -contains $InitiatorAddresses[0] })

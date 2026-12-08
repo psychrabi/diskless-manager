@@ -22,6 +22,17 @@ The session iPXE script uses wimboot to inject `startnet.cmd` and the scoped ins
 
 No generated ADK files or Windows binaries are distributed. Test on an isolated UEFI machine before production use.
 
+## iSCSI initiator startup requirements
+
+WinPE keeps the Microsoft iSCSI Initiator service (`MSiSCSI`) demand-start and never loads `msiscsi.sys` on its own, so the installer starts both: it starts the `iScsiPrt` kernel driver through `Win32_SystemDriver` (a `Win32_Service` probe cannot see a kernel driver and leaves it unloaded), then starts the service. Two image conditions still decide whether that start succeeds:
+
+- **WinPE marker and event log.** While `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` exists, an EventLog service that is already running denies the event-log open the initiator performs during startup, and the service stops with exit code 5 before it touches iSCSI. Images built for this path commonly ship a `startnet.cmd` that removes the marker, restarts the event log (`net stop eventlog`, `net start eventlog`) and then runs `net start msiscsi`. Session boot replaces the image's own `startnet.cmd`, so that workaround never runs on its own in this flow: the installer repeats it on its second start attempt (remove the marker, restart the event log, start the service again). Pre-removing the marker while building the image is safe and lets the first attempt succeed.
+- **Service parameters key.** A build step that recreates `HKLM\SYSTEM\CurrentControlSet\Services\MSiSCSI\Parameters` deletes the image's `ServiceDll = %systemroot%\system32\iscsiexe.dll` and `ServiceDllUnloadOnStop` values, because `New-Item -Force` removes an existing key with all of its values; the start then fails with `System error 2`. The installer only creates that key when it is missing, never rewrites its values, and image builds must not delete it either.
+
+The ADK image has no `HKLM\SYSTEM\CurrentControlSet\Enum\ROOT\ISCSIPRT` key, and it does not need one: the `ROOT\ISCSIPRT` port device appears when `msiscsi.sys` loads, which is why the installer loads the driver before starting the service. Patching that key into the WIM by hand does not make the service start — a retained WinPE marker with a running event log, or a dropped `ServiceDll`, still stops it — so leave the offline software hive as the ADK built it and let the installer load the driver.
+
+When the start still fails, the installer's `failed` event names the service state and exit code, the `ROOT\ISCSIPRT` device count before and after, the `iScsiPrt` driver state, the `Enum\Root` contents, the `CurrentVersion\iSCSI` keys, and whether `\\.\ISCSIPRT` exists, so the session event identifies which of the conditions above was not met.
+
 ## Optional browser console
 
 Before committing the installer WIM, place the amd64 UltraVNC standalone `winvnc.exe` and its matching runtime files in `Windows\System32\diskless-ultravnc` inside the mounted image. Use a build that runs as an application in WinPE and supports classic VNC authentication. The installer writes `ultravnc.ini` in that directory at boot and starts UltraVNC in the WinPE desktop session. Keep the directory free of preconfigured credentials.
