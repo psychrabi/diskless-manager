@@ -31,16 +31,35 @@ if ($service) {
     Write-Host "Marked the DisklessManagerReporter service for deletion."
 }
 
+$agentService = Get-Service -Name DisklessManagerAgent -ErrorAction SilentlyContinue
+if ($agentService) {
+    try { Stop-Service -Name DisklessManagerAgent -Force -ErrorAction SilentlyContinue } catch { }
+    & sc.exe delete DisklessManagerAgent | Out-Null
+    Write-Host "Marked the DisklessManagerAgent service for deletion."
+}
+
 $eventSourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\DisklessManagerReporter"
 if (Test-Path -LiteralPath $eventSourceKey) {
     Remove-Item -LiteralPath $eventSourceKey -Recurse
     Write-Host "Removed the DisklessManagerReporter event-log source."
 }
 
+$agentEventSourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\DisklessManagerAgent"
+if (Test-Path -LiteralPath $agentEventSourceKey) {
+    Remove-Item -LiteralPath $agentEventSourceKey -Recurse
+    Write-Host "Removed the DisklessManagerAgent event-log source."
+}
+
 $destination = Join-Path $InstallDirectory "diskless-windows-servicer.exe"
 if (Test-Path -LiteralPath $destination) {
     Remove-Item -LiteralPath $destination -Force
     Write-Host "Removed $destination"
+}
+
+$guiDestination = Join-Path $InstallDirectory "diskless-windows-servicer-gui.exe"
+if (Test-Path -LiteralPath $guiDestination) {
+    Remove-Item -LiteralPath $guiDestination -Force
+    Write-Host "Removed $guiDestination"
 }
 
 if (Test-Path -LiteralPath $DataDirectory) {

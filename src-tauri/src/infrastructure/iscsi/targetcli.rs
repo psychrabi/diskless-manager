@@ -316,14 +316,12 @@ impl TargetCliProvisioner {
             .with_context(|| format!("failed to remove iSCSI target '{target_iqn}'"))
     }
 
-    fn configure_tpg(&self, spec: &IscsiTargetSpec, attached_luns: &str) -> Result<()> {
+    fn configure_tpg(&self, spec: &IscsiTargetSpec) -> Result<()> {
         let tpg = Self::tpg_path(&spec.target_iqn);
-        let protect_dynamic_acls = spec
-            .luns
-            .iter()
-            .any(|lun| lun.backing == IscsiLunBacking::File)
-            || attached_luns.lines().any(|line| line.contains("[fileio/"));
-
+        // demo_mode_write_protect makes every LUN in the TPG read-only, so it
+        // must stay off for any target that carries a writable block LUN. File
+        // LUNs are protected individually through their per-ACL write_protect
+        // bit, which ensure_fileio_acl_mappings_readonly sets.
         let mut attributes = vec![
             "targetcli",
             tpg.as_str(),
@@ -331,11 +329,7 @@ impl TargetCliProvisioner {
             "attribute",
             "generate_node_acls=1",
             "cache_dynamic_acls=1",
-            if protect_dynamic_acls {
-                "demo_mode_write_protect=1"
-            } else {
-                "demo_mode_write_protect=0"
-            },
+            "demo_mode_write_protect=0",
         ];
         if spec.chap.is_none() {
             attributes.push("authentication=0");
@@ -828,8 +822,7 @@ impl IscsiProvisioner for TargetCliProvisioner {
                 created.target_created = true;
             }
 
-            let output = self.output(["targetcli", &Self::lun_path(&spec.target_iqn), "ls"])?;
-            self.configure_tpg(spec, &output)?;
+            self.configure_tpg(spec)?;
 
             // Specs have unique backstores/LUNs and mutations are serialized, so
             // each inventory is needed only once for this transaction.
@@ -861,6 +854,7 @@ impl IscsiProvisioner for TargetCliProvisioner {
                 }
             }
 
+            let output = self.output(["targetcli", &Self::lun_path(&spec.target_iqn), "ls"])?;
             let luns = parse_luns(&output);
             for lun in &spec.luns {
                 let existing_backstore = luns
@@ -1416,7 +1410,7 @@ exit 0
                     commands.contains("/backstores/fileio create installer "),
                     "{commands}"
                 );
-                assert!(commands.contains("demo_mode_write_protect=1"), "{commands}");
+                assert!(commands.contains("demo_mode_write_protect=0"), "{commands}");
                 assert!(
                     commands.contains(&format!(
                         "installer {} 8",
@@ -1440,7 +1434,7 @@ exit 0
                 );
                 let commands =
                     fs::read_to_string(std::env::var("DISKLESS_COMMAND_LOG").unwrap()).unwrap();
-                assert!(commands.contains("demo_mode_write_protect=1"), "{commands}");
+                assert!(commands.contains("demo_mode_write_protect=0"), "{commands}");
             } else if scenario == "mismatch" || scenario == "failure" {
                 let error = format!("{:#}", result.unwrap_err());
                 assert!(

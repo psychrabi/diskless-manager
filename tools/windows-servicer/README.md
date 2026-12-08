@@ -2,13 +2,17 @@
 
 A Windows 10/11 client for installing signed Ethernet driver packages and
 preparing a reference Windows installation for PXE/iPXE boot over iSCSI.
-The same executable still provides the server's SSH servicing protocol.
+The build produces `diskless-windows-servicer.exe` (server SSH servicing,
+service host, and WinPE entry points) and `diskless-windows-servicer-gui.exe`
+(the operator window). The console executable also opens the GUI when run with
+no arguments.
 
 ## Prepare a reference PC
 
-1. Run `diskless-windows-servicer.exe` on the Windows reference PC. Use
-   **Restart elevated**, or right-click the executable and choose **Run as
-   administrator**. A server connection is not required for local preparation.
+1. Run `diskless-windows-servicer-gui.exe` (or `diskless-windows-servicer.exe`
+   with no arguments) on the Windows reference PC. Use **Restart elevated**, or
+   right-click the executable and choose **Run as administrator**. A server
+   connection is not required for local preparation.
 2. Extract the NIC vendor's signed driver package into a directory, enter it
    in **Driver directory**, and click **Install local NIC drivers**. Only
    network-class INFs are installed; Windows PnP performs signature checks.
@@ -69,6 +73,35 @@ Set `apply = $true` to perform the previewed operation. The client re-discovers
 the adapter and rebuilds the plan before applying; it never accepts arbitrary
 registry changes from the CLI. Omitting `apply` means preview.
 
+## Persistent agent service
+
+`service install` registers `DisklessManagerAgent` as a delayed automatic
+LocalSystem service. The service uploads one client report at service start and
+then every `report_interval_minutes` (default 360). This is separate from the
+one-shot `DisklessManagerReporter` service that prepared images register.
+
+```powershell
+.\diskless-windows-servicer.exe service install --interval-minutes 360
+.\diskless-windows-servicer.exe service start
+.\diskless-windows-servicer.exe service status
+.\diskless-windows-servicer.exe service stop
+.\diskless-windows-servicer.exe service uninstall
+```
+
+Install and control the service from an elevated session. Run
+`install-client.ps1` first so the client report configuration exists;
+`service install` validates it before registering anything. The service reads
+`%ProgramData%\Diskless Manager\service.json`; re-running `service install`
+preserves values that the flags do not override. Set
+`report_interval_minutes` to `0` for a single report at service start, and
+`--no-report-on-start` to report only on the interval. Status and the last
+report result are written to `service-status.json` beside the configuration;
+report details go to `logs\client.log` and the Application event log.
+
+Service mode refuses `installation_verification = true`, because that report
+path can shut the machine down. Keep verification on the one-shot
+`report-client` path.
+
 ## Build and checks
 
 ```powershell
@@ -77,9 +110,13 @@ cargo test --locked --manifest-path tools\windows-servicer\Cargo.toml
 cargo clippy --locked --manifest-path tools\windows-servicer\Cargo.toml --all-targets --all-features -- -D warnings
 ```
 
-The release executable is `tools\windows-servicer\target\release\diskless-windows-servicer.exe`.
-It can run directly. `install-client.ps1` also installs it and configures
-optional reporting to Diskless Manager; see [reporter procedures](client-report/TESTING.md).
+The release executables are
+`tools\windows-servicer\target\release\diskless-windows-servicer.exe` and
+`tools\windows-servicer\target\release\diskless-windows-servicer-gui.exe`.
+The console executable can run directly; the GUI executable opens the worker
+window without exposing the CLI. `install-client.ps1` installs the console
+executable and configures optional reporting to Diskless Manager; see
+[reporter procedures](client-report/TESTING.md).
 The registry planning tests use fake inventories. They do not modify the host.
 Real driver installation, registry rollback, GUI behavior, and LAN boot require
 the disposable Windows hardware procedure.

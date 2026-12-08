@@ -479,9 +479,8 @@ mod tests {
         assert!(adapt.contains("Add-PartitionAccessPath @Mount"));
         // A freshly provisioned draft has no partition table, and Clear-Disk
         // fails on an uninitialized disk in WinPE.
-        assert!(fresh.contains(
-            "if ((Get-Disk -Number $Disk.Number).PartitionStyle -ne 'RAW') {\n        $Disk | Clear-Disk -RemoveData -RemoveOEM -Confirm:$false\n    }"
-        ));
+        assert!(fresh.contains("'clean'"));
+        assert!(fresh.contains("'convert gpt'"));
         assert!(fresh.contains("/Apply-Image"));
         assert!(fresh.contains("bcdboot.exe"));
         let gate = script
@@ -705,10 +704,10 @@ mod tests {
             "$_.BusType -eq 'iSCSI'",
             "$Firmware -ne 2",
         ] {
-            assert!(windows.find(check).unwrap() < windows.find("Clear-Disk").unwrap());
+            assert!(windows.find(check).unwrap() < windows.find("diskpart.exe").unwrap());
         }
         assert!(
-            windows.find("-Method Head").unwrap() < windows.find("Clear-Disk").unwrap(),
+            windows.find("-Method Head").unwrap() < windows.find("diskpart.exe").unwrap(),
             "the image source is checked before the target is repartitioned"
         );
         assert!(
@@ -908,6 +907,6 @@ mod tests {
             .find("The assigned iSCSI target has no connected session")
             .unwrap();
         assert!(windows.find("Get-IscsiConnection -IscsiSession").unwrap() < unconnected);
-        assert!(unconnected < windows.find("Clear-Disk").unwrap());
+        assert!(unconnected < windows.find("diskpart.exe").unwrap());
     }
 }

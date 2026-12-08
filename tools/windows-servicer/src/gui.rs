@@ -37,6 +37,10 @@ enum Operation {
     Restart,
     RestartElevated,
     Capabilities,
+    ServiceRefresh,
+    ServiceStart,
+    ServiceStop,
+    ServiceRestart,
 }
 
 /// What a finished background operation reports to the UI.
@@ -46,6 +50,9 @@ struct OperationOutcome {
     /// A freshly installed driver needs a reboot before it takes effect.
     reboot_required: bool,
     adapters: Option<Vec<BootAdapter>>,
+    /// Fresh service state queried from the service control manager, when the
+    /// operation touched the persistent agent service.
+    service_status: Option<crate::service_config::AgentServiceStatus>,
 }
 
 /// SHA-256 of the running executable, so an operator can compare it with the
@@ -66,12 +73,14 @@ impl OperationOutcome {
             message: message.into(),
             reboot_required: false,
             adapters: None,
+            service_status: None,
         }
     }
 }
 
 #[derive(Default)]
 struct WorkerApp {
+    service_status: Option<crate::service_config::AgentServiceStatus>,
     adapters: Vec<BootAdapter>,
     selected_adapter: String,
     confirm_preparation: bool,
@@ -195,6 +204,7 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
             message: format!("Found {} wired PCI adapter(s). Select the NIC used for LAN boot.", adapters.len()),
             reboot_required: false,
             adapters: Some(adapters),
+            service_status: None,
         }),
         Operation::PrepareBoot(ref request) => crate::windows_local_boot::prepare(request).map(|result| {
             let mut message = if result.applied {
@@ -204,7 +214,12 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
                 message.push_str(&format!("{}\\{} = {:?}\n", change.key, change.name, change.value));
             }
             for warning in &result.plan.warnings { message.push_str(&format!("\n{warning}")); }
-            OperationOutcome { message, reboot_required: result.reboot_required, adapters: None }
+            OperationOutcome {
+                message,
+                reboot_required: result.reboot_required,
+                adapters: None,
+                service_status: None,
+            }
         }),
         Operation::Report => crate::windows_client_report::run_report_client(config_path)
             .map(|()| OperationOutcome::info("Client report uploaded successfully.")),
@@ -231,6 +246,7 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
                     message: format!("{message}\n{per_package}"),
                     reboot_required: summary.reboot_required(),
                     adapters: None,
+                    service_status: None,
                 }
             })
         }
@@ -255,6 +271,48 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
             serde_json::to_string_pretty(&crate::capabilities())
                 .unwrap_or_else(|_| "{}".to_string()),
         )),
+        Operation::ServiceRefresh => {
+            let path = std::path::Path::new(crate::service_config::DEFAULT_SERVICE_CONFIG);
+            crate::windows_agent_service::status(path).map(|status| OperationOutcome {
+                message: format!("Service state: {}", status.state),
+                reboot_required: false,
+                adapters: None,
+                service_status: Some(status),
+            })
+        }
+        Operation::ServiceStart => (|| {
+            crate::windows_agent_service::start()?;
+            let path = std::path::Path::new(crate::service_config::DEFAULT_SERVICE_CONFIG);
+            let status = crate::windows_agent_service::status(path)?;
+            Ok(OperationOutcome {
+                message: "The DisklessManagerAgent service is running.".to_string(),
+                reboot_required: false,
+                adapters: None,
+                service_status: Some(status),
+            })
+        })(),
+        Operation::ServiceStop => (|| {
+            crate::windows_agent_service::stop()?;
+            let path = std::path::Path::new(crate::service_config::DEFAULT_SERVICE_CONFIG);
+            let status = crate::windows_agent_service::status(path)?;
+            Ok(OperationOutcome {
+                message: "The DisklessManagerAgent service is stopped.".to_string(),
+                reboot_required: false,
+                adapters: None,
+                service_status: Some(status),
+            })
+        })(),
+        Operation::ServiceRestart => (|| {
+            crate::windows_agent_service::restart()?;
+            let path = std::path::Path::new(crate::service_config::DEFAULT_SERVICE_CONFIG);
+            let status = crate::windows_agent_service::status(path)?;
+            Ok(OperationOutcome {
+                message: "The DisklessManagerAgent service restarted.".to_string(),
+                reboot_required: false,
+                adapters: None,
+                service_status: Some(status),
+            })
+        })(),
     };
     match result {
         Ok(outcome) => outcome,
@@ -282,7 +340,11 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
                 | Operation::RestartElevated
                 | Operation::Capabilities
                 | Operation::ListBootNics
-                | Operation::PrepareBoot(_) => {}
+                | Operation::PrepareBoot(_)
+                | Operation::ServiceRefresh
+                | Operation::ServiceStart
+                | Operation::ServiceStop
+                | Operation::ServiceRestart => {}
             }
             OperationOutcome::info(message)
         }
@@ -297,6 +359,9 @@ impl eframe::App for WorkerApp {
                     self.adapters = adapters;
                     self.selected_adapter.clear();
                     self.confirm_preparation = false;
+                }
+                if let Some(status) = outcome.service_status {
+                    self.service_status = Some(status);
                 }
                 self.status = outcome.message;
                 self.busy = false;
@@ -449,6 +514,60 @@ impl eframe::App for WorkerApp {
                 });
             });
             ui.small("Install NIC drivers first. Preparation saves original registry values and requires a restart. Capture/import the image on the server after a full shutdown.");
+            ui.separator();
+            ui.heading("Persistent agent service");
+            ui.label("Install and uninstall the agent from an elevated command line: diskless-windows-servicer.exe service install/uninstall.");
+            let service_state = self
+                .service_status
+                .as_ref()
+                .map(|status| status.state.clone())
+                .unwrap_or_else(|| "not queried".to_string());
+            ui.label(format!("State: {service_state}"));
+            if let Some(status) = &self.service_status {
+                ui.label(format!("PID: {}", status.pid));
+                if let Some(time) = &status.last_report_utc {
+                    ui.label(format!(
+                        "Last report: {} ({})",
+                        time,
+                        status
+                            .last_report_ok
+                            .map(|ok| if ok { "ok" } else { "failed" })
+                            .unwrap_or("unknown")
+                    ));
+                }
+                if let Some(error) = &status.last_error {
+                    ui.label(format!("Last error: {error}"));
+                }
+                if let Some(next) = &status.next_report_utc {
+                    ui.label(format!("Next report: {next}"));
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Refresh service status"))
+                    .clicked()
+                {
+                    self.start(Operation::ServiceRefresh);
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Start service"))
+                    .clicked()
+                {
+                    self.start(Operation::ServiceStart);
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Stop service"))
+                    .clicked()
+                {
+                    self.start(Operation::ServiceStop);
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Restart service"))
+                    .clicked()
+                {
+                    self.start(Operation::ServiceRestart);
+                }
+            });
             ui.separator();
             ui.label("Status");
             egui::ScrollArea::vertical()

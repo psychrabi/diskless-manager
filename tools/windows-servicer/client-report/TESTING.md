@@ -176,6 +176,31 @@ source. `install-client.ps1` registers that source so the events render their
 message text; without registration the events still appear with the raw text
 in the event detail view.
 
+## Persistent agent service (opt-in)
+
+`install-client.ps1 -InstallService` registers `DisklessManagerAgent` as a
+delayed automatic LocalSystem service. The service uploads one client report
+at service start and then every `report_interval_minutes` (default 360);
+`report_interval_minutes` of `0` disables periodic reports after the start
+report, and `--no-report-on-start` reports only on the interval. This is
+separate from the one-shot `DisklessManagerReporter` service that prepared
+images register, and the agent is not installed into prepared images.
+
+```powershell
+.\install-client.ps1 -ServerUrl http://<server>:8080 -ClientId <client-id> -InstallService
+.\diskless-windows-servicer.exe service start
+.\diskless-windows-servicer.exe service status
+.\diskless-windows-servicer.exe service stop
+.\diskless-windows-servicer.exe service uninstall
+```
+
+Status and the last report result are written to `service-status.json` beside
+`service.json`; report details go to `logs\client.log` and the Application
+event log under the `DisklessManagerAgent` source. Service mode refuses
+`installation_verification = true`; keep verification on the one-shot
+`report-client` path. `uninstall-client.ps1` stops and deletes both services,
+removes both executables, and removes both event-log sources.
+
 ## Notes
 
 - The per-client config holds only the server URL and client ID. No shared

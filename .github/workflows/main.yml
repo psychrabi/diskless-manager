@@ -170,6 +170,7 @@ jobs:
           $bundle = 'tools/windows-servicer/target/client-bundle'
           New-Item -ItemType Directory -Force -Path $bundle | Out-Null
           Copy-Item tools/windows-servicer/target/release/diskless-windows-servicer.exe $bundle
+          Copy-Item tools/windows-servicer/target/release/diskless-windows-servicer-gui.exe $bundle
           Copy-Item tools/windows-servicer/install-client.ps1, tools/windows-servicer/uninstall-client.ps1, tools/windows-servicer/README.md, tools/windows-servicer/REA-NOTES.md $bundle
           New-Item -ItemType Directory -Force -Path "$bundle/client-report" | Out-Null
           Copy-Item tools/windows-servicer/client-report/TESTING.md "$bundle/client-report"

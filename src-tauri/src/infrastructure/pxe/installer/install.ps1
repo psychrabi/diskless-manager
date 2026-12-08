@@ -499,19 +499,27 @@ try {
     if ($Again.Count -ne 1 -or $Again[0].IsBoot -or $Again[0].IsSystem) { throw 'Target identity changed before partition' }
     $Disk | Set-Disk -IsOffline $false
     $Disk | Set-Disk -IsReadOnly $false
-    # A freshly provisioned draft arrives without a partition table, and
-    # Clear-Disk fails on an uninitialized disk.
-    if ((Get-Disk -Number $Disk.Number).PartitionStyle -ne 'RAW') {
-        $Disk | Clear-Disk -RemoveData -RemoveOEM -Confirm:$false
-    }
-    $Disk | Initialize-Disk -PartitionStyle GPT
-    $Esp = New-Partition -DiskNumber $Disk.Number -Size 260MB -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -AssignDriveLetter
-    $Esp | Format-Volume -FileSystem FAT32 -Confirm:$false | Out-Null
-    New-Partition -DiskNumber $Disk.Number -Size 16MB -GptType '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' | Out-Null
-    $Windows = New-Partition -DiskNumber $Disk.Number -UseMaximumSize -AssignDriveLetter
-    $Windows | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null
+    # PowerShell StorageWMI's New-Partition fails with "Object Not Found."
+    # (StorageWMI 8) on iSCSI-backed disks in WinPE, so partitioning is done
+    # with diskpart, which drives the same storage stack reliably.
+    $DpScript = @(
+        "select disk $($Disk.Number)",
+        'clean',
+        'convert gpt',
+        'create partition efi size=260',
+        'format fs=fat32 quick',
+        'assign letter=E',
+        'create partition msr size=16',
+        'create partition primary',
+        'format fs=ntfs quick',
+        'assign letter=W'
+    ) -join "`r`n"
+    Set-Content -LiteralPath 'X:\diskpart.txt' -Value $DpScript -Encoding Ascii
+    Run 'diskpart.exe' @('/s', 'X:\diskpart.txt')
+    $EspDrive = 'E'
+    $WindowsDrive = 'W'
     Report 'installing' 35 'Assigned target partitioned; downloading and applying Windows image index 1'
-    $WindowsRoot = "$($Windows.DriveLetter):\"
+    $WindowsRoot = "${WindowsDrive}:\"
     $ImagePath = Join-Path $WindowsRoot 'install.wim'
     $Scratch = Join-Path $WindowsRoot 'dism-scratch'
     New-Item -ItemType Directory -Path $Scratch -Force | Out-Null
@@ -535,7 +543,7 @@ try {
             Set-ItemProperty $Key Start 0
         }
     } finally { [GC]::Collect(); Run 'reg.exe' @('unload','HKLM\DM_INSTALL_SYSTEM') }
-    Run 'bcdboot.exe' @("${WindowsRoot}Windows",'/s',"$($Esp.DriveLetter):",'/f','UEFI')
+    Run 'bcdboot.exe' @("${WindowsRoot}Windows",'/s',"${EspDrive}:",'/f','UEFI')
     }
     Report 'adapting' 78 'Arming the installed Windows volume for firmware iBFT boot and normal-boot verification'
     $Manifest = Invoke-RestMethod -Uri "$Base/adaptation" -Method Post -ContentType 'application/json' -Body (@{ boot_nic_ids = $NicIds; boot_nic_mac = $NicMac } | ConvertTo-Json -Compress)

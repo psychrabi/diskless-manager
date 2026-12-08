@@ -32,6 +32,7 @@ if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
 }
 
 $destination = Join-Path $InstallDirectory "diskless-windows-servicer.exe"
+$guiDestination = Join-Path $InstallDirectory "diskless-windows-servicer-gui.exe"
 $stagingDirectory = Join-Path $env:ProgramData "Diskless Manager\staging"
 
 New-Item -ItemType Directory -Force -Path $InstallDirectory | Out-Null
@@ -41,6 +42,12 @@ $sourceFull = [IO.Path]::GetFullPath($BinaryPath)
 $destinationFull = [IO.Path]::GetFullPath($destination)
 if (-not $sourceFull.Equals($destinationFull, [StringComparison]::OrdinalIgnoreCase)) {
     Copy-Item -LiteralPath $BinaryPath -Destination $destination -Force
+}
+
+# Copy the operator GUI executable when it is shipped beside the console one.
+$guiSource = Join-Path (Split-Path -Parent $BinaryPath) "diskless-windows-servicer-gui.exe"
+if (Test-Path -LiteralPath $guiSource -PathType Leaf) {
+    Copy-Item -LiteralPath $guiSource -Destination $guiDestination -Force
 }
 
 if ($ConfigureOpenSsh) {

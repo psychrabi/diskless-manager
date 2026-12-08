@@ -6,7 +6,8 @@ param(
     [string]$ClientId,
     [string]$InstallDirectory = (Join-Path $env:ProgramFiles "Diskless Manager"),
     [string]$DataDirectory = (Join-Path $env:ProgramData "Diskless Manager"),
-    [switch]$RegisterStartupReport
+    [switch]$RegisterStartupReport,
+    [switch]$InstallService
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,6 +38,7 @@ if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
 $destination = Join-Path $InstallDirectory "diskless-windows-servicer.exe"
 $driverDirectory = Join-Path $DataDirectory "Drivers"
 $configPath = Join-Path $DataDirectory "client-report.json"
+$serviceConfigPath = Join-Path $DataDirectory "service.json"
 
 # Remove inherited and pre-existing grants before writing reporter configuration.
 function Protect-ClientWorkspace([string]$Path) {
@@ -95,6 +97,15 @@ if (Test-Path -LiteralPath $eventMessageFile) {
     Set-ItemProperty -LiteralPath $eventSourceKey -Name TypesSupported -Value 7
 }
 
+# Register the agent event-log source so DisklessManagerAgent service events
+# render their message text instead of a description-lookup notice.
+$agentEventSourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\DisklessManagerAgent"
+New-Item -Path $agentEventSourceKey -Force | Out-Null
+if (Test-Path -LiteralPath $eventMessageFile) {
+    Set-ItemProperty -LiteralPath $agentEventSourceKey -Name EventMessageFile -Value $eventMessageFile
+    Set-ItemProperty -LiteralPath $agentEventSourceKey -Name TypesSupported -Value 7
+}
+
 Write-Host "Installed Diskless Manager Windows client application:"
 Write-Host "  $destination"
 Write-Host "Client configuration:"
@@ -112,5 +123,15 @@ Write-Host "  & `"$destination`" install-nic-drivers `"$driverDirectory`""
 if ($RegisterStartupReport) {
     Write-Host "Startup reporting task registered: Diskless Manager Client Report"
 }
+if ($InstallService) {
+    & $destination service install --config $serviceConfigPath --report-config $configPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to register the DisklessManagerAgent service."
+    }
+    Write-Host "Persistent agent service registered: DisklessManagerAgent"
+    Write-Host "  Service configuration: $serviceConfigPath"
+    Write-Host "Start it with: & `"$destination`" service start"
+}
+
 Write-Host "Remove this installation with:"
 Write-Host "  & `"$PSScriptRoot\uninstall-client.ps1`""

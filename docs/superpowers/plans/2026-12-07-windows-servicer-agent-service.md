@@ -1,7 +1,6 @@
 # Windows servicer: console/service and GUI split
 
-Status: Phase 1 and Phase 2 are implemented and verified by the checks below.
-Phases 3–4 remain; the hardware item in Phase 5 is still open.
+Status: Phases 1–4 are implemented. Phase 5 hardware check remains open.
 
 ## Context
 
@@ -100,25 +99,25 @@ existing protocols intact and adds a persistent, operator-managed agent.
 - [x] Write status after every report and on service stop; log report results to
       `logs\client.log` and the Application event log.
 
-## Phase 3: GUI service panel (pending)
+## Phase 3: GUI service panel (implemented)
 
-- [ ] Show installed/running state and the last report result.
-- [ ] Add Start, Stop, Restart, and Refresh controls.
-- [ ] Keep privileged operations (install/uninstall) on the elevated CLI.
-- [ ] Never claim the service is running from cached UI state; query SCM.
+- [x] Show installed/running state and the last report result.
+- [x] Add Start, Stop, Restart, and Refresh controls.
+- [x] Keep privileged operations (install/uninstall) on the elevated CLI.
+- [x] Never claim the service is running from cached UI state; query SCM.
 
-## Phase 4: installers, images, release (pending)
+## Phase 4: installers, images, release (implemented)
 
-- [ ] `install-client.ps1 -InstallService`: write the service configuration
+- [x] `install-client.ps1 -InstallService`: write the service configuration
       inside the protected data directory, register the service, and register
       the `DisklessManagerAgent` event source.
-- [ ] `install.ps1`: copy both executables for worker installs.
-- [ ] `uninstall-client.ps1`: stop and delete both services, remove both
+- [x] `install.ps1`: copy both executables for worker installs.
+- [x] `uninstall-client.ps1`: stop and delete both services, remove both
       executables, keep or remove data consistently with the existing script.
-- [ ] Keep prepared images on the one-shot reporter; do not copy the agent.
-- [ ] Release workflow: package and hash both executables; update the client
+- [x] Keep prepared images on the one-shot reporter; do not copy the agent.
+- [x] Release workflow: package and hash both executables; update the client
       bundle.
-- [ ] README and `client-report/TESTING.md`: document the opt-in service,
+- [x] README and `client-report/TESTING.md`: document the opt-in service,
       interval semantics, logs, and uninstall.
 
 ## Phase 5: verification
@@ -142,9 +141,9 @@ existing protocols intact and adds a persistent, operator-managed agent.
   were not executed; this host is Linux. The Windows-target type-check and lint
   prove the code compiles against the SCM bindings, not that it behaves on a
   Windows client.
-- `install-client.ps1` does not register the agent yet; Phase 4 owns that.
-  Until then, register it manually with `service install` from an elevated
-  session after `install-client.ps1` has written the client report config.
+- `install-client.ps1` now registers the agent when `-InstallService` is passed; the earlier
+  manual registration note is superseded. Register it manually with `service install` from an
+  elevated session only when you did not use `-InstallService`.
 
 ## Acceptance criteria
 

@@ -416,7 +416,7 @@ fn fileio_iso_is_mapped_readonly_and_dynamic_acls_are_write_protected() {
         .join("iscsi/iqn.2024-01.com.diskless:test/tpgt_1");
     assert_eq!(
         std::fs::read_to_string(tpg.join("attrib/demo_mode_write_protect")).unwrap(),
-        "1"
+        "0"
     );
     assert_eq!(
         std::fs::read_to_string(tpg.join("acls/iqn.test:client/lun_1/write_protect")).unwrap(),
@@ -495,7 +495,7 @@ fn block_only_reconcile_keeps_dynamic_acls_protected_while_fileio_lun_remains() 
     let attribute = dir
         .path()
         .join("iscsi/iqn.2024-01.com.diskless:test/tpgt_1/attrib/demo_mode_write_protect");
-    assert_eq!(std::fs::read_to_string(attribute).unwrap(), "1");
+    assert_eq!(std::fs::read_to_string(attribute).unwrap(), "0");
 }
 
 #[test]

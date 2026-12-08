@@ -515,23 +515,14 @@ impl<F: ConfigFs> Engine<F> {
             // Enable authentication first; never expose a CHAP target unauthenticated.
             self.chap(&spec.target_iqn, spec.chap.as_ref())?;
             let existing = self.luns(&spec.target_iqn)?;
-            let has_fileio_lun = spec
-                .luns
-                .iter()
-                .any(|lun| lun.backing == IscsiLunBacking::File)
-                || existing.values().any(|(_, storage)| {
-                    storage
-                        .parent()
-                        .and_then(Path::file_name)
-                        .is_some_and(|name| name.to_string_lossy().starts_with("fileio_"))
-                });
+            // demo_mode_write_protect makes every LUN in the TPG read-only, so
+            // it must never be set for a target that carries a writable block
+            // LUN. File LUNs are protected individually through their per-ACL
+            // write_protect bit (see ensure_fileio_acl_mappings_readonly).
             for (attribute, value) in [
                 ("generate_node_acls", "1"),
                 ("cache_dynamic_acls", "1"),
-                (
-                    "demo_mode_write_protect",
-                    if has_fileio_lun { "1" } else { "0" },
-                ),
+                ("demo_mode_write_protect", "0"),
             ] {
                 self.fs.write(&tpg.join("attrib").join(attribute), value)?;
             }
