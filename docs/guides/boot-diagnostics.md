@@ -1,5 +1,26 @@
 # Boot and iBFT diagnostics
 
+## One-time network diagnostics boot
+
+Open a registered client's **Boot diagnostics** panel and select **Queue
+diagnostics boot**. The client runs the test on its next PXE request from its
+registered IPv4 address. Start or restart the client when ready.
+
+WinPE reports its routed adapter and receive/transmit link speeds, then sends
+20 ICMP echo requests to the enrollment server. The panel shows replies, average
+round trip, and NIC error counters accumulated during the probes. If WinPE
+loses its connection after reporting the link, the panel keeps that first
+result. Missing echoes can also mean the server filters ICMP.
+
+The override is consumed when the boot script is served. It expires after an
+hour if unused. WinPE has ten minutes to report after dispatch and restarts
+when the test finishes. The test runs from a RAM disk without logging in to the
+client's iSCSI target.
+
+The HTTP boot root must have the [WinPE diagnostics image and boot files](../../tools/windows-servicer/client-report/BUILD-WINPE.md#one-time-network-diagnostics-image).
+
+## Boot inputs
+
 `GET /api/clients/{id}/boot-diagnostics` (admin only) reports the boot inputs
 the server will use on the client's next PXE request. It is read-only: it does
 not start a boot, change storage, or alter the gateway.

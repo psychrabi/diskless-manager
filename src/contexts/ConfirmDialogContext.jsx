@@ -3,7 +3,7 @@ import { Input as TextInput } from "@/components/ui/input";
 import { Button, Modal } from "@/components/ui";
 import { useToastStore } from "@/store/useToastStore";
 import { Copy } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { ConfirmDialogContext } from "./confirmDialog";
 
 export const ConfirmDialogProvider = ({ children }) => {
@@ -105,8 +105,12 @@ export const ConfirmDialogProvider = ({ children }) => {
     close();
   }, [close, options.showInput, options.requireTyping, typingMatched, inputValue]);
 
+  // Keep the context value stable: the provider re-renders on every keystroke
+  // in the dialog input, and a fresh object would re-render all consumers.
+  const value = useMemo(() => ({ confirm }), [confirm]);
+
   return (
-    <ConfirmDialogContext.Provider value={{ confirm }}>
+    <ConfirmDialogContext.Provider value={value}>
       {children}
       <Modal
         isOpen={isOpen}

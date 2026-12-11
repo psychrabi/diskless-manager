@@ -8,6 +8,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useOnClickOutside } from "../../hooks/useOnClickOutside";
 import { cn } from "@/lib/utils";
 import { isSuperClient } from "@/lib/clientMode";
@@ -133,7 +134,9 @@ export const ContextMenu = ({
     onClose();
   };
 
-  return (
+  // The page entrance animation transforms an ancestor, so mount the fixed
+  // menu outside the page to keep its coordinates relative to the viewport.
+  return createPortal(
     <div
       ref={menuRef}
       style={{ top: coords.y, left: coords.x }}
@@ -229,13 +232,17 @@ export const ContextMenu = ({
               onClick={() => handleAction(actions.edit)}
             />
 
-            {isUnprovisioned && (
-              <MenuItem
-                icon={Network}
-                label="Request Inventory Boot"
-                variant="info"
-                onClick={() => handleAction(actions.inventoryBoot)}
-              />
+            <MenuItem
+              icon={Network}
+              label="Request Inventory Boot"
+              variant="info"
+              onClick={() => handleAction(actions.inventoryBoot)}
+            />
+            {!isUnprovisioned && (
+              <p className="px-3 pb-2 text-xs text-muted-foreground">
+                A provisioned client next boots WinPE to record its Boot NIC, then returns to its
+                normal boot.
+              </p>
             )}
 
             {isPersistent && (
@@ -264,6 +271,7 @@ export const ContextMenu = ({
           </>
         )}
       </ul>
-    </div>
+    </div>,
+    document.body
   );
 };

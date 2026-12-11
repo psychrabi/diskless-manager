@@ -1,4 +1,5 @@
 # Runs only in the dedicated WinPE installer image. Never execute on the server.
+param([switch]$OperatorGui, [switch]$OfferGui)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Base = '@@URL@@'
@@ -14,10 +15,31 @@ $ImagePath = $null
 $TemporaryMounts = @()
 function Report([string]$State, [int]$Progress, [string]$Message) {
     Invoke-RestMethod -Uri "$Base/report" -Method Post -ContentType 'application/json' -Body (@{state=$State;progress=$Progress;message=$Message} | ConvertTo-Json -Compress) | Out-Null
+    if ($OperatorGui) { Write-Output "DISKLESS_GUI_STATUS $Message" }
 }
 function Run([string]$File, [string[]]$Arguments, [string]$Operation = $File) {
     & $File @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Operation failed with exit code $LASTEXITCODE" }
+}
+function Restart-WinPe([bool]$Reboot) {
+    # Stripped WinPE images can ship a wpeutil.exe that never initializes
+    # (0xC0000142 on invocation) and may lack shutdown.exe. CIM Reboot/Shutdown
+    # works in both stripped and stock WinPE, so a failed wpeutil falls back to
+    # it instead of failing an otherwise completed installation.
+    $Action = if ($Reboot) { 'reboot' } else { 'shutdown' }
+    try {
+        & 'wpeutil.exe' $Action
+        if ($LASTEXITCODE -eq 0) { return }
+        Write-Warning "wpeutil $Action exited with code $LASTEXITCODE; falling back to CIM"
+    } catch {
+        Write-Warning "wpeutil $Action could not run ($($_.Exception.Message)); falling back to CIM"
+    }
+    $Method = if ($Reboot) { 'Reboot' } else { 'Shutdown' }
+    $Os = Get-CimInstance Win32_OperatingSystem
+    $Result = Invoke-CimMethod -InputObject $Os -MethodName $Method
+    if ($Result -and $null -ne $Result.ReturnValue -and [int]$Result.ReturnValue -ne 0) {
+        throw "CIM $Method failed with return code $($Result.ReturnValue)"
+    }
 }
 function Invoke-Iscsi([string[]]$Arguments, [string]$Operation) {
     $Output = @(& 'iscsicli.exe' @Arguments 2>&1)
@@ -340,6 +362,19 @@ function Get-TargetDisks($Session) {
     $Candidates
 }
 
+function Get-ClonePartitionLetter($DiskNumber, $Partition) {
+    try { $Current = @(Get-Partition -DiskNumber $DiskNumber -PartitionNumber $Partition.PartitionNumber -ErrorAction Stop) }
+    catch { $Current = @() }
+    if ($Current.Count -eq 1 -and ([string]$Current[0].DriveLetter) -match '^[A-WYZ]$') { return [string]$Current[0].DriveLetter }
+    # StorageWMI can lose the partition after diskpart assigns its letter.
+    # Match the legacy WMI partition by disk number and starting offset.
+    if ($null -eq $Partition.Offset) { return }
+    $Legacy = @(Get-CimInstance Win32_DiskPartition -Filter "DiskIndex = $DiskNumber" -ErrorAction SilentlyContinue |
+        Where-Object { [UInt64]$_.StartingOffset -eq [UInt64]$Partition.Offset })
+    if ($Legacy.Count -ne 1) { return }
+    $Volumes = @(Get-CimAssociatedInstance -InputObject $Legacy[0] -Association Win32_LogicalDiskToPartition -ErrorAction SilentlyContinue)
+    if ($Volumes.Count -eq 1 -and $Volumes[0].DeviceID -match '^([A-WYZ]):$') { return $Matches[1] }
+}
 function Start-WinPeConsole {
     $Directory = Join-Path $env:SystemRoot 'System32\diskless-ultravnc'
     $Executable = Join-Path $Directory 'winvnc.exe'
@@ -384,10 +419,21 @@ EnableDriver=0
     Start-Process -FilePath $Executable -ArgumentList '-run' -WorkingDirectory $Directory -PassThru -ErrorAction Stop
 }
 $WinPeConsole = $null
-try { $WinPeConsole = Start-WinPeConsole }
-catch { Write-Warning 'Could not start the optional WinPE console' }
+if (($OperatorGui -or $OfferGui) -and -not $AdaptExisting) { throw 'The GUI requires a private adaptation clone' }
+if (-not $OperatorGui) {
+    try { $WinPeConsole = Start-WinPeConsole }
+    catch { Write-Warning 'Could not start the optional WinPE console' }
+}
 try {
+    $Gui = Join-Path $PSScriptRoot 'diskless-windows-servicer-gui.exe'
+    if ($OfferGui -and (Test-Path -LiteralPath $Gui -PathType Leaf)) {
+        Start-Process -FilePath $Gui -Wait
+        return
+    }
     if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Windows unattended installation requires amd64 WinPE' }
+    if ($OperatorGui) {
+        Report 'installing' 10 'Connecting to the authorized iSCSI adaptation target'
+    }
     foreach ($Command in @('Get-IscsiSession', 'Get-IscsiConnection', 'Get-Disk', 'Initialize-Disk', 'New-Partition', 'Format-Volume')) {
         if (-not (Get-Command $Command -ErrorAction SilentlyContinue)) { throw "Dedicated WinPE requires WinPE-StorageWMI and PowerShell: $Command unavailable" }
     }
@@ -463,29 +509,216 @@ try {
     if ($Firmware -ne 2) { throw 'Windows unattended installation requires UEFI amd64' }
     $Disk = $Disks[0]
     Report 'installing' 10 'Verified target IQN, iSCSI bus, UEFI and exact disk size'
+    # A WinPE image built on a machine with StorageDevicePolicies\WriteProtect=1
+    # marks every disk read-only, and diskpart then refuses even `online disk`
+    # (0x80042811). Clear the boot session policy before any disk state change.
+    $StoragePolicies = 'HKLM:\SYSTEM\CurrentControlSet\Control\StorageDevicePolicies'
+    try {
+        if (-not (Test-Path $StoragePolicies)) { New-Item -Path $StoragePolicies -Force | Out-Null }
+        New-ItemProperty -Path $StoragePolicies -Name WriteProtect -Value 0 -PropertyType DWord -Force | Out-Null
+    } catch { throw "Could not clear the WinPE storage write-protect policy: $($_.Exception.Message)" }
     if ($AdaptExisting) {
-        # Windows can mark the populated session LUN critical and reject even no-op state changes.
-        if ($Disk.IsOffline) { $Disk | Set-Disk -IsOffline $false }
-        if ((Get-Disk -Number $Disk.Number).IsReadOnly) { $Disk | Set-Disk -IsReadOnly $false }
+        # Windows can mark the populated session LUN critical and reject even
+        # no-op StorageWMI state changes with "Not Supported", so bring the disk
+        # online through diskpart, which drives the same storage stack reliably
+        # in WinPE. A failure names the step instead of the raw provider error.
+        # diskpart rejects a no-op (for example `online disk` on an online
+        # disk), so issue only the command the current state needs.
+        try {
+            if ((Get-Disk -Number $Disk.Number).IsReadOnly) {
+                $Online = "select disk $($Disk.Number)`r`nattributes disk clear readonly"
+                Set-Content -LiteralPath 'X:\adapt-online.txt' -Value $Online -Encoding Ascii
+                Run 'diskpart.exe' @('/s', 'X:\adapt-online.txt')
+            }
+            if ((Get-Disk -Number $Disk.Number).IsOffline) {
+                $Online = "select disk $($Disk.Number)`r`nonline disk"
+                Set-Content -LiteralPath 'X:\adapt-online.txt' -Value $Online -Encoding Ascii
+                Run 'diskpart.exe' @('/s', 'X:\adapt-online.txt')
+            }
+            $AdaptDisk = Get-Disk -Number $Disk.Number
+            if ($AdaptDisk.IsOffline -or $AdaptDisk.IsReadOnly) {
+                throw "the clone disk is still offline or read-only (offline=$($AdaptDisk.IsOffline), readonly=$($AdaptDisk.IsReadOnly))"
+            }
+        } catch { throw "Could not bring the private clone disk online: $($_.Exception.Message)" }
+        # Read the partition table immediately after the disk comes online:
+        # a diskpart rescan or sleep here can hide the partitions from WMI.
+        $AdaptPartitions = @()
+        try { $AdaptPartitions = @(Get-Partition -DiskNumber $Disk.Number) } catch { $AdaptPartitions = @() }
+        if ($AdaptPartitions.Count -eq 0) {
+            try { $AdaptPartitions = @(Get-Partition | Where-Object { $_.DiskNumber -eq $Disk.Number }) } catch { $AdaptPartitions = @() }
+        }
+        if ($AdaptPartitions.Count -eq 0) {
+            Start-Sleep -Seconds 3
+            Update-HostStorageCache
+            try { $AdaptPartitions = @(Get-Partition -DiskNumber $Disk.Number) } catch { $AdaptPartitions = @() }
+        }
+        # Defined here, in the only path that calls it, so the helper exists
+        # only where the StorageWMI enumeration fallback is needed.
+        function Get-DiskpartPartitions($DiskNumber) {
+            # StorageWMI can enumerate zero MSFT_Partition objects for the session-owned
+            # iSCSI disk in WinPE while partmgr still sees its table: Get-Disk and
+            # Get-Volume work, but Get-Partition returns nothing (verified against a
+            # live LIO-backed clone). diskpart's `list partition` is authoritative for
+            # numbering and types, and legacy Win32_DiskPartition supplies exact
+            # offsets and sizes for the partitions it exposes (it omits MSR), so this
+            # synthesizes the MSFT_Partition shape the adaptation loop consumes.
+            # Matching is by nearest starting offset within a few MiB: Windows-created
+            # GPT layouts are MiB-aligned and the MSR gap to its neighbours is larger.
+            try {
+                $Script = "select disk $DiskNumber`r`nlist partition"
+                Set-Content -LiteralPath 'X:\adapt-listpart.txt' -Value $Script -Encoding Ascii
+                Remove-Item -LiteralPath 'X:\adapt-listpart.log' -Force -ErrorAction SilentlyContinue
+                & 'diskpart.exe' '/s' 'X:\adapt-listpart.txt' *> 'X:\adapt-listpart.log'
+                if ($LASTEXITCODE -ne 0) { return @() }
+                $Units = @{ 'KB' = 1024; 'MB' = 1048576; 'GB' = 1073741824; 'TB' = 1099511627776 }
+                $Legacy = @(Get-CimInstance Win32_DiskPartition -Filter "DiskIndex = $DiskNumber" -ErrorAction SilentlyContinue)
+                $MatchedIds = @()
+                $Partitions = @()
+                foreach ($Line in @(Get-Content -LiteralPath 'X:\adapt-listpart.log' -ErrorAction SilentlyContinue)) {
+                    if ($Line -notmatch '^\s*Partition\s+(\d+)\s+(\S+)\s+(\d+(?:[.,]\d+)?)\s+(KB|MB|GB|TB)\s+(\d+(?:[.,]\d+)?)\s+(KB|MB|GB|TB)\s*$') { continue }
+                    $Number = [int]$Matches[1]
+                    $Type = $Matches[2]
+                    $DisplaySize = [UInt64]([Double]($Matches[3] -replace ',', '.') * $Units[$Matches[4]])
+                    $DisplayOffset = [UInt64]([Double]($Matches[5] -replace ',', '.') * $Units[$Matches[6]])
+                    if ($Type -eq 'Primary') { $Type = 'Basic' }
+                    $Best = $null
+                    $BestDiff = $null
+                    foreach ($Candidate in $Legacy) {
+                        if ($MatchedIds -contains $Candidate.DeviceID) { continue }
+                        $CandidateOffset = [UInt64]$Candidate.StartingOffset
+                        $Diff = if ($DisplayOffset -ge $CandidateOffset) { $DisplayOffset - $CandidateOffset } else { $CandidateOffset - $DisplayOffset }
+                        if ($null -eq $BestDiff -or $Diff -lt $BestDiff) { $BestDiff = $Diff; $Best = $Candidate }
+                    }
+                    $Size = $DisplaySize
+                    $Offset = $DisplayOffset
+                    if ($Best -and $BestDiff -le 4MB) {
+                        $MatchedIds += $Best.DeviceID
+                        $Size = [UInt64]$Best.Size
+                        $Offset = [UInt64]$Best.StartingOffset
+                    }
+                    $Partitions += [PSCustomObject]@{
+                        DiskNumber = [int]$DiskNumber
+                        PartitionNumber = $Number
+                        Type = $Type
+                        Size = $Size
+                        Offset = $Offset
+                        DriveLetter = $null
+                        AccessPaths = @()
+                    }
+                }
+                $Partitions
+            } catch { @() }
+        }
+
+        if ($AdaptPartitions.Count -eq 0) {
+            # StorageWMI may never publish MSFT_Partition for this disk in
+            # WinPE (see Get-DiskpartPartitions); fall back to diskpart plus
+            # legacy WMI so the letter-assignment loop below can still run.
+            $AdaptPartitions = @(Get-DiskpartPartitions $Disk.Number)
+        }
+        if ($AdaptPartitions.Count -eq 0) { throw "Could not enumerate the private clone partitions: no MSFT_Partition objects found for disk $($Disk.Number)" }
+        # (automount + cycle removed: they hide the partitions from WMI after
+        # the offline/online cycle, which breaks Get-Partition. Test on VM first.)
+        # (cycle removed: it hides partitions from WMI. Clone disk identity
+        # unchanged since the online check above.)
         $Candidates = @()
+        # StorageWMI also refuses to mount a populated SAN partition into a
+        # folder on the WinPE RAM disk (Add-PartitionAccessPath returns "Not
+        # Supported"), so a temporary drive letter identifies the Windows root.
+        $MountErrors = @()
         # Enumerate partitions only through the exact session-owned clone disk.
-        foreach ($Partition in @(Get-Partition -DiskNumber $Disk.Number)) {
+        foreach ($Partition in $AdaptPartitions) {
+            if ($Partition.Type -eq 'Reserved' -or $Partition.Type -eq 'System') { continue }
             $Root = $null
-            if ($Partition.DriveLetter) {
-                $Root = "$($Partition.DriveLetter):\"
-            } elseif ($Partition.Type -ne 'Reserved' -and $Partition.Type -ne 'System') {
-                $Root = "X:\adapt-mount-$($Partition.PartitionNumber)\"
-                New-Item -ItemType Directory -Path $Root -Force | Out-Null
-                $Mount = @{ DiskNumber = $Disk.Number; PartitionNumber = $Partition.PartitionNumber; AccessPath = $Root }
-                # Record before mounting so partial mount failures are cleaned up too.
-                $TemporaryMounts += $Mount
-                Add-PartitionAccessPath @Mount
+            # A volume that just came online can need a few seconds before it
+            # accepts an access path, so each method is retried.
+            for ($Attempt = 1; $Attempt -le 3 -and -not $Root; $Attempt++) {
+                if ($Attempt -gt 1) { Start-Sleep -Seconds 5; Update-HostStorageCache }
+                $Current = @()
+                try { $Current = @(Get-Partition -DiskNumber $Disk.Number -PartitionNumber $Partition.PartitionNumber) } catch { $Current = @() }
+                if ($Current.Count -eq 1 -and ([string]$Current[0].DriveLetter) -match '^[A-WYZ]$') {
+                    $Root = "$($Current[0].DriveLetter):\"
+                    break
+                }
+                # A letter that another volume already holds makes diskpart
+                # reject the assignment, so let diskpart pick a free letter and
+                # read it back instead of naming one. diskpart writes its own
+                # reason to the log; the exit code alone hides the cause.
+                $Script = "select disk $($Disk.Number)`r`nselect partition $($Partition.PartitionNumber)`r`nassign"
+                Set-Content -LiteralPath 'X:\adapt-assign.txt' -Value $Script -Encoding Ascii
+                Remove-Item -LiteralPath 'X:\adapt-assign.log' -Force -ErrorAction SilentlyContinue
+                & 'diskpart.exe' '/s' 'X:\adapt-assign.txt' *> 'X:\adapt-assign.log'
+                $Code = $LASTEXITCODE
+                if ($Code -eq 0) {
+                    # The storage providers can take time to publish the assigned letter.
+                    Start-Sleep -Seconds 5
+                    $Letter = Get-ClonePartitionLetter $Disk.Number $Partition
+                    if ($Letter) {
+                        $Root = "$($Letter):\"
+                        break
+                    }
+                }
+                if ($Code -ne 0) {
+                    $Reason = @(Get-Content -LiteralPath 'X:\adapt-assign.log' -ErrorAction SilentlyContinue |
+                        Where-Object { $_ -match '\S' -and $_ -notmatch '^(Microsoft DiskPart|Copyright|On computer|DISKPART>)' } |
+                        Select-Object -Last 2) -join ' '
+                    $MountErrors += "p$($Partition.PartitionNumber) diskpart assign exit $Code $Reason"
+                }
+                # StorageWMI is the second path; it reports a provider status
+                # instead of a diskpart exit code.
+                try {
+                    Add-PartitionAccessPath -DiskNumber $Disk.Number -PartitionNumber $Partition.PartitionNumber -AssignDriveLetter -ErrorAction Stop
+                    $Current = @()
+                    try { $Current = @(Get-Partition -DiskNumber $Disk.Number -PartitionNumber $Partition.PartitionNumber) } catch { $Current = @() }
+                    if ($Current.Count -eq 1 -and ([string]$Current[0].DriveLetter) -match '^[A-WYZ]$') {
+                        $Root = "$($Current[0].DriveLetter):\"
+                        break
+                    }
+                } catch { $MountErrors += "p$($Partition.PartitionNumber) access path: $($_.Exception.Message)" }
+                # A named free letter is the third path.
+                $Used = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter })
+                # StorageWMI may not see any partition letter in WinPE, but the
+                # filesystem drives that exist (X:, the automounted clone, ...)
+                # still occupy their letters.
+                $Used += @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
+                $Free = @([char[]]'DEFGHIJKLMNOPQRSTUVWYZ' | Where-Object { $Used -notcontains [string]$_ } | Select-Object -First 1)
+                if ($Free.Count -eq 1) {
+                    try {
+                        Set-Partition -DiskNumber $Disk.Number -PartitionNumber $Partition.PartitionNumber -NewDriveLetter $Free[0] -ErrorAction Stop
+                        if ((Get-ClonePartitionLetter $Disk.Number $Partition) -eq $Free[0]) {
+                            $Root = "$($Free[0]):\"
+                            break
+                        }
+                    } catch { $MountErrors += "p$($Partition.PartitionNumber) letter $($Free[0]): $($_.Exception.Message)" }
+                }
+                # A volume that no letter reaches still mounts into a folder on
+                # the WinPE RAM disk, which needs no letter.
+                $VolumePath = @($Current | ForEach-Object { $_.AccessPaths } | Where-Object { $_ -like '\\?\Volume*' } | Select-Object -First 1)
+                if ($VolumePath) {
+                    $Folder = "X:\adapt\p$($Partition.PartitionNumber)"
+                    try {
+                        New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+                        Run 'mountvol.exe' @($Folder, $VolumePath[0])
+                        $Root = "$Folder\"
+                        break
+                    } catch { $MountErrors += "p$($Partition.PartitionNumber) mountvol: $($_.Exception.Message)" }
+                }
             }
             if ($Root -and (Test-Path "${Root}Windows\System32\config\SYSTEM" -PathType Leaf) -and (Test-Path "${Root}Windows\System32\ntoskrnl.exe" -PathType Leaf)) {
                 $Candidates += $Root
             }
         }
-        if ($Candidates.Count -ne 1) { throw 'Expected exactly one existing Windows partition on the private clone' }
+        if ($Candidates.Count -ne 1) {
+            $Table = ($AdaptPartitions | ForEach-Object { "p$($_.PartitionNumber):$($_.Type),$($_.Size),letter=$($_.DriveLetter)" }) -join '; '
+            $Volumes = @()
+            if (Get-Command Get-Volume -ErrorAction SilentlyContinue) {
+                $Volumes = @(Get-Volume -ErrorAction SilentlyContinue | ForEach-Object { "$($_.DriveLetter)/$($_.FileSystemType)/$($_.HealthStatus)/$($_.Size)" })
+            }
+            $Detail = ''
+            if ($MountErrors.Count) { $Detail = " (mount errors: $($MountErrors -join '; '))" }
+            if ($Volumes.Count) { $Detail += " (volumes: $($Volumes -join '; '))" }
+            throw "Expected exactly one existing Windows partition on the private clone$Detail (partitions: $Table)"
+        }
         $WindowsRoot = $Candidates[0]
     } else {
     # Confirm the image is served before the first destructive instruction. The
@@ -575,16 +808,28 @@ try {
         Remove-Item 'X:\drivers.zip' -Force
     }
     $AdaptRequest = @{
-        image_path = $WindowsRoot.TrimEnd('\')
+        image_path = $WindowsRoot
         driver_root = 'X:\drivers'
         commit = $true
         boot_arm = $Manifest.boot_arm
         reporter = $Manifest.reporter
+        prefer_installed_boot_drivers = [bool]$OperatorGui
     } | ConvertTo-Json -Depth 8 -Compress
     $AdaptRequest | & $Servicer adapt-volume | Set-Content -Path 'X:\adapt-result.json' -Encoding ASCII
-    if ($LASTEXITCODE -ne 0) { throw 'Shared Windows adaptation failed' }
+    if ($LASTEXITCODE -ne 0) {
+        $AdaptDetail = (Get-Content -Raw 'X:\adapt-result.json' -ErrorAction SilentlyContinue)
+        if (-not $AdaptDetail) { $AdaptDetail = "servicer exit $LASTEXITCODE" }
+        throw "Shared Windows adaptation failed: $AdaptDetail"
+    }
     $AdaptResult = Get-Content -Raw 'X:\adapt-result.json' | ConvertFrom-Json
-    if ($AdaptResult.ok -ne $true) { throw 'Shared Windows adaptation did not commit' }
+    if ($AdaptResult.ok -ne $true) { throw "Shared Windows adaptation did not commit: $($AdaptResult.error)" }
+    if ($OperatorGui) {
+        if ($AdaptResult.result.drivers_added -gt 0) {
+            Report 'adapting' 79 'Installed catalog drivers and configured the image for iSCSI boot'
+        } else {
+            Report 'adapting' 79 'Configured existing NIC drivers in the image for iSCSI boot'
+        }
+    }
     $NicIdentityFallback = Install-BootNicIdentity ($WindowsRoot.TrimEnd('\')) $BootDevices[0].PNPDeviceID
     if (-not $NicIdentityFallback) {
         Report 'adapting' 80 "Installed the boot NIC network identity into the draft ($script:NicIdentityNote)"
@@ -596,7 +841,11 @@ try {
     $TemporaryMounts = @()
     if (-not $AdaptExisting) { $Disk | Set-Disk -IsOffline $true }
     Report 'installed' 88 'Installation and offline adaptation completed; waiting for server save and verification boot'
-    wpeutil shutdown
+    if ($OperatorGui) {
+        Restart-WinPe $true
+    } else {
+        Restart-WinPe $false
+    }
 } catch {
     foreach ($Mount in $TemporaryMounts) {
         try { Remove-PartitionAccessPath @Mount } catch { Write-Warning 'Could not remove temporary Windows mount' }
@@ -610,11 +859,13 @@ try {
     # Diagnostics deliberately avoid command arguments, CHAP credentials and token URLs.
     $Detail = $_.Exception.Message
     if ([string]::IsNullOrWhiteSpace($Detail)) { $Detail = 'unknown installer error' }
-    $Detail = ($Detail -split "`r?`n")[0]
+    $Detail = ($Detail -split "`r?`n")[0].TrimEnd('.')
     $Detail = $Detail -replace 'https?://\S+', '<url>'
-    if ($Detail.Length -gt 1000) { $Detail = $Detail.Substring(0, 1000) }
+    if ($ChapSecret) { $Detail = $Detail.Replace($ChapSecret, '<credential>') }
+    if ($Detail.Length -gt 200) { $Detail = $Detail.Substring(0, 200) }
     $Failure = "Windows installation failed: $Detail. The private draft is retained for recovery; inspect the session event."
     try { Report 'failed' 10 $Failure } catch { Write-Warning 'Could not record installer failure' }
+    if ($OperatorGui) { Write-Output "DISKLESS_GUI_STATUS $Failure" }
     Write-Error $Failure -ErrorAction Continue
     Write-Warning 'Windows installation stopped. Do not retry against a different disk; contact the administrator.'
     exit 1

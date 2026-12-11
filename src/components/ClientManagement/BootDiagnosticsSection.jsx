@@ -1,5 +1,4 @@
-import { getClientBootDiagnostics } from "@/api/modules/clients";
-import { Badge } from "@/components/ui/badge";
+import { getClientBootDiagnostics, queueClientNetworkDiagnostics } from "@/api/modules/clients";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { formatUptime } from "@/utils/formatUptime";
@@ -29,16 +28,25 @@ const phaseLabels = {
   expired: "Window expired",
 };
 
-/**
- * Read-only view of the boot inputs the server will use on this client's next
- * PXE request. It never boots, changes storage or edits the gateway; the
- * endpoint behind it is read-only for the same reason.
- */
+const networkRunLabels = {
+  queued: "Queued for the next PXE boot",
+  booting: "Diagnostics boot script served",
+  testing: "Testing the connection to the server",
+  complete: "Measurements received",
+  expired: "Diagnostics window expired",
+};
+
+function linkSpeed(bps) {
+  return bps ? `${bps / 1_000_000} Mbps` : "Unknown";
+}
+
 export default function BootDiagnosticsSection({ clientId }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
+  const [queuing, setQueuing] = useState(false);
+  const [queueError, setQueueError] = useState("");
 
   // Reloading starts from the click, not from an effect body: the effect only
   // subscribes to the request it issued.
@@ -69,6 +77,28 @@ export default function BootDiagnosticsSection({ clientId }) {
     };
   }, [clientId, reloadKey]);
 
+  const run = data?.network_diagnostics;
+  const activeRun = run && ["queued", "booting", "testing"].includes(run.status);
+
+  useEffect(() => {
+    if (!activeRun || loading || error) return;
+    const timer = setTimeout(() => setReloadKey((key) => key + 1), 5000);
+    return () => clearTimeout(timer);
+  }, [activeRun, loading, error, data]);
+
+  const queueDiagnostics = async () => {
+    setQueuing(true);
+    setQueueError("");
+    try {
+      await queueClientNetworkDiagnostics(clientId);
+      refresh();
+    } catch (failure) {
+      setQueueError(failure?.message || "Failed to queue network diagnostics");
+    } finally {
+      setQueuing(false);
+    }
+  };
+
   return (
     <div
       className="space-y-3 rounded-lg border border-border bg-muted/30 p-4"
@@ -79,11 +109,9 @@ export default function BootDiagnosticsSection({ clientId }) {
           <div className="flex items-center gap-2 font-semibold">
             <Activity className="size-4" />
             Boot diagnostics
-            <Badge variant="outline">Read only</Badge>
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
-            What the server will send on this client's next PXE boot. Nothing
-            here changes the boot script, storage or session state.
+            PXE configuration, boot handoff, and one-time network tests.
           </p>
         </div>
         <Button
@@ -179,6 +207,54 @@ export default function BootDiagnosticsSection({ clientId }) {
               <p className="text-xs text-muted-foreground">
                 No iPXE boot attempt is recorded for this client.
               </p>
+            )}
+          </div>
+
+          <div className="space-y-2 border-t border-border/60 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-medium">One-time network diagnostics</div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={queueDiagnostics}
+                disabled={!data.enabled || loading || queuing || activeRun}
+              >
+                {queuing ? "Queuing…" : "Queue diagnostics boot"}
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              The next PXE boot runs WinPE diagnostics and then restarts. Queueing leaves the client’s power state unchanged.
+            </p>
+            {queueError && <p className="text-destructive" role="alert">{queueError}</p>}
+            {run && (
+              <div className="space-y-2" aria-live="polite">
+                <p>{networkRunLabels[run.status]}</p>
+                {run.status === "expired" && (
+                  <p className="text-xs text-muted-foreground">
+                    {run.link ? "The client reported its link before measurements stopped." :
+                      run.boot_served_at ? "WinPE sent no link report." : "The client did not start diagnostics in time."}
+                  </p>
+                )}
+                {run.link && (
+                  <dl className="grid gap-0.5">
+                    <Row label="Adapter">{run.link.adapter}</Row>
+                    <Row label="Link speed">{linkSpeed(run.link.receive_bps)} receive / {linkSpeed(run.link.transmit_bps)} transmit</Row>
+                    {run.probe && (
+                      <>
+                        <Row label="Echo replies">{run.probe.replies} of {run.echo_count}</Row>
+                        <Row label="Average round trip">{run.probe.average_ms == null ? "Unavailable" : `${run.probe.average_ms} ms`}</Row>
+                        <Row label="NIC errors during probes">
+                          {run.probe.receive_errors ?? "—"} receive / {run.probe.transmit_errors ?? "—"} transmit
+                        </Row>
+                      </>
+                    )}
+                  </dl>
+                )}
+                {run.probe && run.probe.replies < run.echo_count && (
+                  <p className="text-xs text-muted-foreground">ICMP filtering can also cause missing echo replies.</p>
+                )}
+              </div>
             )}
           </div>
         </div>

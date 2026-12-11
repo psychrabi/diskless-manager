@@ -120,9 +120,15 @@ offload defaults that drop iSCSI boot sessions mid-boot:
 
 Revision identity includes an arm-policy digest
 (`boot_arm_policy_digest`) in addition to the driver packages and Boot NIC
-scope. Assignment preparation includes all inventoried Windows clients in one
-shared revision, so clients with different adapters can reuse the same prepared
-snapshot.
+scope. The digest covers the client's own PnP device instance paths
+(`expected_boot_nic_instances`), because a driver family is not a machine: two
+clients with the same INF and hardware IDs still enumerate at different PCI
+locations. Assignment preparation therefore builds a revision for the
+assigning client only. Two clients on one Windows image get separate revisions,
+each armed for its own instance paths, and re-preparing one reuses its own
+revision without touching the other. When the image holds the client's exact
+`Enum` instance the plan reports a device-instance binding; a same-family
+sibling on another PCI location is not counted as this client's binding.
 
 For NexBoot WinPE adaptation, the planned NIC groups and package IDs are stored
 with the installation session and reused by the adaptation manifest. WinPE
@@ -453,51 +459,76 @@ path. A real SAN boot test remains the acceptance gate.
 
 Assigning a Windows image to a client is a boot-preparation operation, not a
 driver-file coverage check. The server installs the selected driver packages
-and arms all known Boot NICs unless a revision built for the same source
-snapshot, package set, installation strategy, and Boot NIC inventory already
-exists.
+and arms the assigning client's Boot NICs unless a revision built for the same
+source snapshot, package set, installation strategy, Boot NIC inventory and
+device instance set already exists.
 
 The assignment flow:
 
-1. Loads all known Windows Boot NICs, including pending WinPE inventory, with
-   verified Windows reports taking precedence over stale pre-boot rows.
-2. Selects complete catalog packages for every adapter by exact then compatible
-   PNP ID. Preparation fails when any inventoried adapter lacks a matching
-   package or declared boot-start service.
-3. Builds one CriticalDeviceDatabase mapping per adapter, preferring subsystem
-   IDs and using vendor/device IDs only when no subsystem was reported.
-   Conflicting mappings for the same hardware ID fail safely.
-4. Enables `require_boot_nic_binding` for every adapter group. Servicing fails
-   instead of publishing a candidate with one NIC mapped and another omitted.
-5. Hashes the sorted package IDs, installation strategy, normalized NIC set and
-   arm policy. Clients with the same inventory reuse one prepared revision; a
-   newly inventoried NIC expands the scope and creates a new revision.
-6. `offline_dism` installs the union of drivers and bindings into one candidate
-   image. `nexboot_boot_time` adapts a client-bound copy through WinPE; that
-   path now sends the iSCSI adapter's hardware IDs, installs its matching
-   package and applies the required boot binding before Windows starts.
-7. Existing CriticalDeviceDatabase coverage counts only when its Service value
+1. Loads the assigning client's Windows Boot NIC inventory, with a verified
+   Windows report taking precedence over a stale pre-boot row. Other clients'
+   inventory is deliberately excluded: a revision is one client's boot
+   contract, not a union of the fleet. An inventory with no recorded PnP device
+   instance is refused with a message that asks for a WinPE inventory boot,
+   because a driver-family-only revision can fail at boot.
+2. Selects complete catalog packages by exact then compatible PNP ID.
+   Preparation fails when the adapter lacks a matching package or declared
+   boot-start service.
+3. Builds the CriticalDeviceDatabase mapping, preferring subsystem IDs and
+   using vendor/device IDs only when no subsystem was reported. Conflicting
+   mappings for the same hardware ID fail safely.
+4. Enables `require_boot_nic_binding`. Servicing fails instead of publishing a
+   candidate that cannot start this adapter before the iSCSI root.
+5. Carries the client's own PnP device instance paths in the boot-arm plan and
+   in the arm-policy digest. An instance that does not match the armed hardware
+   IDs is refused, so a revision can never mix one client's identity with
+   another client's NIC set.
+6. Hashes the sorted package IDs, installation strategy, normalized NIC ID set,
+   client device instance set and arm policy. Two clients that share a NIC
+   family but sit at different PCI locations get different hashes and therefore
+   separate revisions.
+7. `offline_dism` installs the client's drivers and bindings into its candidate
+   image and stages the client's own `Enum\PCI` device instance. The staged key
+   takes its hardware IDs, service and class GUID from that client's boot-arm
+   contract, and its `Driver` value points at the image's installed
+   network-class key for the same driver service, which reuses the image's
+   interface identity. The worker fails instead of publishing a revision when
+   the image has no installed adapter to bind the instance to.
+   `nexboot_boot_time` adapts a client-bound copy through WinPE; that path sends
+   the iSCSI adapter's hardware IDs, installs its matching package, applies the
+   required boot binding and writes that client's adapter identity from the
+   running adapter before Windows starts.
+8. Existing CriticalDeviceDatabase coverage counts only when its Service value
    names a registered kernel NIC driver and its ClassGUID is the network class.
+   A device instance of a same-family sibling on another PCI location is not
+   accepted as this client's binding.
 
-Published driver files alone do not make a NIC boot-ready. The shared revision
-must bind every inventoried device ID to its installed boot-start service.
+Published driver files alone do not make a NIC boot-ready. Each client's
+revision must bind its own device ID to the installed boot-start service.
 
 ### Revision reuse
 
 Revisions are reusable per `(source image, source snapshot, package set,
-strategy, Boot NIC ID set)`. Normalization uppercases and sorts the union of
-known IDs, so inventory ordering does not create duplicate revisions. A newly
-inventoried NIC expands the shared scope; already assigned clients remain on an
-older revision until explicitly reassigned.
+strategy, Boot NIC ID set, client device instance set)`. Normalization
+uppercases and sorts both sets, so a re-read of the same inventory does not
+create a duplicate revision. A different PCI location produces a different
+instance set and therefore a different revision. Re-preparing a client reuses
+that client's own revision; it never completes or invalidates another client's
+revision.
 
 ### Remaining limits
 
 - The `offline_dism` path requires a configured Windows servicing worker.
   Without one, assignment fails before touching the image.
 - CriticalDeviceDatabase mappings start the selected NIC service before
-  disk-based PnP. They do not clone NexBoot's full per-adapter `Enum`, network
-  class, GUID, MAC and TCP/IP registry identity; Windows still creates and
-  personalizes those records through PnP after the iSCSI root is available.
+  disk-based PnP. The staged device instance reuses the image's network-class
+  key, so it does not carry a per-client GUID, MAC or TCP/IP registry identity;
+  Windows still personalizes those records through PnP after the iSCSI root is
+  available.
+- `offline_dism` can only stage an instance when the image already holds an
+  installed adapter for that driver service. When it does not, preparation
+  fails and the operator must use the WinPE adaptation strategy, which writes
+  the identity from the live adapter.
 - The read-only `windows_driver_coverage` probe remains available for
   diagnostics but is not consulted during assignment and does not influence
   revision reuse.

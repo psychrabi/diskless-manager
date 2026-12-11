@@ -2,6 +2,7 @@ pub mod boot_log;
 pub mod client;
 pub mod errors;
 pub mod image;
+pub mod network_diagnostics;
 pub mod provisioning;
 pub mod storage;
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 
@@ -269,6 +269,23 @@ describe("Client provisioning page", () => {
     expect(within(article).getByRole("status")).toHaveTextContent(
       "Power on PC001 so it can PXE boot and report the verification result.",
     );
+  });
+
+  it("keeps polling while a wrapped installation session is still active", async () => {
+    vi.useFakeTimers();
+    try {
+      api.list.mockResolvedValue([installation("installing")]);
+      renderPage();
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText("Client"), { target: { value: client.id } });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const loads = api.list.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(api.list.mock.calls.length).toBeGreaterThan(loads);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows recorded session errors and its events", async () => {

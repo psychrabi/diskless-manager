@@ -1800,7 +1800,7 @@ async fn windows_boot_payload_uses_the_plain_http_boot_server() {
         "{script}"
     );
     assert!(
-        script.contains("initrd --name boot.wim http://192.0.2.1:8080/boot/winpe/boot-installer.wim boot.wim"),
+        script.contains("initrd --name boot.wim http://192.0.2.1:8080/boot/winpe/boot.wim boot.wim"),
         "installer WIM must be presented to wimboot as boot.wim, matching the BCD ramdisk path: {script}"
     );
     assert!(

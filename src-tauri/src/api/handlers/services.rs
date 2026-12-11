@@ -44,12 +44,26 @@ fn requires_dhcp_validation(service_name: &str) -> bool {
     matches!(service_name, "dhcp" | "dhcp-clients")
 }
 
+fn configured_enabled(settings: &crate::core::config::Settings, name: &str) -> bool {
+    match name {
+        "dhcp" => settings.dhcp.enabled,
+        "tftp" => settings.tftp.enabled,
+        "iscsi" => settings.iscsi.enabled,
+        "nfs" => settings.nfs.enabled,
+        "http" => settings.http.enabled,
+        "samba" => settings.samba.enabled,
+        _ => true,
+    }
+}
+
 pub async fn list_services(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::core::service::ServiceInfo>>, StatusCode> {
     log::info!("list_services endpoint called");
-    let settings = state.settings.read().await;
-    let service_manager = ServiceManager::new(settings.clone(), state.db_pool.clone());
+    // Clone and release the settings lock: probing units spawns processes and
+    // must not block settings writers.
+    let settings = state.settings.read().await.clone();
+    let service_manager = ServiceManager::new(settings, state.db_pool.clone());
 
     // Map service names to display names
     let service_display_names = [
@@ -61,63 +75,42 @@ pub async fn list_services(
         ("samba", "Samba Server"), // Add Samba if needed
     ];
 
-    let mut services = Vec::new();
-
-    for (name, display_name) in service_display_names {
-        // systemd boot persistence is orthogonal to app-settings
-        // management; a query failure degrades to "unknown" (false)
-        // rather than failing the whole list.
-        let starts_on_boot = service_manager.boot_enabled(name).await.unwrap_or(false);
-        match service_manager.status(name).await {
-            Ok(status) => {
-                // Get the enabled status from settings
-                let is_enabled = match name {
-                    "dhcp" => service_manager.settings.dhcp.enabled,
-                    "tftp" => service_manager.settings.tftp.enabled,
-                    "iscsi" => service_manager.settings.iscsi.enabled,
-                    "nfs" => service_manager.settings.nfs.enabled,
-                    "http" => service_manager.settings.http.enabled,
-                    "samba" => service_manager.settings.samba.enabled,
-                    _ => true, // default to enabled
-                };
-
-                let service_info = crate::core::service::ServiceInfo {
-                    name: name.to_string(),
-                    display_name: display_name.to_string(),
-                    running: status.running,
-                    enabled: is_enabled,
-                    pid: status.pid,
-                    starts_on_boot,
-                };
-
-                services.push(service_info);
+    // Probe every service concurrently: each probe spawns several systemctl
+    // commands, and a serial loop made the endpoint wait on all of them.
+    let services =
+        futures::future::join_all(service_display_names.iter().map(|(name, display_name)| {
+            let (name, display_name) = (*name, *display_name);
+            let service_manager = &service_manager;
+            async move {
+                let enabled = configured_enabled(&service_manager.settings, name);
+                // systemd boot persistence is orthogonal to app-settings
+                // management; a query failure degrades to "unknown" (false)
+                // rather than failing the whole list.
+                let starts_on_boot = service_manager.boot_enabled(name).await.unwrap_or(false);
+                match service_manager.status(name).await {
+                    Ok(status) => crate::core::service::ServiceInfo {
+                        name: name.to_string(),
+                        display_name: display_name.to_string(),
+                        running: status.running,
+                        enabled,
+                        pid: status.pid,
+                        starts_on_boot,
+                    },
+                    Err(e) => {
+                        log::warn!("Failed to get status for service {}: {:?}", name, e);
+                        crate::core::service::ServiceInfo {
+                            name: name.to_string(),
+                            display_name: display_name.to_string(),
+                            running: false,
+                            enabled,
+                            pid: None,
+                            starts_on_boot,
+                        }
+                    }
+                }
             }
-            Err(e) => {
-                log::warn!("Failed to get status for service {}: {:?}", name, e);
-                // If service status fails, add with default values
-                let is_enabled = match name {
-                    "dhcp" => service_manager.settings.dhcp.enabled,
-                    "tftp" => service_manager.settings.tftp.enabled,
-                    "iscsi" => service_manager.settings.iscsi.enabled,
-                    "nfs" => service_manager.settings.nfs.enabled,
-                    "http" => service_manager.settings.http.enabled,
-                    "samba" => service_manager.settings.samba.enabled,
-                    _ => false, // default to disabled if error
-                };
-
-                let service_info = crate::core::service::ServiceInfo {
-                    name: name.to_string(),
-                    display_name: display_name.to_string(),
-                    running: false,
-                    enabled: is_enabled,
-                    pid: None,
-                    starts_on_boot,
-                };
-
-                services.push(service_info);
-            }
-        }
-    }
+        }))
+        .await;
 
     log::info!("Returning {} services", services.len());
     Ok(Json(services))

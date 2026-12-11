@@ -153,10 +153,10 @@ pub fn classify(
         .iter()
         .map(|name| name.trim().to_uppercase())
         .collect();
-    let writeback_parents: Vec<&str> = entries
+    let writeback_prefixes: Vec<String> = entries
         .iter()
         .filter(|entry| entry.kind.trim() == "writeback")
-        .map(|entry| entry.name.as_str())
+        .map(|entry| format!("{}/", entry.name))
         .collect();
 
     let mut candidates = Vec::new();
@@ -166,13 +166,13 @@ pub fn classify(
         if entry.kind.trim() == "writeback" {
             continue;
         }
-        let Some(parent) = writeback_parents
+        let Some(prefix) = writeback_prefixes
             .iter()
-            .find(|parent| entry.name.starts_with(&format!("{parent}/")))
+            .find(|prefix| entry.name.starts_with(prefix.as_str()))
         else {
             continue;
         };
-        let relative = entry.name[parent.len() + 1..].to_string();
+        let relative = entry.name[prefix.len()..].to_string();
         if relative.contains('/') {
             skipped.push(skip(&entry.name, "not a direct writeback child"));
             continue;
@@ -266,17 +266,31 @@ impl DormantCleanupService {
             classify(&entries, &clients, &spares, config.min_age_hours, now);
 
         let mut confirmed = Vec::new();
+        // Ownership was just loaded for `classify`; reusing it here avoids a
+        // second round of per-candidate database queries. This plan is
+        // read-only - `run` re-verifies against live state before destroying.
+        let owners: HashSet<String> = clients
+            .iter()
+            .map(|name| name.trim().to_uppercase())
+            .collect();
         for candidate in candidates {
-            match self
-                .live_skip_reason(&candidate.dataset, &candidate.client_name, &target_prefix)
-                .await
-            {
-                Ok(Some(reason)) => skipped.push(skip(&candidate.dataset, &reason)),
-                Ok(None) => confirmed.push(candidate),
-                Err(error) => skipped.push(skip(
+            let reason = if owners.contains(&candidate.client_name.trim().to_uppercase()) {
+                Some("a client with this name still exists".to_string())
+            } else if spares.contains(&candidate.dataset) {
+                Some("a prewarmed spare still owns it".to_string())
+            } else {
+                match self.export_skip_reason(
                     &candidate.dataset,
-                    &format!("ownership could not be verified: {error:#}"),
-                )),
+                    &candidate.client_name,
+                    &target_prefix,
+                ) {
+                    Ok(reason) => reason,
+                    Err(error) => Some(format!("ownership could not be verified: {error:#}")),
+                }
+            };
+            match reason {
+                Some(reason) => skipped.push(skip(&candidate.dataset, &reason)),
+                None => confirmed.push(candidate),
             }
         }
 
@@ -395,6 +409,16 @@ impl DormantCleanupService {
         if self.spare_owns(dataset).await? {
             return Ok(Some("a prewarmed spare still owns it".to_string()));
         }
+        self.export_skip_reason(dataset, client_name, target_prefix)
+    }
+
+    /// Export and mount checks that do not need database ownership.
+    fn export_skip_reason(
+        &self,
+        dataset: &str,
+        client_name: &str,
+        target_prefix: &str,
+    ) -> Result<Option<String>> {
         let target_iqn = format!(
             "{}:client.{}",
             target_prefix,

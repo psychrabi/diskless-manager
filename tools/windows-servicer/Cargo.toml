@@ -8,10 +8,11 @@ default-run = "diskless-windows-servicer"
 
 [features]
 default = ["gui", "service"]
-gui = ["service", "dep:eframe", "dep:sha2"]
+gui = ["service", "dep:eframe", "operator-gui"]
 service = ["windows-servicer"]
 windows-servicer = []
-winpe = ["windows-servicer"]
+winpe = ["windows-servicer", "operator-gui", "windows-sys/Win32_System_LibraryLoader", "windows-sys/Win32_UI_Input_KeyboardAndMouse"]
+operator-gui = []
 
 [[bin]]
 name = "diskless-windows-servicer"
@@ -20,7 +21,7 @@ path = "src/main.rs"
 [[bin]]
 name = "diskless-windows-servicer-gui"
 path = "src/bin/diskless-windows-servicer-gui.rs"
-required-features = ["gui"]
+required-features = ["operator-gui"]
 
 [dependencies]
 anyhow = "1.0.100"
@@ -29,11 +30,14 @@ serde_json = "1.0"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "system-proxy"] }
 tempfile = "3"
 zip = "2.2"
+# Image preparation hashes request payloads, and that module is compiled into
+# every helper build. Keeping the crate portable lets the shared arming code be
+# linted and tested on a non-Windows host.
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_EventLog", "Win32_System_Services", "Win32_System_Threading", "Win32_Devices_DeviceAndDriverInstallation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinHttp", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 eframe = { version = "0.29", optional = true }
-sha2 = { version = "0.10", optional = true }
 
 [profile.release]
 codegen-units = 1

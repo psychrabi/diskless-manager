@@ -113,7 +113,16 @@ pub fn associated_service_names_for_architecture(
     let text = decode_inf_bytes(&fs::read(path)?);
     let sections = parse_sections(&text);
     let strings = collect_strings(&sections);
-    let service_sections = service_sections_for_architecture(&sections, architecture)?;
+    associated_services(
+        service_sections_for_architecture(&sections, architecture)?,
+        &strings,
+    )
+}
+
+fn associated_services<'a>(
+    service_sections: impl IntoIterator<Item = &'a InfSection>,
+    strings: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
     let mut declarations = Vec::new();
     for section in service_sections {
         let mut names = BTreeSet::new();
@@ -126,7 +135,7 @@ pub fn associated_service_names_for_architecture(
             }
             let fields = split_csv(value)
                 .iter()
-                .map(|field| expand_tokens(field, &strings))
+                .map(|field| expand_tokens(field, strings))
                 .collect::<Vec<_>>();
             if fields.first().is_some_and(|name| !name.is_empty())
                 && fields
@@ -166,6 +175,101 @@ pub fn boot_service_profiles_for_architecture(
     boot_service_profiles_impl(path, Some(architecture), hardware_id_groups)
 }
 
+/// Read associated services only from network INF models that match the observed NIC.
+pub(crate) fn installed_boot_nic_services(
+    path: &Path,
+    architecture: &str,
+    hardware_id_groups: &[Vec<String>],
+) -> Result<Vec<String>> {
+    let text = decode_inf_bytes(&fs::read(path)?);
+    if !parse_inf(&text).is_network_class {
+        return Ok(Vec::new());
+    }
+    let sections = parse_sections(&text);
+    let strings = collect_strings(&sections);
+    let installs = matching_model_installs(&sections, &strings, architecture, hardware_id_groups)?;
+    let services = service_sections_for_architecture(&sections, architecture)?;
+    associated_services(
+        services
+            .into_iter()
+            .filter(|section| service_matches_install(section, &installs)),
+        &strings,
+    )
+}
+
+fn service_matches_install(section: &InfSection, installs: &BTreeSet<String>) -> bool {
+    let name = section.name.to_ascii_lowercase();
+    installs.iter().any(|install| {
+        name.strip_prefix(install.as_str())
+            .is_some_and(|tail| tail == ".services" || tail.starts_with(".nt"))
+    })
+}
+
+fn matching_model_installs(
+    sections: &BTreeMap<String, InfSection>,
+    strings: &BTreeMap<String, String>,
+    architecture: &str,
+    hardware_id_groups: &[Vec<String>],
+) -> Result<BTreeSet<String>> {
+    let target = architecture_token(architecture)?;
+    let mut models = Vec::new();
+    for model in discover_model_sections(sections, strings) {
+        if model
+            .split('.')
+            .any(|part| matches!(part, "ntamd64" | "ntx86" | "ntarm64") && part != target)
+        {
+            continue;
+        }
+        for (_, value) in sections[&model]
+            .lines
+            .iter()
+            .filter_map(|line| split_assignment(line))
+        {
+            let mut fields = split_csv(value)
+                .into_iter()
+                .map(|field| expand_tokens(&field, strings));
+            if let Some(install) = fields.next() {
+                models.push((
+                    install.to_ascii_lowercase(),
+                    fields
+                        .map(|id| normalize_device_id(&id))
+                        .collect::<Vec<_>>(),
+                ));
+            }
+        }
+    }
+    let mut matched_installs = BTreeSet::new();
+    for group in hardware_id_groups {
+        let ids: Vec<_> = group.iter().map(|id| normalize_device_id(id)).collect();
+        let mut best = None;
+        let mut matches = BTreeSet::new();
+        for (install, model_ids) in &models {
+            for (index, model_id) in model_ids.iter().enumerate() {
+                if !looks_like_device_id(model_id)
+                    || !ids.iter().any(|id| {
+                        id == model_id
+                            || id
+                                .strip_prefix(model_id)
+                                .is_some_and(|tail| tail.starts_with('&'))
+                    })
+                {
+                    continue;
+                }
+                let rank = (index == 0, model_id.matches('&').count());
+                if Some(rank) > best {
+                    matches.clear();
+                    best = Some(rank);
+                }
+                if best == Some(rank) {
+                    matches.insert(install.as_str());
+                }
+            }
+        }
+        matched_installs.extend(matches.into_iter().map(str::to_owned));
+    }
+    Ok(matched_installs)
+}
+
 fn boot_service_profiles_impl(
     path: &Path,
     architecture: Option<&str>,
@@ -183,70 +287,10 @@ fn boot_service_profiles_impl(
             .collect(),
     };
     if let Some(architecture) = architecture.filter(|_| !hardware_id_groups.is_empty()) {
-        let target = architecture_token(architecture)?;
-        let mut models = Vec::new();
-        for model in discover_model_sections(&sections, &strings) {
-            if model
-                .split('.')
-                .any(|part| matches!(part, "ntamd64" | "ntx86" | "ntarm64") && part != target)
-            {
-                continue;
-            }
-            for (_, value) in sections[&model]
-                .lines
-                .iter()
-                .filter_map(|line| split_assignment(line))
-            {
-                let mut fields = split_csv(value)
-                    .into_iter()
-                    .map(|field| expand_tokens(&field, &strings));
-                if let Some(install) = fields.next() {
-                    models.push((
-                        install.to_ascii_lowercase(),
-                        fields
-                            .map(|id| normalize_device_id(&id))
-                            .collect::<Vec<_>>(),
-                    ));
-                }
-            }
-        }
-        let mut matched_installs = BTreeSet::new();
-        for group in hardware_id_groups {
-            let ids: Vec<_> = group.iter().map(|id| normalize_device_id(id)).collect();
-            let mut best = None;
-            let mut matches = BTreeSet::new();
-            for (install, model_ids) in &models {
-                for (index, model_id) in model_ids.iter().enumerate() {
-                    if !looks_like_device_id(model_id)
-                        || !ids.iter().any(|id| {
-                            id == model_id
-                                || id
-                                    .strip_prefix(model_id)
-                                    .is_some_and(|tail| tail.starts_with('&'))
-                        })
-                    {
-                        continue;
-                    }
-                    let rank = (index == 0, model_id.matches('&').count());
-                    if Some(rank) > best {
-                        matches.clear();
-                        best = Some(rank);
-                    }
-                    if best == Some(rank) {
-                        matches.insert(install.as_str());
-                    }
-                }
-            }
-            matched_installs.extend(matches);
-        }
+        let matched_installs =
+            matching_model_installs(&sections, &strings, architecture, hardware_id_groups)?;
         if !matched_installs.is_empty() {
-            service_sections.retain(|section| {
-                let name = section.name.to_ascii_lowercase();
-                matched_installs.iter().any(|install| {
-                    name.strip_prefix(*install)
-                        .is_some_and(|tail| tail == ".services" || tail.starts_with(".nt"))
-                })
-            });
+            service_sections.retain(|section| service_matches_install(section, &matched_installs));
             anyhow::ensure!(
                 !service_sections.is_empty(),
                 "matched NIC model has no supported service section"

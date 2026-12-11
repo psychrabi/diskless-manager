@@ -190,16 +190,21 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
   const confirm = useConfirm();
 
   useEffect(() => {
-    try {
-      if (remember) {
-        const fields = Object.fromEntries(Object.entries(form).filter(([key]) => key !== "username" && key !== "password"));
-        localStorage.setItem(REMEMBER_KEY, JSON.stringify({ form: fields, imageMode, driverSource, driverInstallStrategy, selectedDriverIds }));
-      } else {
-        localStorage.removeItem(REMEMBER_KEY);
+    // `form` changes on every keystroke: debounce the synchronous localStorage
+    // write instead of serializing the whole form per character.
+    const timer = setTimeout(() => {
+      try {
+        if (remember) {
+          const fields = Object.fromEntries(Object.entries(form).filter(([key]) => key !== "username" && key !== "password"));
+          localStorage.setItem(REMEMBER_KEY, JSON.stringify({ form: fields, imageMode, driverSource, driverInstallStrategy, selectedDriverIds }));
+        } else {
+          localStorage.removeItem(REMEMBER_KEY);
+        }
+      } catch {
+        // Storage may be unavailable; keep the current form in memory.
       }
-    } catch {
-      // Storage may be unavailable; keep the current form in memory.
-    }
+    }, 300);
+    return () => clearTimeout(timer);
   }, [remember, form, imageMode, driverSource, driverInstallStrategy, selectedDriverIds]);
 
   useEffect(() => {

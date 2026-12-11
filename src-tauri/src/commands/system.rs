@@ -56,6 +56,14 @@ fn build_date() -> String {
 }
 
 pub async fn get_system_info() -> Result<SystemInfo, String> {
+    // uname/uptime subprocesses and /proc reads are blocking; keep them off
+    // the async request workers.
+    tokio::task::spawn_blocking(collect_system_info)
+        .await
+        .map_err(|error| format!("system info task failed: {error}"))
+}
+
+fn collect_system_info() -> SystemInfo {
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
@@ -96,7 +104,7 @@ pub async fn get_system_info() -> Result<SystemInfo, String> {
     let memory_total = parse_meminfo(&meminfo, "MemTotal:");
     let memory_available = parse_meminfo(&meminfo, "MemAvailable:");
 
-    Ok(SystemInfo {
+    SystemInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         build_date: build_date(),
         hostname,
@@ -106,7 +114,7 @@ pub async fn get_system_info() -> Result<SystemInfo, String> {
         cpu_count,
         memory_total,
         memory_available,
-    })
+    }
 }
 
 fn parse_meminfo(content: &str, key: &str) -> String {
@@ -186,7 +194,9 @@ pub async fn check_dependencies() -> Result<Vec<DependencyStatus>, String> {
     for (cmd, name) in dependencies {
         let cmd = cmd.to_string();
         let name = name.to_string();
-        handles.push(tokio::spawn(async move {
+        // `which`, package-manager probes, and process spawning are blocking;
+        // a blocking pool keeps them from starving the async workers.
+        handles.push(tokio::task::spawn_blocking(move || {
             let output = Command::new("which").arg(&cmd).output();
             let binary_found = output.map(|o| o.status.success()).unwrap_or(false);
             let installed = crate::platform::is_package_installed(distro, &name) || binary_found;
@@ -364,10 +374,20 @@ pub async fn get_network_interfaces() -> Result<Vec<String>, String> {
 }
 
 pub async fn get_interface_ip(interface: String) -> Result<Option<String>, String> {
-    Ok(crate::utils::network::get_interface_ip(&interface))
+    tokio::task::spawn_blocking(move || crate::utils::network::get_interface_ip(&interface))
+        .await
+        .map_err(|error| format!("interface address task failed: {error}"))
 }
 
 pub async fn detect_server_network() -> Result<NetworkDetection, String> {
+    // Enumerates interfaces through `ip`/`hostname` subprocesses; run it on the
+    // blocking pool instead of an async worker.
+    tokio::task::spawn_blocking(collect_server_network)
+        .await
+        .map_err(|error| format!("network detection task failed: {error}"))
+}
+
+fn collect_server_network() -> NetworkDetection {
     let interfaces_names = crate::utils::network::list_interfaces();
     let mut interfaces = Vec::new();
     let mut primary_interface = None;
@@ -375,8 +395,7 @@ pub async fn detect_server_network() -> Result<NetworkDetection, String> {
     let mut primary_mask = None;
 
     for name in interfaces_names {
-        let ip = crate::utils::network::get_interface_ip(&name);
-        let mask = crate::utils::network::get_interface_mask(&name);
+        let (ip, mask) = crate::utils::network::get_interface_ip_and_mask(&name);
 
         if primary_interface.is_none() && ip.is_some() {
             primary_interface = Some(name.clone());
@@ -398,7 +417,7 @@ pub async fn detect_server_network() -> Result<NetworkDetection, String> {
     let gateway = crate::utils::network::get_gateway();
     let dns = crate::utils::network::get_dns();
 
-    Ok(NetworkDetection {
+    NetworkDetection {
         interfaces,
         primary_interface,
         primary_ip,
@@ -407,7 +426,7 @@ pub async fn detect_server_network() -> Result<NetworkDetection, String> {
         dns,
         hostname,
         domain,
-    })
+    }
 }
 
 /// Test SSH connectivity to a remote host

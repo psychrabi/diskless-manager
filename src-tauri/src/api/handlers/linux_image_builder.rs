@@ -1,3 +1,4 @@
+use crate::api::error::{require_admin, ApiResult};
 use axum::{
     extract::{Extension, State},
     http::StatusCode,
@@ -13,8 +14,6 @@ use crate::{
     state::AppState,
     types::Claims,
 };
-
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
 const WORKFLOW_RESOURCE: &str = "linux-image-builder";
 
@@ -42,18 +41,6 @@ pub struct LinuxImagePreflightResponse {
     pub distro: String,
     pub minimum_size_gb: u64,
     pub target_size_gb: u64,
-}
-
-fn require_admin(claims: &Claims) -> ApiResult<()> {
-    if claims.is_admin() {
-        Ok(())
-    } else {
-        Err(api_error(
-            StatusCode::FORBIDDEN,
-            "Administrator access required",
-            Value::Null,
-        ))
-    }
 }
 
 async fn linux_iso_path(state: &AppState, media_id: &str) -> ApiResult<PathBuf> {

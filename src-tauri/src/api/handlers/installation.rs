@@ -408,11 +408,16 @@ pub async fn adaptation(
     Path((id, token)): Path<(String, String)>,
     Json(request): Json<AdaptationInventory>,
 ) -> Result<Json<Value>, ApiError> {
-    InstallationService::new(state)
+    match InstallationService::new(state)
         .adaptation_manifest(&id, &token, peer.ip(), request)
         .await
-        .map(Json)
-        .map_err(|_| error(StatusCode::FORBIDDEN, "Adaptation request denied; verify session state, media recipe and assigned client address"))
+    {
+        Ok(v) => Ok(Json(v)),
+        Err(_) => Err(error(
+            StatusCode::FORBIDDEN,
+            "Adaptation request denied; verify session state, media recipe and assigned client address",
+        )),
+    }
 }
 
 pub async fn adaptation_bundle(

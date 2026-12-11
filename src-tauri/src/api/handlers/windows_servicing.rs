@@ -12,7 +12,7 @@ use crate::persistence::repositories::windows_hardware;
 use crate::persistence::{InstallerMediaRepository, InstallerMediaType, StructuralValidationState};
 use crate::{
     infrastructure::pxe::{
-        boot_arm_config_for_nics, select_managed_image_driver_ids, windows_servicing_available,
+        boot_arm_config_for_client, select_managed_image_driver_ids, windows_servicing_available,
         NetworkDriverInjectionPlugin, RemoteWindowsCapabilitiesRequest,
         RemoteWindowsCatalogPreparationResult, RemoteWindowsServicer,
         RemoteWindowsServicingCapabilities, RemoteWindowsServicingRequest, StagedDriverPackage,
@@ -64,30 +64,103 @@ fn normalize_mac(value: &str) -> String {
         .collect()
 }
 
+/// Boot NIC facts recorded for one client.
+///
+/// The hardware IDs select a driver family; `boot_nic_instance_ids` is that
+/// client's own PnP device path (PCI location included) and is what makes its
+/// prepared revision specific to the machine instead of the family.
+#[derive(Debug)]
+struct AssignmentBootInventory {
+    boot_nic_ids: Vec<String>,
+    architecture: String,
+    boot_nic_instance_ids: Vec<String>,
+}
+
 async fn load_assignment_boot_inventory(
     pool: &sqlx::SqlitePool,
     target_mac: &str,
-) -> anyhow::Result<Option<(Vec<String>, String)>> {
+) -> anyhow::Result<Option<AssignmentBootInventory>> {
     let normalized_mac = normalize_mac(target_mac);
-    let report: Option<(String, String)> =
-        windows_hardware::verified_nic_by_mac(pool, &normalized_mac)
-            .await
-            .context("failed to read verified Windows Boot NIC report")?;
-    let record = if let Some(report) = report {
-        Some(report)
-    } else {
-        windows_hardware::inventory_nic_by_normalized_mac(pool, &normalized_mac)
-            .await
-            .context("failed to read preboot Boot NIC inventory")?
+    let record = windows_hardware::boot_nic_by_normalized_mac(pool, &normalized_mac)
+        .await
+        .context("failed to read Boot NIC evidence")?;
+    let Some((ids, architecture, instance_id)) = record else {
+        return Ok(None);
     };
-    record
-        .map(|(ids, architecture)| {
-            let ids: Vec<String> = serde_json::from_str(&ids)
-                .context("stored Boot NIC hardware IDs are invalid JSON")?;
-            anyhow::ensure!(!ids.is_empty(), "stored Boot NIC inventory is empty");
-            Ok((ids, architecture))
-        })
-        .transpose()
+    let boot_nic_ids: Vec<String> =
+        serde_json::from_str(&ids).context("stored Boot NIC hardware IDs are invalid JSON")?;
+    anyhow::ensure!(
+        !boot_nic_ids.is_empty(),
+        "stored Boot NIC inventory is empty"
+    );
+    Ok(Some(AssignmentBootInventory {
+        boot_nic_ids,
+        architecture,
+        boot_nic_instance_ids: instance_id
+            .into_iter()
+            .filter(|instance| !instance.trim().is_empty())
+            .collect(),
+    }))
+}
+
+/// Boot contract prepared for exactly one client.
+#[derive(Debug)]
+struct ClientPreparationScope {
+    /// Hardware and compatible IDs of the client's Boot NIC, used as the
+    /// revision's NIC scope and as the worker's expected Boot NIC IDs.
+    boot_nic_ids: Vec<String>,
+    /// One group per adapter the client reported.
+    boot_nic_groups: Vec<Vec<String>>,
+    package_ids: Vec<String>,
+    boot_arm: WindowsBootArmConfig,
+}
+
+/// Select driver packages and the boot-arm plan for the assigning client.
+///
+/// The scope is that client's own adapter set and device identity, never the
+/// union of every known client: a revision is a per-client boot contract, so
+/// mixing inventories would tie one machine's revision to another machine's
+/// hardware and let two clients share a revision armed for only one of them.
+fn assignment_preparation_scope(
+    packages: &[crate::infrastructure::pxe::NetworkDriverPackage],
+    inventory: &AssignmentBootInventory,
+    strategy: crate::infrastructure::pxe::WindowsDriverInstallStrategy,
+) -> anyhow::Result<ClientPreparationScope> {
+    // A revision that holds only a driver family is not valid for a machine
+    // whose adapter sits at another PCI location, so preparation refuses to
+    // build one instead of emitting a revision that can fail at boot.
+    anyhow::ensure!(
+        !inventory.boot_nic_instance_ids.is_empty(),
+        "no Boot NIC device instance is recorded for this client; run a WinPE inventory boot for the client so preparation can arm its own adapter, then prepare the drivers again"
+    );
+    let package_ids = select_managed_image_driver_ids(
+        packages,
+        &inventory.boot_nic_ids,
+        std::slice::from_ref(&inventory.architecture),
+        &[],
+    )
+    .map_err(anyhow::Error::msg)?;
+    let boot_nic_groups = vec![inventory.boot_nic_ids.clone()];
+    let mut boot_arm = boot_arm_config_for_client(
+        packages,
+        &package_ids,
+        &boot_nic_groups,
+        &inventory.boot_nic_instance_ids,
+    )?;
+    // `offline_dism` has no live adapter to copy the identity from, so the
+    // worker must stage the client's own device instance into the offline
+    // hive and fail when it cannot. The WinPE adaptation strategy writes the
+    // identity from the running adapter instead.
+    boot_arm.require_boot_nic_identity = matches!(
+        strategy,
+        crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism
+    );
+    Ok(ClientPreparationScope {
+        boot_nic_ids: inventory.boot_nic_ids.clone(),
+        boot_nic_groups,
+        package_ids,
+        boot_arm,
+    })
 }
 
 async fn load_managed_driver_inventory(
@@ -108,27 +181,6 @@ async fn load_managed_driver_inventory(
             Ok((mac, ids, architecture))
         })
         .collect()
-}
-
-fn select_shared_assignment_driver_ids(
-    packages: &[crate::infrastructure::pxe::NetworkDriverPackage],
-    inventory: &[(String, Vec<String>, String)],
-) -> Result<Vec<String>, String> {
-    let mut selected = BTreeSet::new();
-    for (mac, boot_nic_ids, architecture) in inventory {
-        let ids = select_managed_image_driver_ids(
-            packages,
-            boot_nic_ids,
-            std::slice::from_ref(architecture),
-            &[],
-        )
-        .map_err(|error| format!("client inventory {mac}: {error}"))?;
-        selected.extend(ids);
-    }
-    if selected.is_empty() {
-        return Err("no Windows Boot NIC inventory is available".to_string());
-    }
-    Ok(selected.into_iter().collect())
 }
 
 #[derive(Debug, Serialize)]
@@ -304,6 +356,7 @@ pub async fn prepare_image_remote_catalog(
         iscsi: None,
         reporter: None,
         driver_install_strategy: WindowsDriverInstallStrategy::OfflineDism,
+        prefer_installed_boot_drivers: false,
         // Catalog preparation builds a master image; per-client identity
         // belongs to the clone that boots it, not to the master.
         personalization: None,
@@ -474,45 +527,21 @@ pub async fn prepare_windows_assignment(
         );
 
         let target_mac = request.mac.clone();
-        let Some((boot_nic_ids, architecture)) =
-            load_assignment_boot_inventory(&state.db_pool, &target_mac).await?
+        let Some(inventory) = load_assignment_boot_inventory(&state.db_pool, &target_mac).await?
         else {
             anyhow::bail!("no Boot NIC inventory is recorded for client MAC '{target_mac}'");
         };
-
-        // Build one common revision from every known Windows Boot NIC, including
-        // clients that have inventoried in WinPE but are not enrolled yet. The
-        // target's verified report wins over its older preboot record.
-        let mut inventory = load_managed_driver_inventory(&state.db_pool).await?;
-        inventory.retain(|(mac, _, _)| normalize_mac(mac) != normalize_mac(&target_mac));
-        inventory.push((
-            target_mac.clone(),
-            boot_nic_ids,
-            architecture,
-        ));
-        inventory.sort_by_key(|(mac, _, _)| normalize_mac(mac));
-        let boot_nic_ids = inventory
-            .iter()
-            .flat_map(|(_, ids, _)| ids.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let shared_boot_nic_groups = inventory
-            .iter()
-            .map(|(_, ids, _)| ids.clone())
-            .collect::<Vec<_>>();
         let root = settings.http.root_dir.clone();
-        let (package_ids, packages, boot_arm) = tokio::task::spawn_blocking(move || {
+        // One client, one revision: the scope carries this client's own adapter
+        // IDs and device instance paths. Another machine with the same NIC
+        // family has a different instance path and therefore a different
+        // revision hash, so it never reuses this client's armed image.
+        let (scope, packages) = tokio::task::spawn_blocking(move || {
             let plugin = NetworkDriverInjectionPlugin::new(PathBuf::from(root));
             let catalog = plugin.list()?;
-            let ids = select_shared_assignment_driver_ids(&catalog, &inventory)
-                .map_err(anyhow::Error::msg)?;
-            let groups = inventory
-                .iter()
-                .map(|(_, ids, _)| ids.clone())
-                .collect::<Vec<_>>();
-            let boot_arm = boot_arm_config_for_nics(&catalog, &ids, &groups)?;
-            let packages = ids
+            let scope = assignment_preparation_scope(&catalog, &inventory, strategy)?;
+            let packages = scope
+                .package_ids
                 .iter()
                 .map(|id| {
                     Ok(StagedDriverPackage {
@@ -521,7 +550,7 @@ pub async fn prepare_windows_assignment(
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>((ids, packages, boot_arm))
+            Ok::<_, anyhow::Error>((scope, packages))
         })
         .await
         .context("driver catalog selection worker failed")?
@@ -533,6 +562,13 @@ pub async fn prepare_windows_assignment(
             }
         })?;
 
+        let ClientPreparationScope {
+            boot_nic_ids,
+            boot_nic_groups: shared_boot_nic_groups,
+            package_ids,
+            boot_arm,
+            ..
+        } = scope;
         let planned = crate::application::windows_servicing::plan_driver_revision_with_scope(
             &source.id,
             snapshot_name,
@@ -1024,13 +1060,317 @@ pub async fn list_revisions(
 #[cfg(test)]
 mod automatic_assignment_tests {
     use super::{
-        load_assignment_boot_inventory, load_managed_driver_inventory, reusable_revision_snapshot,
-        select_shared_assignment_driver_ids,
+        assignment_preparation_scope, load_assignment_boot_inventory,
+        load_managed_driver_inventory, reusable_revision_snapshot, AssignmentBootInventory,
     };
     use crate::infrastructure::pxe::{
-        boot_arm_config_for_nics, critical_device_for_boot_nic, NetworkDriverPackage,
+        boot_arm_config_for_nics, boot_arm_policy_digest, build_windows_boot_arm_plan,
+        critical_device_for_boot_nic, NetworkDriverPackage, RegistryArmChange,
+        WindowsBootInventory, WindowsDriverInstallStrategy,
     };
     use sqlx::sqlite::SqlitePoolOptions;
+
+    // One driver family, two machines: the INF and hardware IDs match, but the
+    // PCI location and the Enum instance path do not.
+    const REALTEK_IDS: &str = "PCI\\VEN_10EC&DEV_8125";
+    const REALTEK_INSTANCE_A: &str =
+        "PCI\\VEN_10EC&DEV_8125&SUBSYS_B0021F4C&REV_05\\4&11583659&0&10";
+    const REALTEK_INSTANCE_B: &str =
+        "PCI\\VEN_10EC&DEV_8125&SUBSYS_B0021F4C&REV_05\\4&2A3B4C5D&0&00E0";
+
+    fn realtek_package() -> NetworkDriverPackage {
+        serde_json::from_value(serde_json::json!({
+            "id": "realtek",
+            "name": "Realtek",
+            "service_name": "rt640x64",
+            "inf_files": ["rt640x64.inf"],
+            "architectures": ["x64"],
+            "hardware_ids": [REALTEK_IDS],
+            "compatible_ids": [REALTEK_IDS],
+            "catalog_files": ["rt640x64.cat"],
+            "imported_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    fn client_inventory(instance: &str) -> AssignmentBootInventory {
+        AssignmentBootInventory {
+            boot_nic_ids: vec![REALTEK_IDS.to_string()],
+            architecture: "x64".to_string(),
+            boot_nic_instance_ids: vec![instance.to_string()],
+        }
+    }
+
+    fn planned_revision(
+        inventory: &AssignmentBootInventory,
+        strategy: WindowsDriverInstallStrategy,
+    ) -> crate::core::image::ImageDriverRevision {
+        use crate::application::windows_servicing::plan_driver_revision_with_scope;
+        let packages = vec![realtek_package()];
+        let scope = assignment_preparation_scope(&packages, inventory, strategy).unwrap();
+        plan_driver_revision_with_scope(
+            "source",
+            "source-snapshot",
+            &scope.package_ids,
+            strategy,
+            &scope.boot_nic_ids,
+            &boot_arm_policy_digest(&scope.boot_arm),
+        )
+    }
+
+    /// Image state for the plan tests: one installed Realtek adapter from the
+    /// capture machine, so the plan has a network-class key to bind to. Neither
+    /// test client's own PCI location is in the image.
+    fn image_with_donor_adapter() -> WindowsBootInventory {
+        let donor = "ven_10ec&dev_8125&subsys_b0021f4c&rev_05";
+        let mut enum_pci_services = std::collections::BTreeMap::new();
+        enum_pci_services.insert(donor.to_string(), ["rt640x64".to_string()].into());
+        let mut enum_pci_driver_classes = std::collections::BTreeMap::new();
+        enum_pci_driver_classes.insert(
+            donor.to_string(),
+            "{4d36e972-e325-11ce-bfc1-08002be10318}\\0001".to_string(),
+        );
+        WindowsBootInventory {
+            active_control_set: "ControlSet001".into(),
+            native_nic_services: vec!["rt640x64".into()],
+            selected_nic_services: vec!["rt640x64".into()],
+            existing_services: vec!["rt640x64".into(), "iScsiPrt".into(), "Tcpip".into()],
+            driver_services: vec!["rt640x64".into(), "iScsiPrt".into()],
+            driver_boot_flags: Default::default(),
+            hive_dirty: false,
+            msiscsi_image_path: None,
+            wfp_lwf_start: None,
+            enum_pci_devices: vec![donor.into()],
+            // The capture machine's PCI location, which is neither test
+            // client's own instance.
+            enum_pci_instance_paths: vec![format!("{donor}\\4&D1E2F3A4&0&30")],
+            enum_pci_services,
+            enum_pci_driver_classes,
+            critical_device_database: Vec::new(),
+        }
+    }
+
+    /// Staged registry changes the strategy's worker would write for one
+    /// client, built from that client's own preparation scope.
+    fn staged_identity_changes(
+        inventory: &AssignmentBootInventory,
+        strategy: WindowsDriverInstallStrategy,
+    ) -> Vec<RegistryArmChange> {
+        let packages = vec![realtek_package()];
+        let scope = assignment_preparation_scope(&packages, inventory, strategy).unwrap();
+        build_windows_boot_arm_plan(&image_with_donor_adapter(), &scope.boot_arm)
+            .unwrap()
+            .changes
+    }
+
+    fn staged_instance_keys(changes: &[RegistryArmChange]) -> Vec<String> {
+        changes
+            .iter()
+            .filter(|change| change.key.contains("\\Enum\\PCI\\"))
+            .map(|change| change.key.to_ascii_lowercase())
+            .collect()
+    }
+
+    #[test]
+    fn clients_that_share_a_nic_family_get_distinct_prepared_revisions() {
+        let packages = vec![realtek_package()];
+        let client_a = assignment_preparation_scope(
+            &packages,
+            &client_inventory(REALTEK_INSTANCE_A),
+            WindowsDriverInstallStrategy::NexbootBootTime,
+        )
+        .unwrap();
+        let client_b = assignment_preparation_scope(
+            &packages,
+            &client_inventory(REALTEK_INSTANCE_B),
+            WindowsDriverInstallStrategy::NexbootBootTime,
+        )
+        .unwrap();
+
+        // Same driver family, same package set, same hardware IDs.
+        assert_eq!(client_a.package_ids, client_b.package_ids);
+        assert_eq!(client_a.boot_nic_ids, client_b.boot_nic_ids);
+        // Each scope carries its own machine identity.
+        assert_eq!(
+            client_a.boot_arm.expected_boot_nic_instances,
+            vec![REALTEK_INSTANCE_A.to_string()]
+        );
+        assert_eq!(
+            client_b.boot_arm.expected_boot_nic_instances,
+            vec![REALTEK_INSTANCE_B.to_string()]
+        );
+        assert!(boot_arm_policy_digest(&client_a.boot_arm).contains("nic_instances=pci\\ven_10ec"));
+        assert_ne!(
+            boot_arm_policy_digest(&client_a.boot_arm),
+            boot_arm_policy_digest(&client_b.boot_arm),
+            "the client's own device instance must be part of the boot contract"
+        );
+
+        for strategy in [
+            WindowsDriverInstallStrategy::NexbootBootTime,
+            WindowsDriverInstallStrategy::OfflineDism,
+        ] {
+            let revision_a = planned_revision(&client_inventory(REALTEK_INSTANCE_A), strategy);
+            let revision_b = planned_revision(&client_inventory(REALTEK_INSTANCE_B), strategy);
+            assert_ne!(
+                revision_a.driver_set_hash, revision_b.driver_set_hash,
+                "two clients on one image must not share an armed revision ({strategy:?})"
+            );
+        }
+    }
+
+    /// Both preparation strategies must hand the client a revision that stages
+    /// that client's own device instance. The assertion reads the registry
+    /// changes the strategy's worker would write, not only the revision hash.
+    #[test]
+    fn both_strategies_stage_each_clients_own_device_instance() {
+        // The instance path already carries the `PCI\` bus prefix.
+        let instance_a = format!(
+            "controlset001\\enum\\pci\\{}",
+            REALTEK_INSTANCE_A
+                .strip_prefix("PCI\\")
+                .unwrap()
+                .to_ascii_lowercase()
+        );
+        let instance_b = format!(
+            "controlset001\\enum\\pci\\{}",
+            REALTEK_INSTANCE_B
+                .strip_prefix("PCI\\")
+                .unwrap()
+                .to_ascii_lowercase()
+        );
+        for strategy in [
+            WindowsDriverInstallStrategy::NexbootBootTime,
+            WindowsDriverInstallStrategy::OfflineDism,
+        ] {
+            let changes_a =
+                staged_identity_changes(&client_inventory(REALTEK_INSTANCE_A), strategy);
+            let changes_b =
+                staged_identity_changes(&client_inventory(REALTEK_INSTANCE_B), strategy);
+            let keys_a = staged_instance_keys(&changes_a);
+            let keys_b = staged_instance_keys(&changes_b);
+            assert!(
+                keys_a.iter().any(|key| key.ends_with(&instance_a)),
+                "{strategy:?} did not stage client A's device instance: {keys_a:?}"
+            );
+            assert!(
+                !keys_a.iter().any(|key| key.ends_with(&instance_b)),
+                "{strategy:?} staged another client's device instance for A"
+            );
+            assert!(
+                keys_b.iter().any(|key| key.ends_with(&instance_b)),
+                "{strategy:?} did not stage client B's device instance: {keys_b:?}"
+            );
+            assert!(
+                !keys_b.iter().any(|key| key.ends_with(&instance_a)),
+                "{strategy:?} staged another client's device instance for B"
+            );
+            // The staged instance carries the driver binding that makes it
+            // bootable, taken from the image's own installed adapter.
+            for changes in [&changes_a, &changes_b] {
+                let names: Vec<&str> = changes
+                    .iter()
+                    .filter(|change| change.key.contains("\\Enum\\PCI\\"))
+                    .map(|change| change.name.as_str())
+                    .collect();
+                assert!(names.contains(&"HardwareID"), "{names:?}");
+                assert!(names.contains(&"Service"), "{names:?}");
+                assert!(names.contains(&"ClassGUID"), "{names:?}");
+                assert!(names.contains(&"Driver"), "{names:?}");
+            }
+        }
+    }
+
+    /// `offline_dism` must refuse an image that has no installed adapter to
+    /// bind the client's instance to, instead of publishing a revision that
+    /// cannot start that NIC before the iSCSI root.
+    #[test]
+    fn offline_dism_refuses_an_image_without_a_driver_binding_for_the_instance() {
+        let packages = vec![realtek_package()];
+        let mut image = image_with_donor_adapter();
+        image.enum_pci_services.clear();
+        image.enum_pci_driver_classes.clear();
+        image.enum_pci_devices.clear();
+        image.enum_pci_instance_paths.clear();
+
+        let scope = assignment_preparation_scope(
+            &packages,
+            &client_inventory(REALTEK_INSTANCE_A),
+            WindowsDriverInstallStrategy::OfflineDism,
+        )
+        .unwrap();
+        let error = build_windows_boot_arm_plan(&image, &scope.boot_arm).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no installed rt640x64 adapter"),
+            "{error:#}"
+        );
+
+        // The WinPE adaptation strategy writes the identity from the live
+        // adapter, so it plans without a donor instead of failing.
+        let scope = assignment_preparation_scope(
+            &packages,
+            &client_inventory(REALTEK_INSTANCE_A),
+            WindowsDriverInstallStrategy::NexbootBootTime,
+        )
+        .unwrap();
+        assert!(build_windows_boot_arm_plan(&image, &scope.boot_arm).is_ok());
+    }
+
+    /// A client with no recorded device instance must get an actionable
+    /// failure, never a driver-family-only revision.
+    #[test]
+    fn preparation_refuses_a_client_without_a_recorded_device_instance() {
+        let packages = vec![realtek_package()];
+        let mut inventory = client_inventory(REALTEK_INSTANCE_A);
+        inventory.boot_nic_instance_ids.clear();
+        for strategy in [
+            WindowsDriverInstallStrategy::NexbootBootTime,
+            WindowsDriverInstallStrategy::OfflineDism,
+        ] {
+            let error = assignment_preparation_scope(&packages, &inventory, strategy).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("no Boot NIC device instance is recorded")
+                    && message.contains("WinPE inventory boot"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn preparation_refuses_another_clients_device_instance() {
+        let packages = vec![realtek_package()];
+        let mut inventory = client_inventory(REALTEK_INSTANCE_A);
+        inventory.boot_nic_instance_ids =
+            vec!["PCI\\VEN_8086&DEV_15F3\\3&11583659&0&FE".to_string()];
+        let error = assignment_preparation_scope(
+            &packages,
+            &inventory,
+            WindowsDriverInstallStrategy::OfflineDism,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not match any armed Boot NIC hardware ID"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn preparation_requires_a_driver_package_for_the_assigning_client() {
+        let packages = vec![realtek_package()];
+        let mut inventory = client_inventory(REALTEK_INSTANCE_A);
+        inventory.boot_nic_ids = vec!["PCI\\VEN_9999&DEV_9999".to_string()];
+        let error = assignment_preparation_scope(
+            &packages,
+            &inventory,
+            WindowsDriverInstallStrategy::OfflineDism,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("VEN_9999&DEV_9999"),
+            "{error:#}"
+        );
+    }
 
     #[tokio::test]
     async fn assignment_rejects_unpublished_sources_before_driver_inspection() {
@@ -1100,8 +1440,8 @@ mod automatic_assignment_tests {
         }
     }
 
-    /// A common revision is stable when the same client inventory is loaded in
-    /// a different order, and expands when a new adapter is added.
+    /// The hash scope orders and normalizes IDs so a re-read of the same
+    /// inventory is stable, and a changed adapter or policy is not.
     #[test]
     fn prepared_revision_is_scoped_to_the_shared_boot_nic_set() {
         use crate::application::windows_servicing::plan_driver_revision_with_scope;
@@ -1185,28 +1525,15 @@ mod automatic_assignment_tests {
             }
         ]))
         .unwrap();
-        let inventory = vec![
-            (
-                "02:00:00:00:00:01".to_string(),
-                vec![
-                    "PCI\\VEN_10EC&DEV_8125&SUBSYS_B0021F4C&REV_05".to_string(),
-                    "PCI\\VEN_10EC&DEV_8125&SUBSYS_B0021F4C".to_string(),
-                    "PCI\\VEN_10EC&DEV_8125".to_string(),
-                ],
-                "x64".to_string(),
-            ),
-            (
-                "02:00:00:00:00:02".to_string(),
-                vec!["PCI\\VEN_8086&DEV_15F3".to_string()],
-                "x64".to_string(),
-            ),
+        let groups = vec![
+            vec![
+                "PCI\\VEN_10EC&DEV_8125&SUBSYS_B0021F4C&REV_05".to_string(),
+                "PCI\\VEN_10EC&DEV_8125&SUBSYS_B0021F4C".to_string(),
+                "PCI\\VEN_10EC&DEV_8125".to_string(),
+            ],
+            vec!["PCI\\VEN_8086&DEV_15F3".to_string()],
         ];
-        let selected = select_shared_assignment_driver_ids(&packages, &inventory).unwrap();
-        assert_eq!(selected, vec!["intel", "realtek"]);
-        let groups = inventory
-            .iter()
-            .map(|(_, ids, _)| ids.clone())
-            .collect::<Vec<_>>();
+        let selected = vec!["intel".to_string(), "realtek".to_string()];
         let config = boot_arm_config_for_nics(&packages, &selected, &groups).unwrap();
         assert_eq!(config.expected_boot_nic_groups.len(), 2);
         assert!(config.require_boot_nic_binding);
@@ -1298,36 +1625,6 @@ mod automatic_assignment_tests {
         .is_none());
     }
 
-    #[test]
-    fn shared_assignment_requires_driver_coverage_for_every_client() {
-        let packages: Vec<NetworkDriverPackage> = serde_json::from_value(serde_json::json!([
-            {"id":"pkg-a","name":"A","inf_files":["a.inf"],"architectures":["x64"],"hardware_ids":["PCI\\VEN_1234&DEV_0001"],"catalog_files":["a.cat"],"imported_at":"2026-01-01T00:00:00Z"},
-            {"id":"pkg-b","name":"B","inf_files":["b.inf"],"architectures":["x64"],"hardware_ids":["PCI\\VEN_1234&DEV_0002"],"catalog_files":["b.cat"],"imported_at":"2026-01-01T00:00:00Z"}
-        ]))
-        .unwrap();
-        let inventory = vec![
-            (
-                "02:00:00:00:00:01".into(),
-                vec!["PCI\\VEN_9999&DEV_9999".into()],
-                "x64".into(),
-            ),
-            (
-                "02:00:00:00:00:02".into(),
-                vec!["PCI\\VEN_1234&DEV_0002".into()],
-                "x64".into(),
-            ),
-        ];
-
-        assert!(select_shared_assignment_driver_ids(&packages, &inventory)
-            .unwrap_err()
-            .contains("02:00:00:00:00:01"));
-        let covered = vec![inventory[1].clone()];
-        assert_eq!(
-            select_shared_assignment_driver_ids(&packages, &covered).unwrap(),
-            vec!["pkg-b"]
-        );
-    }
-
     #[tokio::test]
     async fn assignment_prefers_verified_client_report_to_stale_preboot_inventory() {
         let pool = SqlitePoolOptions::new()
@@ -1339,12 +1636,12 @@ mod automatic_assignment_tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE windows_driver_reports (client_id TEXT, boot_nic_ids TEXT, architecture TEXT)")
+        sqlx::query("CREATE TABLE windows_driver_reports (client_id TEXT, boot_nic_ids TEXT, architecture TEXT, boot_nic_instance_id TEXT, reported_at TEXT)")
             .execute(&pool)
             .await
             .unwrap();
         sqlx::query(
-            "CREATE TABLE windows_nic_inventory (mac TEXT, boot_nic_ids TEXT, architecture TEXT)",
+            "CREATE TABLE windows_nic_inventory (mac TEXT, boot_nic_ids TEXT, architecture TEXT, boot_nic_instance_id TEXT, observed_at TEXT)",
         )
         .execute(&pool)
         .await
@@ -1353,11 +1650,15 @@ mod automatic_assignment_tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO windows_driver_reports (client_id, boot_nic_ids, architecture) VALUES ('client-1', '[\"PCI\\\\VEN_1234&DEV_0002\"]', 'x64')")
+        sqlx::query("INSERT INTO windows_driver_reports (client_id, boot_nic_ids, architecture, boot_nic_instance_id, reported_at) VALUES ('client-1', ?, 'x64', ?, ?)")
+            .bind(serde_json::json!(["PCI\\VEN_1234&DEV_0002"]).to_string())
+            .bind("PCI\\VEN_1234&DEV_0002\\3&11583659&0&FE")
+            .bind("2026-12-10T08:00:00+00:00")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO windows_nic_inventory (mac, boot_nic_ids, architecture) VALUES ('02:00:00:00:00:01', '[\"PCI\\\\VEN_1234&DEV_0001\"]', 'x64')")
+        sqlx::query("INSERT INTO windows_nic_inventory (mac, boot_nic_ids, architecture, observed_at) VALUES ('02:00:00:00:00:01', '[\"PCI\\\\VEN_1234&DEV_0001\"]', 'x64', ?)")
+            .bind("2026-12-09T08:00:00+00:00")
             .execute(&pool)
             .await
             .unwrap();
@@ -1371,8 +1672,14 @@ mod automatic_assignment_tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(inventory.0, vec!["PCI\\VEN_1234&DEV_0002"]);
-        assert_eq!(inventory.1, "x64");
+        assert_eq!(inventory.boot_nic_ids, vec!["PCI\\VEN_1234&DEV_0002"]);
+        assert_eq!(inventory.architecture, "x64");
+        // The verified report's own device instance travels with the
+        // inventory, so preparation can arm this machine and not its family.
+        assert_eq!(
+            inventory.boot_nic_instance_ids,
+            vec!["PCI\\VEN_1234&DEV_0002\\3&11583659&0&FE".to_string()]
+        );
 
         let managed_inventory = load_managed_driver_inventory(&pool).await.unwrap();
         assert_eq!(managed_inventory.len(), 2);
@@ -1382,13 +1689,88 @@ mod automatic_assignment_tests {
         assert_eq!(managed_inventory[1].1, vec!["PCI\\VEN_9999&DEV_9999"]);
     }
 
+    /// A WinPE inventory captured after the last Windows report describes the
+    /// machine's current adapter and must win, or re-preparing after an
+    /// adapter change arms the old PCI location and fails at boot.
     #[tokio::test]
-    async fn second_client_reuses_first_clients_published_winpe_revision() {
+    async fn assignment_prefers_newer_preboot_inventory_to_stale_client_report() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE clients (id TEXT PRIMARY KEY, mac TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE windows_driver_reports (client_id TEXT, boot_nic_ids TEXT, architecture TEXT, boot_nic_instance_id TEXT, reported_at TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE windows_nic_inventory (mac TEXT, boot_nic_ids TEXT, architecture TEXT, boot_nic_instance_id TEXT, observed_at TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO clients (id, mac) VALUES ('client-1', '02:00:00:00:00:01')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO windows_driver_reports (client_id, boot_nic_ids, architecture, boot_nic_instance_id, reported_at) VALUES ('client-1', ?, 'x64', ?, ?)")
+            .bind(serde_json::json!(["PCI\\VEN_1234&DEV_0001"]).to_string())
+            .bind("PCI\\VEN_1234&DEV_0001\\3&11583659&0&AA")
+            .bind("2026-12-09T08:00:00+00:00")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO windows_nic_inventory (mac, boot_nic_ids, architecture, boot_nic_instance_id, observed_at) VALUES ('02:00:00:00:00:01', ?, 'x64', ?, ?)")
+            .bind(serde_json::json!(["PCI\\VEN_1234&DEV_0002"]).to_string())
+            .bind("PCI\\VEN_1234&DEV_0002\\3&11583659&0&FE")
+            .bind("2026-12-10T08:00:00+00:00")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let inventory = load_assignment_boot_inventory(&pool, "02-00-00-00-00-01")
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(inventory.boot_nic_ids, vec!["PCI\\VEN_1234&DEV_0002"]);
+        assert_eq!(
+            inventory.boot_nic_instance_ids,
+            vec!["PCI\\VEN_1234&DEV_0002\\3&11583659&0&FE".to_string()]
+        );
+    }
+
+    /// Two clients that share one Windows image and one NIC family still get
+    /// separate revisions, because each revision carries that client's own PCI
+    /// location. Re-preparing one client must reuse its own revision and leave
+    /// the other client's revision untouched.
+    #[tokio::test]
+    async fn two_clients_on_one_image_get_separate_revisions_without_cross_invalidation() {
+        two_clients_on_one_image_keep_separate_revisions(
+            WindowsDriverInstallStrategy::NexbootBootTime,
+        )
+        .await;
+    }
+
+    /// The same isolation must hold for `offline_dism`, which stages the
+    /// device instance from the image instead of from a live adapter.
+    #[tokio::test]
+    async fn two_clients_on_one_image_get_separate_revisions_offline_dism() {
+        two_clients_on_one_image_keep_separate_revisions(WindowsDriverInstallStrategy::OfflineDism)
+            .await;
+    }
+
+    async fn two_clients_on_one_image_keep_separate_revisions(
+        strategy: WindowsDriverInstallStrategy,
+    ) {
         use crate::application::windows_servicing::{
             ensure_managed_revision_with_scope, publish_managed_revision,
         };
         use crate::core::image::{DriverRevisionStatus, Image, ImageFormat, ImageKind, OsType};
-        use crate::infrastructure::pxe::WindowsDriverInstallStrategy;
         use crate::persistence::repositories::image::ImageRepository;
 
         let pool = SqlitePoolOptions::new()
@@ -1455,38 +1837,118 @@ mod automatic_assignment_tests {
             repository.insert(&image).await.unwrap();
         }
 
-        let revision = ensure_managed_revision_with_scope(
+        let packages = vec![realtek_package()];
+        let client_a = assignment_preparation_scope(
+            &packages,
+            &client_inventory(REALTEK_INSTANCE_A),
+            strategy,
+        )
+        .unwrap();
+        let client_b = assignment_preparation_scope(
+            &packages,
+            &client_inventory(REALTEK_INSTANCE_B),
+            strategy,
+        )
+        .unwrap();
+        // Each client's worker stages its own device instance for this
+        // strategy, so the published revision is valid for that machine.
+        for (scope, instance) in [
+            (&client_a, REALTEK_INSTANCE_A),
+            (&client_b, REALTEK_INSTANCE_B),
+        ] {
+            let changes = build_windows_boot_arm_plan(&image_with_donor_adapter(), &scope.boot_arm)
+                .unwrap()
+                .changes;
+            let keys = staged_instance_keys(&changes);
+            // The instance path already carries the `PCI\` bus prefix.
+            let own = format!(
+                "controlset001\\enum\\pci\\{}",
+                instance.strip_prefix("PCI\\").unwrap().to_ascii_lowercase()
+            );
+            let other = if instance == REALTEK_INSTANCE_A {
+                REALTEK_INSTANCE_B
+            } else {
+                REALTEK_INSTANCE_A
+            };
+            let other = format!(
+                "controlset001\\enum\\pci\\{}",
+                other.strip_prefix("PCI\\").unwrap().to_ascii_lowercase()
+            );
+            assert!(keys.iter().any(|key| key.ends_with(&own)), "{keys:?}");
+            assert!(!keys.iter().any(|key| key.ends_with(&other)), "{keys:?}");
+        }
+        let revision_a = ensure_managed_revision_with_scope(
             &pool,
             "source",
             "source-snapshot",
-            &["pkg-a".into()],
-            WindowsDriverInstallStrategy::NexbootBootTime,
-            &["PCI\\VEN_1234&DEV_0001".into()],
-            "arm-policy",
+            &client_a.package_ids,
+            strategy,
+            &client_a.boot_nic_ids,
+            &boot_arm_policy_digest(&client_a.boot_arm),
         )
         .await
         .unwrap();
-        assert_eq!(revision.status, DriverRevisionStatus::Preparing);
-        publish_managed_revision(&pool, &revision.id, "published")
+        let revision_b = ensure_managed_revision_with_scope(
+            &pool,
+            "source",
+            "source-snapshot",
+            &client_b.package_ids,
+            strategy,
+            &client_b.boot_nic_ids,
+            &boot_arm_policy_digest(&client_b.boot_arm),
+        )
+        .await
+        .unwrap();
+        assert_eq!(revision_a.status, DriverRevisionStatus::Preparing);
+        assert_eq!(revision_b.status, DriverRevisionStatus::Preparing);
+        assert_ne!(
+            revision_a.id, revision_b.id,
+            "clients at different PCI locations must not share a prepared revision"
+        );
+        assert_ne!(revision_a.driver_set_hash, revision_b.driver_set_hash);
+
+        // Publish only client A's revision. It then reuses its own published
+        // image, while client B stays a separate, still-preparing revision.
+        publish_managed_revision(&pool, &revision_a.id, "published")
             .await
             .unwrap();
+        let reprepared_a = ensure_managed_revision_with_scope(
+            &pool,
+            "source",
+            "source-snapshot",
+            &client_a.package_ids,
+            strategy,
+            &client_a.boot_nic_ids,
+            &boot_arm_policy_digest(&client_a.boot_arm),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reprepared_a.id, revision_a.id);
+        assert_eq!(reprepared_a.status, DriverRevisionStatus::AwaitingTest);
+        assert_eq!(
+            reusable_revision_snapshot(&pool, reprepared_a.revision_image_id.as_deref().unwrap())
+                .await
+                .unwrap(),
+            ("tank/image/published".into(), "serviced-adaptation".into())
+        );
 
-        // Client B gets the same hash, published image and reusable snapshot.
-        let client_b_revision = repository
-            .find_driver_revision_by_hash("source", "source-snapshot", &revision.driver_set_hash)
+        let stored = repository.list_driver_revisions("source").await.unwrap();
+        let stored_b = stored
+            .iter()
+            .find(|revision| revision.id == revision_b.id)
+            .unwrap();
+        assert_eq!(
+            stored_b.status,
+            DriverRevisionStatus::Preparing,
+            "re-preparing client A must not complete or invalidate client B"
+        );
+        assert_eq!(stored_b.revision_image_id, None);
+        assert_eq!(stored_b.driver_set_hash, revision_b.driver_set_hash);
+        let found_b = repository
+            .find_driver_revision_by_hash("source", "source-snapshot", &revision_b.driver_set_hash)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(client_b_revision.id, revision.id);
-        assert_eq!(client_b_revision.status, DriverRevisionStatus::AwaitingTest);
-        assert_eq!(
-            reusable_revision_snapshot(
-                &pool,
-                client_b_revision.revision_image_id.as_deref().unwrap()
-            )
-            .await
-            .unwrap(),
-            ("tank/image/published".into(), "serviced-adaptation".into())
-        );
+        assert_eq!(found_b.id, revision_b.id);
     }
 }

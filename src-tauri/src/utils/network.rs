@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use std::process::Command;
 
-pub fn get_interface_ip(interface: &str) -> Option<String> {
+fn read_interface_address(interface: &str) -> Option<(String, Option<String>)> {
     let output = Command::new("ip")
         .args(["addr", "show", interface])
         .output()
@@ -14,8 +14,13 @@ pub fn get_interface_ip(interface: &str) -> Option<String> {
     for line in stdout.lines() {
         if line.contains("inet ") && !line.contains("inet6") {
             if let Some(ip_part) = line.split_whitespace().nth(1) {
-                if let Some(ip) = ip_part.split('/').next() {
-                    return Some(ip.to_string());
+                let mut parts = ip_part.split('/');
+                if let Some(ip) = parts.next() {
+                    let mask = parts
+                        .next()
+                        .and_then(|prefix| prefix.parse::<u32>().ok())
+                        .map(cidr_to_netmask);
+                    return Some((ip.to_string(), mask));
                 }
             }
         }
@@ -24,28 +29,20 @@ pub fn get_interface_ip(interface: &str) -> Option<String> {
     None
 }
 
+pub fn get_interface_ip(interface: &str) -> Option<String> {
+    read_interface_address(interface).map(|(ip, _)| ip)
+}
+
 pub fn get_interface_mask(interface: &str) -> Option<String> {
-    let output = Command::new("ip")
-        .args(["addr", "show", interface])
-        .output()
-        .ok()?;
+    read_interface_address(interface).and_then(|(_, mask)| mask)
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    for line in stdout.lines() {
-        if line.contains("inet ") && !line.contains("inet6") {
-            if let Some(ip_part) = line.split_whitespace().nth(1) {
-                if let Some(mask_part) = ip_part.split('/').nth(1) {
-                    // Convert CIDR to dotted decimal
-                    if let Ok(prefix) = mask_part.parse::<u32>() {
-                        return Some(cidr_to_netmask(prefix));
-                    }
-                }
-            }
-        }
+/// Read address and netmask with a single `ip addr show` invocation.
+pub fn get_interface_ip_and_mask(interface: &str) -> (Option<String>, Option<String>) {
+    match read_interface_address(interface) {
+        Some((ip, mask)) => (Some(ip), mask),
+        None => (None, None),
     }
-
-    None
 }
 
 fn cidr_to_netmask(prefix: u32) -> String {

@@ -12,7 +12,7 @@ the Windows ADK. No generated WinPE image is committed to this repository.
 
 ## Build steps
 
-Build the headless helper with a static CRT. In PowerShell on the ADK machine,
+Build the WinPE helper and its native operator GUI with a static CRT. In PowerShell on the ADK machine,
 from the repository root, run:
 
 ```powershell
@@ -21,7 +21,7 @@ $env:RUSTFLAGS = "-C target-feature=+crt-static"
 cargo build --locked --release --manifest-path tools/windows-servicer/Cargo.toml --target x86_64-pc-windows-msvc --no-default-features --features winpe
 ```
 
-Use the resulting `tools/windows-servicer/target/x86_64-pc-windows-msvc/release/diskless-windows-servicer.exe`.
+Use the resulting `tools/windows-servicer/target/x86_64-pc-windows-msvc/release/diskless-windows-servicer.exe` for unattended boot.
 The inventory image uses base WinPE and the client NIC driver. Its runtime does
 not require Windows PowerShell or the optional WMI packages.
 
@@ -67,3 +67,38 @@ Notes:
 - For an existing inventory WIM, rebuild from a clean WinPE working set and
   publish the updated WIM after the disposable-client check. Compare the
   extracted helper checksum with the build to catch stale copies.
+
+## Interactive WinPE GUI
+
+Copy the WinPE build's `diskless-windows-servicer-gui.exe` and a
+`diskless-server.txt` containing the enrollment listener's `host:port` into
+`Windows\System32` in your interactive WIM. After networking is initialized,
+open the GUI. You can report NIC inventory, measure the connection locally,
+or submit measurements for a queued diagnostics run whose ID was injected
+by PXE. The GUI displays results without touching the client's disks.
+
+To launch the window at boot, copy `winpe-gui-winpeshl.ini` into the image as
+`Windows\System32\winpeshl.ini`. WinPE will run `wpeinit` and then open the
+GUI. To make queued diagnostics interactive, serve this copy as
+`boot/winpe/boot-network-diagnostics.wim` and select **Submit queued
+diagnostics** in the window. Close it to leave WinPE and return to PXE.
+Keep the existing inventory and installer
+startup files in their respective images. [WinPE shell reference](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/winpeshlini-reference-launching-an-app-when-winpe-starts)
+
+## One-time network diagnostics image
+
+Build the helper as above, then mount a **copy** of the inventory WIM with
+the appropriate NIC drivers. Stage the updated helper and the
+`diskless-server.txt` for this server using the same paths. Copy
+`winpe-network-diagnostics-startnet.cmd` into the mounted image as
+`Windows\System32\startnet.cmd`. Commit the copy and publish it at
+`boot/winpe/boot-network-diagnostics.wim` under the HTTP boot root.
+
+The diagnostics WIM shares `wimboot`, `BCD`, and `boot.sdi` with the
+inventory WIM. At dispatch, wimboot injects the one-time run ID as
+`network-diagnostics-id.txt` in WinPE's System32. The startup checks the
+network and restarts. It uses base WinPE and makes no iSCSI login.
+
+On a disposable registered client, queue the boot in **Boot
+diagnostics**, start PXE, and check that the panel receives link and
+echo results. The following PXE start should serve the regular boot.

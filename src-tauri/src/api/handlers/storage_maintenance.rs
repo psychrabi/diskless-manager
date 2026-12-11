@@ -4,6 +4,7 @@
 //! and `POST stop` are the only mutating operations and both refuse to collide
 //! with an active scan.
 
+use crate::api::error::{require_admin, ApiResult};
 use axum::{
     extract::{Extension, Query, State},
     http::StatusCode,
@@ -22,21 +23,8 @@ use crate::{
     types::Claims,
 };
 
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
-
 fn service(state: &AppState) -> MaintenanceService {
     MaintenanceService::new(state.db_pool.clone(), state.settings.clone())
-}
-
-fn require_admin(claims: &Claims) -> ApiResult<()> {
-    if !claims.is_admin() {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "Administrator access required",
-            Value::Null,
-        ));
-    }
-    Ok(())
 }
 
 fn internal(message: &str, source: impl std::fmt::Display) -> (StatusCode, Json<Value>) {

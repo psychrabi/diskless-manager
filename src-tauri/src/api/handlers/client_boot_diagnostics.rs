@@ -5,7 +5,8 @@
 //! script, storage or session state: the Phase 6 gateway experiment is opt-in
 //! lab work and deliberately has no production toggle.
 
-use crate::persistence::repositories::windows_hardware;
+use crate::api::error::{require_admin, ApiResult};
+use crate::persistence::repositories::{network_diagnostics, windows_hardware};
 use axum::{
     extract::{Extension, Path, State},
     http::StatusCode,
@@ -20,8 +21,6 @@ use crate::{
     persistence::repositories::hardware_identity::HardwareIdentityRepository, state::AppState,
     types::Claims,
 };
-
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
 #[derive(Debug, Serialize)]
 pub struct HandoffView {
@@ -57,17 +56,7 @@ pub struct BootDiagnosticsView {
     pub hardware_source: Option<&'static str>,
     pub hardware_observed_at: Option<String>,
     pub handoff: Option<HandoffView>,
-}
-
-fn require_admin(claims: &Claims) -> ApiResult<()> {
-    if !claims.is_admin() {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "Administrator access required",
-            Value::Null,
-        ));
-    }
-    Ok(())
+    pub(crate) network_diagnostics: Option<network_diagnostics::NetworkDiagnosticsView>,
 }
 
 fn internal(message: &str, source: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
@@ -197,6 +186,9 @@ pub async fn get_boot_diagnostics(
         .map_err(|error| internal("Failed to load the hardware inventory", error))?;
 
     let now = chrono::Utc::now().timestamp();
+    let network_diagnostics = network_diagnostics::latest(&state.db_pool, client.id.as_str(), now)
+        .await
+        .map_err(|error| internal("Failed to load network diagnostics", error))?;
     let handoff = boot_handoff_service::load(&state.db_pool, client.id.as_str())
         .await
         .map_err(|error| internal("Failed to load the boot handoff", error))?
@@ -243,6 +235,7 @@ pub async fn get_boot_diagnostics(
             .as_ref()
             .and_then(|inventory| inventory.observed_at.clone()),
         handoff,
+        network_diagnostics,
     }))
 }
 

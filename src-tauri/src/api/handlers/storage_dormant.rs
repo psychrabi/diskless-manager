@@ -4,6 +4,7 @@
 //! datasets when the configuration is enabled, `dry_run` is off and the caller
 //! confirms.
 
+use crate::api::error::{require_admin, ApiResult};
 use axum::{
     extract::{Extension, State},
     http::StatusCode,
@@ -21,8 +22,6 @@ use crate::{
     types::Claims,
 };
 
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
-
 fn service(state: &AppState) -> DormantCleanupService {
     DormantCleanupService::new(
         state.db_pool.clone(),
@@ -31,17 +30,6 @@ fn service(state: &AppState) -> DormantCleanupService {
         state.application.iscsi.clone(),
         crate::config::get_zpool_name(&state.config),
     )
-}
-
-fn require_admin(claims: &Claims) -> ApiResult<()> {
-    if !claims.is_admin() {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "Administrator access required",
-            Value::Null,
-        ));
-    }
-    Ok(())
 }
 
 fn internal(message: &str, source: impl std::fmt::Display) -> (StatusCode, Json<Value>) {

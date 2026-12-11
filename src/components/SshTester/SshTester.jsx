@@ -7,16 +7,18 @@ import { testSshConnection, executeSshCommand, getWindowsSystemInfo } from "../.
 import { Button, Card, PageHeader } from "@/components/ui";
 import { Monitor, Terminal, Zap } from "lucide-react";
 
+const DEFAULT_USERNAME = "Administrator";
+
 const INITIAL_CONNECTION_FORM = {
   host: "",
-  username: "",
+  username: DEFAULT_USERNAME,
   port: 22,
   password: "",
 };
 
 const INITIAL_COMMAND_FORM = {
   host: "",
-  username: "",
+  username: DEFAULT_USERNAME,
   command: 'echo "Hello from Windows SSH"',
   password: "",
 };

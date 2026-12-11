@@ -3,16 +3,18 @@
 //! One mount operation owns both driver installation and SYSTEM-hive boot arming.
 //! Any failure discards the DISM mount so partial changes are not committed.
 
+use super::windows_boot_arming::{BootNicCriticalDevice, NETWORK_ADAPTER_CLASS_GUID};
 use super::windows_driver_injection::collect_inf_files_with_recursion;
 use super::windows_inf::{
     associated_service_names_for_architecture, boot_service_profiles_for_architecture,
-    inspect_inf_file, InfBootService,
+    inspect_inf_file, installed_boot_nic_services, InfBootService,
 };
 use super::windows_personalization::{WindowsPersonalizationOutcome, WindowsPersonalizationPlan};
 use super::{WindowsBootArmConfig, WindowsBootArmResult, WindowsBootArmer, WindowsDriverInjector};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -64,6 +66,9 @@ pub struct WindowsImagePreparationRequest {
     pub reporter: Option<WindowsReporterInstallConfig>,
     #[serde(default)]
     pub driver_install_strategy: WindowsDriverInstallStrategy,
+    /// Prefer registered drivers matching every expected boot NIC on this volume.
+    #[serde(default)]
+    pub prefer_installed_boot_drivers: bool,
     /// Opt-in identity, network and drive-letter cleanup for this clone. Only
     /// offline volume servicing applies it; the source image is never edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,7 +208,7 @@ impl WindowsImagePreparer {
 
     pub fn prepare_volume(
         &self,
-        request: WindowsImagePreparationRequest,
+        mut request: WindowsImagePreparationRequest,
         allow_empty_drivers: bool,
     ) -> Result<WindowsImagePreparationResult> {
         if request.iscsi.is_some() || !request.image_path.is_dir() {
@@ -228,12 +233,6 @@ impl WindowsImagePreparer {
             (request.driver_root.clone(), None)
         };
         let architecture = windows_image_architecture(&request.image_path)?;
-        let selected = if has_driver_root {
-            selected_driver_services(&resolved_driver_root, request.recursive, architecture)?
-        } else {
-            Vec::new()
-        };
-        ensure_driver_selection(&selected, allow_empty_drivers || personalization_only)?;
         let system_hive = find_system_hive(&request.image_path)?;
         let live_hive =
             PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot is not set")?)
@@ -246,26 +245,50 @@ impl WindowsImagePreparer {
                 validate_reporter_config(reporter)?;
             }
         }
-        let drivers_added = if selected.is_empty() {
-            0
+        let existing = if request.prefer_installed_boot_drivers
+            && request.driver_install_strategy == WindowsDriverInstallStrategy::OfflineDism
+        {
+            self.installed_boot_nics(&system_hive, architecture, &request.boot_arm)?
         } else {
-            self.driver_injector.add_drivers(
-                &request.image_path,
-                &resolved_driver_root,
-                request.recursive,
-            )?
+            None
         };
-        let profiles = missing_service_profiles(MissingServiceProfileRequest {
-            armer: &self.boot_armer,
-            hive: &system_hive,
-            root: &request.image_path,
-            drivers: &resolved_driver_root,
-            recursive: request.recursive,
-            selected: &selected,
-            architecture,
-            boot_nic_groups: request.boot_arm.expected_nic_groups(),
-            allow_dirty_hive: request.boot_arm.allow_dirty_hive,
-        })?;
+        let (selected, drivers_added, profiles) = if let Some(bindings) = existing {
+            let selected = bindings
+                .iter()
+                .map(|binding| binding.service.clone())
+                .collect();
+            request.boot_arm.critical_device_boot_nic = None;
+            request.boot_arm.critical_device_boot_nics = bindings;
+            (selected, 0, Vec::new())
+        } else {
+            let selected = if has_driver_root {
+                selected_driver_services(&resolved_driver_root, request.recursive, architecture)?
+            } else {
+                Vec::new()
+            };
+            ensure_driver_selection(&selected, allow_empty_drivers || personalization_only)?;
+            let added = if selected.is_empty() {
+                0
+            } else {
+                self.driver_injector.add_drivers(
+                    &request.image_path,
+                    &resolved_driver_root,
+                    request.recursive,
+                )?
+            };
+            let profiles = missing_service_profiles(MissingServiceProfileRequest {
+                armer: &self.boot_armer,
+                hive: &system_hive,
+                root: &request.image_path,
+                drivers: &resolved_driver_root,
+                recursive: request.recursive,
+                selected: &selected,
+                architecture,
+                boot_nic_groups: request.boot_arm.expected_nic_groups(),
+                allow_dirty_hive: request.boot_arm.allow_dirty_hive,
+            })?;
+            (selected, added, profiles)
+        };
         let boot_arm = self.boot_armer.arm_with_profiles(
             &system_hive,
             &request.boot_arm,
@@ -310,6 +333,147 @@ impl WindowsImagePreparer {
             personalization,
         })
     }
+
+    fn installed_boot_nics(
+        &self,
+        hive: &Path,
+        architecture: &str,
+        config: &WindowsBootArmConfig,
+    ) -> Result<Option<Vec<BootNicCriticalDevice>>> {
+        let windows = hive
+            .ancestors()
+            .nth(3)
+            .context("SYSTEM hive has no Windows directory")?;
+        let candidates = scan_installed_nics(windows, architecture, config.expected_nic_groups())?;
+        if candidates.iter().any(|(_, services)| services.is_empty()) || candidates.is_empty() {
+            return Ok(None);
+        }
+        let paths = self.boot_armer.installed_driver_paths(
+            hive,
+            candidates
+                .iter()
+                .flat_map(|(_, services)| services.iter().cloned())
+                .collect(),
+            config.allow_dirty_hive,
+        )?;
+        Ok(bind_installed_nics(windows, candidates, &paths))
+    }
+}
+
+fn scan_installed_nics(
+    windows: &Path,
+    architecture: &str,
+    groups: &[Vec<String>],
+) -> Result<Vec<(Vec<String>, BTreeSet<String>)>> {
+    let mut candidates: Vec<_> = groups
+        .iter()
+        .map(|group| {
+            let mut ids: Vec<_> = group
+                .iter()
+                .filter(|id| {
+                    let id = id.to_ascii_uppercase();
+                    id.starts_with("PCI\\VEN_") && id.contains("&DEV_") && !id[4..].contains('\\')
+                })
+                .cloned()
+                .collect();
+            if ids
+                .iter()
+                .any(|id| id.to_ascii_uppercase().contains("&SUBSYS_"))
+            {
+                ids.retain(|id| id.to_ascii_uppercase().contains("&SUBSYS_"));
+            }
+            (ids, BTreeSet::new())
+        })
+        .collect();
+    if candidates.is_empty() || candidates.iter().any(|(ids, _)| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let entries = match fs::read_dir(windows.join("INF")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("failed to list the image's published drivers"),
+    };
+    for (index, entry) in entries.enumerate() {
+        // shortcut: fall back to catalog selection on unusually large INF stores, until indexed scanning is needed.
+        if index == 8192 {
+            return Ok(Vec::new());
+        }
+        let entry = entry?;
+        if !entry.file_type()?.is_file()
+            || !entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("inf"))
+            || entry.metadata()?.len() > 4 * 1024 * 1024
+        {
+            continue;
+        }
+        for (ids, services) in &mut candidates {
+            if let Ok(found) =
+                installed_boot_nic_services(&entry.path(), architecture, std::slice::from_ref(ids))
+            {
+                services.extend(
+                    found
+                        .into_iter()
+                        .map(|service| service.to_ascii_lowercase()),
+                );
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+fn bind_installed_nics(
+    windows: &Path,
+    candidates: Vec<(Vec<String>, BTreeSet<String>)>,
+    paths: &BTreeMap<String, String>,
+) -> Option<Vec<BootNicCriticalDevice>> {
+    let windows = windows.canonicalize().ok()?;
+    candidates
+        .into_iter()
+        .map(|(hardware_ids, services)| {
+            let mut available = services.into_iter().filter(|service| {
+                paths
+                    .get(service)
+                    .is_some_and(|path| installed_driver_binary(&windows, path))
+            });
+            let service = available.next()?;
+            if available.next().is_some() {
+                return None;
+            }
+            Some(BootNicCriticalDevice {
+                service,
+                class_guid: Some(NETWORK_ADAPTER_CLASS_GUID.to_owned()),
+                hardware_ids,
+            })
+        })
+        .collect()
+}
+
+fn installed_driver_binary(windows: &Path, path: &str) -> bool {
+    let path = path.trim_matches('"');
+    let lower = path.to_ascii_lowercase();
+    let relative = if let Some(tail) = lower
+        .strip_prefix(r"\systemroot\")
+        .or_else(|| lower.strip_prefix(r"%systemroot%\"))
+    {
+        &path[path.len() - tail.len()..]
+    } else {
+        path
+    };
+    if !relative.to_ascii_lowercase().starts_with(r"system32\")
+        || !relative.to_ascii_lowercase().ends_with(".sys")
+        || relative
+            .split('\\')
+            .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(['/', ':']))
+    {
+        return false;
+    }
+    let candidate: PathBuf = relative.split('\\').collect();
+    windows
+        .join(candidate)
+        .canonicalize()
+        .is_ok_and(|binary| binary.starts_with(windows) && binary.is_file())
 }
 
 const REPORTER_SERVICE: &str = "DisklessManagerReporter";
@@ -554,6 +718,10 @@ fn missing_service_profiles(
         .collect();
     let store = root.join("Windows/System32/DriverStore/FileRepository");
     let mut profiles = std::collections::BTreeMap::new();
+    // INF digest -> DriverStore folders containing it, built lazily on the
+    // first matched profile. Rescanning and re-reading the whole store per
+    // profile is O(profiles x store size).
+    let mut store_index: Option<HashMap<[u8; 32], Vec<PathBuf>>> = None;
     for inf in collect_inf_files_with_recursion(drivers, recursive)? {
         let metadata = inspect_inf_file(&inf)?;
         if !metadata.is_network_class
@@ -585,24 +753,34 @@ fn missing_service_profiles(
                 );
             }
             // Identify the signed package DISM actually staged, not an arbitrary SYS from the upload.
-            let bytes = fs::read(&inf)?;
-            let mut matches = Vec::new();
-            for entry in fs::read_dir(&store)? {
-                let folder = entry?.path();
-                if !folder.is_dir() {
-                    continue;
-                }
-                for file in fs::read_dir(&folder)? {
-                    let file = file?.path();
-                    if file
-                        .extension()
-                        .is_some_and(|v| v.eq_ignore_ascii_case("inf"))
-                        && fs::read(&file)? == bytes
-                    {
-                        matches.push(folder.clone());
+            if store_index.is_none() {
+                let mut index: HashMap<[u8; 32], Vec<PathBuf>> = HashMap::new();
+                if store.is_dir() {
+                    for entry in fs::read_dir(&store)? {
+                        let folder = entry?.path();
+                        if !folder.is_dir() {
+                            continue;
+                        }
+                        for file in fs::read_dir(&folder)? {
+                            let file = file?.path();
+                            if file
+                                .extension()
+                                .is_some_and(|v| v.eq_ignore_ascii_case("inf"))
+                            {
+                                let digest: [u8; 32] = Sha256::digest(fs::read(&file)?).into();
+                                index.entry(digest).or_default().push(folder.clone());
+                            }
+                        }
                     }
                 }
+                store_index = Some(index);
             }
+            let digest: [u8; 32] = Sha256::digest(fs::read(&inf)?).into();
+            let matches = store_index
+                .as_ref()
+                .and_then(|index| index.get(&digest))
+                .cloned()
+                .unwrap_or_default();
             if matches.len() != 1 {
                 bail!(
                     "DISM-staged package must be uniquely identifiable for {}",
@@ -799,6 +977,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reuses_a_registered_nic_matching_the_image_architecture_and_client() {
+        let root = tempfile::tempdir().unwrap();
+        let windows = root.path().join("Windows");
+        let inf = windows.join("INF");
+        let drivers = windows.join("System32/drivers");
+        fs::create_dir_all(&inf).unwrap();
+        fs::create_dir_all(&drivers).unwrap();
+        fs::write(drivers.join("BootNic.sys"), "fixture").unwrap();
+        fs::write(
+            inf.join("oem11.inf"),
+            r#"
+[Version]
+Class=Net
+[Manufacturer]
+Vendor=Models,NTamd64,NTarm64
+[Models.NTamd64]
+Adapter=Nic,PCI\VEN_1234&DEV_ABCD
+DifferentAdapter=Other,PCI\VEN_1234&DEV_1111
+[Models.NTarm64]
+ArmAdapter=Arm,PCI\VEN_1234&DEV_ABCD
+[Nic.NTamd64.Services]
+AddService=BootNic,0x2,Driver
+AddService=Filter,0,Driver
+[Other.NTamd64.Services]
+AddService=WrongNic,0x2,Driver
+[Arm.NTarm64.Services]
+AddService=WrongArch,0x2,Driver
+"#,
+        )
+        .unwrap();
+        let client = vec![vec![
+            r"PCI\VEN_1234&DEV_ABCD&SUBSYS_00011111".to_owned(),
+            r"PCI\CC_020000".to_owned(),
+        ]];
+        let groups = scan_installed_nics(&windows, "amd64", &client).unwrap();
+        assert_eq!(groups[0].1, BTreeSet::from(["bootnic".to_owned()]));
+
+        assert!(bind_installed_nics(&windows, groups.clone(), &BTreeMap::new()).is_none());
+        let mut paths = BTreeMap::from([(
+            "bootnic".to_owned(),
+            r"\SystemRoot\System32\drivers\missing.sys".to_owned(),
+        )]);
+        assert!(bind_installed_nics(&windows, groups.clone(), &paths).is_none());
+        paths.insert(
+            "bootnic".to_owned(),
+            r"\SystemRoot\System32\drivers\BootNic.sys".to_owned(),
+        );
+        let bindings = bind_installed_nics(&windows, groups.clone(), &paths).unwrap();
+        assert_eq!(bindings[0].hardware_ids, client[0][..1]);
+        assert_eq!(bindings[0].service, "bootnic");
+        assert_eq!(
+            bindings[0].class_guid.as_deref(),
+            Some(NETWORK_ADAPTER_CLASS_GUID)
+        );
+        let mut ambiguous = groups;
+        ambiguous[0].1.insert("anothernic".to_owned());
+        paths.insert(
+            "anothernic".to_owned(),
+            r"%SystemRoot%\System32\drivers\BootNic.sys".to_owned(),
+        );
+        assert!(bind_installed_nics(&windows, ambiguous, &paths).is_none());
+        assert!(!installed_driver_binary(
+            &windows,
+            r"System32\..\BootNic.sys"
+        ));
+    }
+
+    #[test]
     fn personalization_is_opt_in_and_refused_for_wim_masters() {
         let mut request: WindowsImagePreparationRequest = serde_json::from_value(
             serde_json::json!({"driver_root": "drivers", "image_path": "image.wim"}),
@@ -988,6 +1234,7 @@ mod tests {
             iscsi: None,
             reporter: None,
             driver_install_strategy: WindowsDriverInstallStrategy::OfflineDism,
+            prefer_installed_boot_drivers: false,
             personalization: None,
         };
 
@@ -1015,6 +1262,7 @@ mod tests {
             iscsi: None,
             reporter: None,
             driver_install_strategy: WindowsDriverInstallStrategy::NexbootBootTime,
+            prefer_installed_boot_drivers: false,
             personalization: None,
         };
 
@@ -1050,6 +1298,7 @@ mod tests {
             iscsi: None,
             reporter: None,
             driver_install_strategy: WindowsDriverInstallStrategy::OfflineDism,
+            prefer_installed_boot_drivers: false,
             personalization: None,
         };
 

@@ -110,6 +110,7 @@ fn audit_action(method: &Method, path: &str) -> String {
         "execute-command",
         "import-scan",
         "inventory-boot",
+        "network-diagnostics-boot",
         "prepare-assignment",
         "prepare-image",
         "remote-desktop",

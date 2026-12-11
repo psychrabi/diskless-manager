@@ -25,13 +25,35 @@ function show(client, { role = "admin", onExitLegacySuper = vi.fn(), onClose = v
   return { onExitLegacySuper, onClose };
 }
 
+it("opens outside the page layout at the supplied viewport coordinates", () => {
+  show({ name: "PC009", status: "Offline", master: "pending" });
+
+  const menu = screen.getByRole("menu").parentElement;
+  expect(menu.parentElement).toBe(document.body);
+  expect(menu).toHaveStyle({ left: "10px", top: "10px" });
+});
+
 it("offers an inventory boot for pending clients", () => {
   show({ name: "PC009", ip: "192.0.2.9", mac: "02:00:00:00:00:09", status: "Offline", master: "pending" });
   expect(screen.getByRole("button", { name: "Request Inventory Boot" })).toBeInTheDocument();
 });
 
-it("hides the inventory boot for provisioned clients", () => {
-  show({ name: "PC001", ip: "192.0.2.1", mac: "02:00:00:00:00:01", status: "Offline", master: "tank/image/windows" });
+// A provisioned client needs a new inventory when it moves to an image that
+// was prepared for another adapter, so the request stays available. The boot
+// itself is one-shot and returns to the normal menu.
+it("offers the one-shot inventory boot for provisioned clients", () => {
+  show({ id: "c1", name: "PC001", ip: "192.0.2.1", mac: "02:00:00:00:00:01", status: "Offline", master: "tank/image/windows", snapshot: "tank/image/windows@clean", pxe_mode: "uefi" });
+  const request = screen.getByRole("button", { name: "Request Inventory Boot" });
+  expect(request).toBeEnabled();
+  expect(
+    screen.getByText(/next boots WinPE to record its Boot NIC/),
+  ).toBeInTheDocument();
+  fireEvent.click(request);
+  expect(actions.inventoryBoot).toHaveBeenCalled();
+});
+
+it("hides the inventory boot while the client is online", () => {
+  show({ id: "c1", name: "PC001", ip: "192.0.2.1", mac: "02:00:00:00:00:01", status: "Online", master: "tank/image/windows" });
   expect(screen.queryByRole("button", { name: "Request Inventory Boot" })).not.toBeInTheDocument();
 });
 

@@ -1,11 +1,3 @@
-use serde::Deserialize;
-
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
-pub struct ImageVersionName {
-    pub base_name: String,
-    pub version: String,
-}
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ImageVersionSummary {
     pub id: String,
@@ -54,12 +46,3 @@ impl From<crate::persistence::repositories::image_version::ImageVersionRow>
         }
     }
 }
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ImageVersionView {
-    pub summary: ImageVersionSummary,
-    pub current_asset: Option<crate::core::image::Image>,
-}
-
-pub type ImageVersionListResult = Vec<ImageVersionSummary>;
-pub type ImageVersionOption = Option<ImageVersionSummary>;

@@ -723,14 +723,26 @@ pub(crate) async fn enable_chap_credentials(
         .await
 }
 
+/// Divert the client's next boot to WinPE NIC inventory.
+///
+/// Eligibility is checked in the same statement as the write: an installation
+/// or Super session that starts concurrently must not have its boot taken over
+/// by an inventory request. Returns the number of updated rows, so the caller
+/// can report that the client was no longer eligible.
 pub(crate) async fn request_inventory_boot(
     pool: &SqlitePool,
     client_id: &str,
-) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
-    sqlx::query("UPDATE clients SET inventory_boot_requested = 1 WHERE id = ?")
-        .bind(client_id)
-        .execute(pool)
-        .await
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE clients SET inventory_boot_requested = 1
+         WHERE id = ?1 AND lower(coalesce(mode, '')) != 'super'
+           AND NOT EXISTS (SELECT 1 FROM installation_sessions WHERE client_id = ?1 AND closed_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM super_sessions WHERE client_id = ?1 AND state != 'completed')",
+    )
+    .bind(client_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 pub(crate) async fn legacy_client_rows(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {

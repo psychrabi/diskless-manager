@@ -4,6 +4,7 @@ import { Error } from "@/components/ui/Error";
 import { Loading } from "@/components/ui/Loading";
 import { ToastContainer } from "@/components/ui/ToastContainer";
 import { useAppStore } from "@/store/useAppStore";
+import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef } from "react";
 import {
   Outlet,
@@ -16,13 +17,23 @@ import Sidebar from "@/components/layouts/Sidebar";
 import Header from "@/components/layouts/Header";
 
 const AdminLayout = () => {
+  // Select only what the layout renders: a bare useAppStore() would re-render
+  // this Outlet-owning layout on every store update (metrics, polling, ...).
   const {
     error,
     fetchData,
     loading,
     startClientStatusPolling,
     stopClientStatusPolling,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((state) => ({
+      error: state.error,
+      fetchData: state.fetchData,
+      loading: state.loading,
+      startClientStatusPolling: state.startClientStatusPolling,
+      stopClientStatusPolling: state.stopClientStatusPolling,
+    }))
+  );
   const navigation = useNavigation();
   const isNavigating = Boolean(navigation.location);
   const location = useLocation();

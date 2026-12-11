@@ -112,6 +112,21 @@ pub async fn normalize_api_errors(
     axum::response::Response::from_parts(parts, axum::body::Body::from(body))
 }
 
+/// Shared result shape for handlers that return the common JSON error body.
+pub type ApiResult<T> = Result<T, (StatusCode, axum::Json<Value>)>;
+
+/// Standard administrator gate for privileged handlers.
+pub fn require_admin(claims: &crate::types::Claims) -> ApiResult<()> {
+    if !claims.is_admin() {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Administrator access required",
+            Value::Null,
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use axum::{

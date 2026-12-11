@@ -30,6 +30,7 @@ commands:
   list-boot-nics                     list local network adapters as JSON
   prepare-client                     prepare this client (JSON on stdin)
   report-client [config] [--retry]   upload the session-bound client report
+  check-boot-nic [config]            report the running boot NIC's network boot flag
   collect-nic <config>               collect and upload all local NIC packages
   export-nic <dest.zip>              export NIC packages and boot binding metadata
   collect-drivers <dest>             export every third-party driver package
@@ -42,6 +43,8 @@ commands:
   service status [--config <path>]   print service state and the last report result
   service run [config]               host the service (started by the service control manager)
   winpe-inventory <host:port file>  report the routed NIC to the enrollment listener
+  winpe-network-diagnostics <host:port file> <run ID file>
+                                     measure the link to the enrollment server
 
 Run without arguments on a Windows client to open the worker GUI.";
 
@@ -167,20 +170,34 @@ pub fn run() -> i32 {
                 .map(|_| code)
                 .unwrap_or_else(report_output_error)
         }
-        Some("report-client") => {
+        Some(command @ ("report-client" | "check-boot-nic")) => {
             let args = std::env::args().skip(2).collect::<Vec<_>>();
-            let run = parse_report_client_args(&args).and_then(|(config, retry)| {
-                let path = std::path::Path::new(&config);
-                if retry {
-                    crate::windows_client_report::run_report_client_with_retry(
-                        path,
-                        crate::windows_client_report::REPORT_ATTEMPTS,
-                        crate::windows_client_report::REPORT_RETRY_DELAY,
-                    )
-                } else {
-                    crate::windows_client_report::run_report_client(path)
+            let run = if command == "check-boot-nic" {
+                match args.as_slice() {
+                    [] => crate::windows_client_report::run_boot_nic_check(std::path::Path::new(
+                        DEFAULT_REPORT_CONFIG,
+                    )),
+                    [config] => crate::windows_client_report::run_boot_nic_check(
+                        std::path::Path::new(config),
+                    ),
+                    _ => Err(anyhow::anyhow!(
+                        "check-boot-nic accepts at most one config path"
+                    )),
                 }
-            });
+            } else {
+                parse_report_client_args(&args).and_then(|(config, retry)| {
+                    let path = std::path::Path::new(&config);
+                    if retry {
+                        crate::windows_client_report::run_report_client_with_retry(
+                            path,
+                            crate::windows_client_report::REPORT_ATTEMPTS,
+                            crate::windows_client_report::REPORT_RETRY_DELAY,
+                        )
+                    } else {
+                        crate::windows_client_report::run_report_client(path)
+                    }
+                })
+            };
             match run {
                 Ok(()) => write_json(&serde_json::json!({"ok": true}))
                     .map(|_| 0)
@@ -260,6 +277,16 @@ pub fn run() -> i32 {
                 1
             }
         },
+        #[cfg(windows)]
+        Some("winpe-network-diagnostics") => {
+            match crate::winpe_inventory::run_network_diagnostics() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("WinPE network diagnostics failed: {error:#}");
+                    1
+                }
+            }
+        }
         Some("report-service") => {
             let args = std::env::args().skip(2).collect::<Vec<_>>();
             match parse_report_service_config(&args).and_then(start_report_service) {
@@ -306,15 +333,15 @@ pub fn run() -> i32 {
             eprintln!("{USAGE}");
             2
         }
-        None if cfg!(all(windows, feature = "gui")) => {
-            #[cfg(all(windows, feature = "gui"))]
+        None if cfg!(all(windows, any(feature = "gui", feature = "winpe"))) => {
+            #[cfg(all(windows, any(feature = "gui", feature = "winpe")))]
             {
                 crate::gui::run().map(|_| 0).unwrap_or_else(|error| {
                     eprintln!("GUI failed: {error:#}");
                     1
                 })
             }
-            #[cfg(not(all(windows, feature = "gui")))]
+            #[cfg(not(all(windows, any(feature = "gui", feature = "winpe"))))]
             unreachable!();
         }
         None => {
@@ -556,6 +583,7 @@ fn parse_prepare_args(
         iscsi: None,
         reporter: None,
         driver_install_strategy: Default::default(),
+        prefer_installed_boot_drivers: false,
         personalization: None,
     })
 }

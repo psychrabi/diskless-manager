@@ -515,6 +515,66 @@ impl SuperSessionRepository {
         row.map(Self::map_row).transpose()
     }
 
+    /// Record the latest observation only while the same writable session is active.
+    pub(crate) async fn record_boot_nic_check(
+        &self,
+        session_id: &str,
+        driver: &crate::infrastructure::pxe::BootNicDriverFlags,
+        reported_at: &str,
+    ) -> Result<()> {
+        let result = sqlx::query(
+            "UPDATE super_sessions SET boot_nic_service = ?1, boot_nic_flags = ?2,
+                boot_nic_reported_at = ?3
+             WHERE id = ?4 AND state = 'active' AND verification_only = 0
+                AND (boot_nic_reported_at IS NULL OR boot_nic_reported_at <= ?3)",
+        )
+        .bind(&driver.service)
+        .bind(driver.flags)
+        .bind(reported_at)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            // An older observation from the same live session is simply
+            // superseded. A missing or non-writable session must not look
+            // like a recorded check.
+            let live: Option<(String, i64)> =
+                sqlx::query_as("SELECT state, verification_only FROM super_sessions WHERE id = ?")
+                    .bind(session_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            match live {
+                Some((state, verification_only)) if state == "active" && verification_only == 0 => {
+                }
+                Some(_) => anyhow::bail!(
+                    "Super session {session_id} is no longer accepting boot NIC checks"
+                ),
+                None => anyhow::bail!("Super session {session_id} not found"),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn boot_nic_check(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(crate::infrastructure::pxe::BootNicDriverFlags, String)>> {
+        let row: Option<(String, u32, String)> = sqlx::query_as(
+            "SELECT boot_nic_service, boot_nic_flags, boot_nic_reported_at
+             FROM super_sessions
+             WHERE id = ? AND state = 'active' AND boot_nic_reported_at IS NOT NULL",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(service, flags, reported_at)| {
+            (
+                crate::infrastructure::pxe::BootNicDriverFlags { service, flags },
+                reported_at,
+            )
+        }))
+    }
+
     pub async fn list_incomplete(&self) -> Result<Vec<SuperSession>> {
         let rows = sqlx::query_as::<_, SuperSessionRow>("SELECT id, client_id, prior_image_id, prior_snapshot, working_origin_snapshot, working_clone, installer_media_id, verification_only, state, resume_state, created_at, updated_at FROM super_sessions WHERE state != 'completed' ORDER BY created_at, id")
             .fetch_all(&self.pool).await?;
@@ -892,6 +952,89 @@ mod tests {
                 .id,
             "session-2"
         );
+    }
+
+    #[tokio::test]
+    async fn boot_nic_check_keeps_the_latest_report_for_the_active_session() {
+        use crate::infrastructure::pxe::BootNicDriverFlags;
+
+        let pool = database().await;
+        seed_client_and_image(&pool).await;
+        let repository = SuperSessionRepository::new(pool);
+        let now = Utc::now();
+        let first = SuperSession {
+            id: "session-1".into(),
+            client_id: "client-1".into(),
+            prior_image_id: "image-1".into(),
+            prior_snapshot: None,
+            working_origin_snapshot: None,
+            working_clone: "clone-1".into(),
+            installer_media_id: None,
+            verification_only: false,
+            state: SuperSessionState::Active,
+            resume_state: None,
+            created_at: now,
+            updated_at: now,
+        };
+        repository.insert(&first).await.unwrap();
+        assert!(repository
+            .boot_nic_check(&first.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let mut driver = BootNicDriverFlags {
+            service: "e2fexpress".into(),
+            flags: 5,
+        };
+        let newer = "2026-12-10T08:01:00.000000000Z";
+        repository
+            .record_boot_nic_check(&first.id, &driver, newer)
+            .await
+            .unwrap();
+        driver.flags = 4;
+        repository
+            .record_boot_nic_check(&first.id, &driver, "2026-12-10T08:00:00.000000000Z")
+            .await
+            .unwrap();
+        let (observed, reported_at) = repository.boot_nic_check(&first.id).await.unwrap().unwrap();
+        assert!(observed.network_boot_enabled());
+        assert_eq!(reported_at, newer);
+
+        repository
+            .record_boot_nic_check(&first.id, &driver, "2026-12-10T08:02:00.000000000Z")
+            .await
+            .unwrap();
+        let (observed, _) = repository.boot_nic_check(&first.id).await.unwrap().unwrap();
+        assert!(!observed.network_boot_enabled());
+
+        assert!(repository
+            .transition_state(
+                &first.id,
+                SuperSessionState::Active,
+                SuperSessionState::Saving
+            )
+            .await
+            .unwrap());
+        assert!(repository
+            .transition_state(
+                &first.id,
+                SuperSessionState::Saving,
+                SuperSessionState::Completed
+            )
+            .await
+            .unwrap());
+        let second = SuperSession {
+            id: "session-2".into(),
+            working_clone: "clone-2".into(),
+            ..first
+        };
+        repository.insert(&second).await.unwrap();
+        assert!(repository
+            .boot_nic_check(&second.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

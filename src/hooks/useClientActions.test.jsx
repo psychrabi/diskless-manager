@@ -49,6 +49,30 @@ it("retries the recorded save without allowing it to be discarded", async () => 
   expect(mocks.saveSuper).toHaveBeenCalledWith("client-1");
 });
 
+it("shows a missing network boot flag before confirming Save", async () => {
+  const { result } = renderHook(() => useClientActions());
+  mocks.confirm.mockResolvedValue(false);
+
+  await act(() => result.current.saveSuper(
+    { id: "client-1", name: "PC001", status: "Offline" },
+    {
+      session: {
+        state: "active",
+        boot_nic_check: {
+          service: "e2fexpress",
+          network_boot_enabled: false,
+          reported_at: "2026-12-10T08:00:00Z",
+        },
+      },
+    },
+  ));
+
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+    description: expect.stringContaining("e2fexpress reported its network boot flag missing"),
+  }));
+  expect(mocks.saveSuper).not.toHaveBeenCalled();
+});
+
 it("confirms discard and calls the lifecycle API", async () => {
   const { result } = renderHook(() => useClientActions());
 

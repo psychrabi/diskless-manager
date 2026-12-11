@@ -13,7 +13,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::error::api_error;
+use crate::api::error::{api_error, require_admin, ApiResult};
 use crate::application::image_version_service::{
     ImageVersionError, ImageVersionService, PublishVersionRequest,
 };
@@ -25,24 +25,11 @@ use crate::persistence::repositories::{
 use crate::state::AppState;
 use crate::types::Claims;
 
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
-
 fn service(state: &AppState) -> ImageVersionService {
     ImageVersionService::new(
         ImageVersionRepository::new(state.db_pool.clone()),
         ImageRepository::new(state.db_pool.clone()),
     )
-}
-
-fn require_admin(claims: &Claims) -> ApiResult<()> {
-    if !claims.is_admin() {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "Administrator access required",
-            Value::Null,
-        ));
-    }
-    Ok(())
 }
 
 fn internal(message: &str, source: impl std::fmt::Display) -> (StatusCode, Json<Value>) {

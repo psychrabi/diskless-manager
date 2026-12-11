@@ -7,12 +7,12 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import ThemeToggle from "./ThemeToggle";
 import { getNavigationItem } from "./navigation";
-import { useMetrics } from "@/contexts/useMetrics";
+import { useMetricsStatus } from "@/contexts/useMetrics";
 
 export default function Header() {
   const { pathname } = useLocation();
   const current = getNavigationItem(pathname);
-  const { isConnected, error } = useMetrics();
+  const { isConnected, error } = useMetricsStatus();
   const statusLabel = isConnected ? "Telemetry live" : error ? "Telemetry offline" : "Connecting";
   const statusTone = isConnected
     ? "border-success/25 text-success"

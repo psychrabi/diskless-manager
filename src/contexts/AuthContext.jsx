@@ -1,5 +1,5 @@
 import { useToastStore } from "@/store/useToastStore";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { setAuthToken } from "@/api/client";
 import { validateAuthToken } from "@/api/modules/auth";
 import { AuthContext } from "./auth";
@@ -11,7 +11,10 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(null);
   const [loading, setLoading] = useState(true);
-  const { error, success } = useToastStore();
+  // Select the stable actions only: subscribing to the whole store would
+  // re-render every auth consumer whenever a toast appears.
+  const error = useToastStore((state) => state.error);
+  const success = useToastStore((state) => state.success);
 
   // Define logout and validateToken BEFORE useEffect to avoid TDZ / uninitialized variable errors
   const logout = useCallback(() => {
@@ -59,21 +62,18 @@ export const AuthProvider = ({ children }) => {
     })();
   }, [validateToken]);
 
-  const login = (userData, authToken) => {
+  const login = useCallback((userData, authToken) => {
     setUser(userData);
     setToken(authToken);
     setAuthToken(authToken);
     localStorage.setItem(AUTH_USER_KEY, JSON.stringify(userData));
     window.dispatchEvent(new Event("auth:login"));
-  };
+  }, []);
 
-  const value = {
-    user,
-    token,
-    login,
-    logout,
-    loading,
-  };
+  const value = useMemo(
+    () => ({ user, token, login, logout, loading }),
+    [user, token, login, logout, loading]
+  );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

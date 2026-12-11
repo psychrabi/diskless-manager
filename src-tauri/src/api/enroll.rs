@@ -1,5 +1,7 @@
+use crate::api::handlers::client_network_diagnostics;
 use crate::api::util::spawn_client_locked;
 use crate::persistence::repositories::client;
+use crate::persistence::repositories::network_diagnostics;
 use crate::persistence::repositories::windows_hardware;
 use axum::{
     extract::{ConnectInfo, Path, State},
@@ -56,6 +58,15 @@ pub fn enroll_router(state: AppState) -> Router {
     Router::new()
         .route("/enroll/{mac}", get(enroll_client))
         .route("/inventory/{mac}", axum::routing::post(submit_inventory))
+        .route(
+            "/boot/network-diagnostics/{id}/run.txt",
+            get(client_network_diagnostics::run_id),
+        )
+        .route(
+            "/boot/network-diagnostics/{id}/report",
+            post(client_network_diagnostics::report)
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/boot/net-config/{mac}", get(client_network_config))
         .route("/boot/failed/{mac}", get(report_client_boot_failure))
         .route(
@@ -390,6 +401,8 @@ async fn enroll_client(
                 crate::infrastructure::pxe::render_enrollment_disabled()
             } else if consume_inventory_boot_request(&state, &parsed).await {
                 crate::infrastructure::pxe::render_inventory_boot()
+            } else if let Some(run_id) = take_network_diagnostics(&state, &client, remote).await {
+                crate::infrastructure::pxe::render_network_diagnostics_boot(&run_id)
             } else {
                 let provisioning = !client.master.trim().is_empty() && client.master != "pending";
                 if provisioning {
@@ -490,6 +503,31 @@ async fn enroll_client(
         "PXE enrollment script served"
     );
     ipxe_response(script)
+}
+
+async fn take_network_diagnostics(
+    state: &AppState,
+    client: &crate::domain::Client,
+    peer: SocketAddr,
+) -> Option<String> {
+    if client.ip != peer.ip().to_canonical() {
+        return None;
+    }
+    match network_diagnostics::take(
+        &state.db_pool,
+        client.id.as_str(),
+        client.mac.as_str(),
+        &client.ip.to_string(),
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    {
+        Ok(run) => run,
+        Err(error) => {
+            tracing::error!(client_id = %client.id, %error, "failed to dispatch network diagnostics");
+            None
+        }
+    }
 }
 
 /// Inventory submitted from WinPE for an already registered client.

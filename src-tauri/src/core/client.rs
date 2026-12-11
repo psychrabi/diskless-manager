@@ -81,17 +81,6 @@ pub struct UpdateClientRequest {
     pub make_super: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BootLogEntry {
-    pub id: String,
-    pub client_id: String,
-    pub image_id: Option<String>,
-    pub boot_time: DateTime<Utc>,
-    pub success: bool,
-    pub duration_ms: Option<i64>,
-    pub message: Option<String>,
-}
-
 impl Client {
     pub fn new(req: CreateClientRequest) -> anyhow::Result<Self> {
         let mac = normalize_mac(&req.mac)?;
@@ -123,29 +112,9 @@ impl Client {
         })
     }
 
-    /// Check if client is online
-    pub fn is_online(&self) -> bool {
-        matches!(self.status.as_deref(), Some("Online"))
-    }
-
-    /// Check if client is offline
-    pub fn is_offline(&self) -> bool {
-        matches!(self.status.as_deref(), Some("Offline"))
-    }
-
     /// Check if client is in super mode
     pub fn is_super_mode(&self) -> bool {
         matches!(self.mode.as_deref(), Some("super"))
-    }
-
-    /// Get normalized MAC address (uppercase, colon-separated)
-    pub fn normalized_mac(&self) -> String {
-        self.mac.to_uppercase()
-    }
-
-    /// Check if client has a master image assigned
-    pub fn has_master(&self) -> bool {
-        !self.master.is_empty()
     }
 
     /// Check if client has a snapshot assigned
@@ -550,58 +519,6 @@ impl ClientManager {
 
         info!("Client '{}' and all related records deleted", client.name);
         Ok(())
-    }
-
-    pub async fn get_boot_history(
-        &self,
-        client_id: &str,
-        limit: i32,
-    ) -> anyhow::Result<Vec<BootLogEntry>> {
-        let rows = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                Option<String>,
-                String,
-                bool,
-                Option<i64>,
-                Option<String>,
-            ),
-        >(
-            r#"
-            SELECT id, client_id, image_id, boot_time, success, duration_ms, message
-            FROM boot_logs
-            WHERE client_id = ?
-            ORDER BY boot_time DESC
-            LIMIT ?
-            "#,
-        )
-        .bind(client_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let logs = rows
-            .into_iter()
-            .filter_map(
-                |(id, client_id, image_id, boot_time, success, duration_ms, message)| {
-                    Some(BootLogEntry {
-                        id,
-                        client_id,
-                        image_id,
-                        boot_time: DateTime::parse_from_rfc3339(&boot_time)
-                            .ok()?
-                            .with_timezone(&Utc),
-                        success,
-                        duration_ms,
-                        message,
-                    })
-                },
-            )
-            .collect();
-
-        Ok(logs)
     }
 }
 

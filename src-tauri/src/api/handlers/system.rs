@@ -19,12 +19,6 @@ struct ArcCounterSample {
 
 static LAST_ARC_SAMPLE: OnceLock<Mutex<Option<ArcCounterSample>>> = OnceLock::new();
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ClearCacheRequest {}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApplyNetworkSettingsRequest {}
-
 pub async fn get_system_info(
     State(_state): State<AppState>,
 ) -> Result<Json<crate::commands::system::SystemInfo>, StatusCode> {

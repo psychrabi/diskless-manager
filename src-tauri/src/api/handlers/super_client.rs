@@ -1,4 +1,4 @@
-use crate::persistence::repositories::client;
+use crate::persistence::repositories::{client, image};
 use axum::{
     body::Bytes,
     extract::{Multipart, Path, State},
@@ -16,7 +16,8 @@ use crate::{
     application::super_client_service::SuperSessionConflict,
     domain::ClientId,
     persistence::repositories::installer_media::{
-        BootVerification, InstallerMedia, InstallerMediaType, SuperImageReserved, SuperMasterShared,
+        BootVerification, InstallerMedia, InstallerMediaType, SuperImageReserved,
+        SuperMasterShared, SuperSessionState,
     },
     state::AppState,
     types::Claims,
@@ -577,7 +578,29 @@ pub async fn super_status(
             )
         })?;
     let value = if let Some(s) = session {
-        json!({"id":s.id,"client_id":s.client_id,"prior_image_id":s.prior_image_id,"prior_snapshot":s.prior_snapshot,"installer_media_id":s.installer_media_id,"verification_only":s.verification_only,"direct_master":s.master_checkpoint().is_some(),"state":format!("{:?}",s.state).to_lowercase(),"resume_state":s.resume_state.map(|state| state.as_str()),"created_at":s.created_at,"updated_at":s.updated_at})
+        let mut value = json!({"id":s.id,"client_id":s.client_id,"prior_image_id":s.prior_image_id,"prior_snapshot":s.prior_snapshot,"installer_media_id":s.installer_media_id,"verification_only":s.verification_only,"direct_master":s.master_checkpoint().is_some(),"state":format!("{:?}",s.state).to_lowercase(),"resume_state":s.resume_state.map(|state| state.as_str()),"created_at":s.created_at,"updated_at":s.updated_at});
+        if s.state == SuperSessionState::Active && !s.verification_only {
+            let check = state
+                .application
+                .super_sessions
+                .boot_nic_check(&s.id)
+                .await
+                .map_err(|error| safe_error(&error))?;
+            if let Some((driver, reported_at)) = check {
+                value["boot_nic_check"] = json!({
+                    "service": driver.service,
+                    "network_boot_enabled": driver.network_boot_enabled(),
+                    "reported_at": reported_at,
+                });
+            } else if image::stored_os_type(&state.db_pool, &s.prior_image_id)
+                .await
+                .map_err(|error| safe_error(&error.into()))?
+                .is_some_and(|os| os.eq_ignore_ascii_case("windows"))
+            {
+                value["boot_nic_check"] = Value::Null;
+            }
+        }
+        value
     } else {
         Value::Null
     };

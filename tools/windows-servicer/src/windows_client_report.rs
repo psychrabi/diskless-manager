@@ -8,6 +8,7 @@
 //! no shared credential is embedded in the common image, and archive contents
 //! are never logged.
 
+use crate::windows_boot_arming::BootNicDriverFlags;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -35,6 +36,8 @@ pub struct ClientReport {
     /// Exact Plug and Play instance of the adapter carrying the system disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_nic_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_nic_driver: Option<BootNicDriverFlags>,
     /// Exact candidate image revision under test. Set only on a designated
     /// test client via the reporter configuration; otherwise absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,6 +249,8 @@ pub struct NetAdapter {
     pub status: String,
     #[serde(rename = "ServiceName", default)]
     pub service_name: String,
+    #[serde(rename = "BootNicDriver", default)]
+    pub boot_nic_driver: Option<BootNicDriverFlags>,
     #[serde(rename = "PnPDeviceID")]
     pub pnp_device_id: String,
     #[serde(rename = "HardwareIds", default)]
@@ -363,12 +368,26 @@ pub fn run_report_client(config_path: &Path) -> Result<()> {
         "client reporting runs on a managed Windows client"
     );
     let log = ClientLog::for_config(config_path);
-    let result = ReporterConfig::load(config_path).and_then(|config| report_flow(config, &log));
+    let result =
+        ReporterConfig::load(config_path).and_then(|config| report_flow(config, &log, false));
     match &result {
         Ok(()) => log.write("client report finished"),
         Err(error) => log.write(&format!("client report failed: {error:#}")),
     }
     result
+}
+
+/// Collect the live boot flag without exporting drivers or claiming a boot test.
+pub fn run_boot_nic_check(config_path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        cfg!(windows),
+        "the Boot NIC check runs on a managed Windows client"
+    );
+    let mut config = ReporterConfig::load(config_path)?;
+    config.export_package = false;
+    config.image_revision = None;
+    config.installation_verification = false;
+    report_flow(config, &ClientLog::for_config(config_path), true)
 }
 
 /// Run the reporting flow with the bounded retry budget shared by the
@@ -468,7 +487,7 @@ pub fn run_collect_nic(config_path: &Path) -> Result<()> {
     let log = ClientLog::for_config(config_path);
     let result = ReporterConfig::load(config_path).and_then(|mut config| {
         config.export_package = true;
-        report_flow(config, &log)
+        report_flow(config, &log, false)
     });
     match &result {
         Ok(()) => log.write("NIC collection finished"),
@@ -477,7 +496,7 @@ pub fn run_collect_nic(config_path: &Path) -> Result<()> {
     result
 }
 
-fn report_flow(config: ReporterConfig, log: &ClientLog) -> Result<()> {
+fn report_flow(config: ReporterConfig, log: &ClientLog, boot_nic_check: bool) -> Result<()> {
     let endpoint = config.report_endpoint()?;
     log.write(&format!("report endpoint {endpoint}"));
     let inventory_json = run_bounded(
@@ -497,6 +516,14 @@ fn report_flow(config: ReporterConfig, log: &ClientLog) -> Result<()> {
     let boot = adapters
         .pop()
         .context("iSCSI boot adapter was not reported")?;
+    let boot_nic_driver = if boot_nic_check {
+        Some(
+            boot.boot_nic_driver
+                .context("could not read BootFlags for the Boot NIC driver")?,
+        )
+    } else {
+        None
+    };
     anyhow::ensure!(
         !boot.hardware_ids.is_empty(),
         "Boot NIC has no PnP hardware IDs"
@@ -518,6 +545,17 @@ fn report_flow(config: ReporterConfig, log: &ClientLog) -> Result<()> {
     )?;
     let (windows_version, architecture) = parse_os_info(&os)?;
 
+    if let Some(driver) = &boot_nic_driver {
+        log.write(&format!(
+            "boot NIC driver {}: network boot flag {}",
+            driver.service,
+            if driver.network_boot_enabled() {
+                "set"
+            } else {
+                "missing"
+            }
+        ));
+    }
     let report = ClientReport {
         client_id: config.client_id.clone(),
         target_iqn: boot.target_iqn.clone(),
@@ -525,6 +563,7 @@ fn report_flow(config: ReporterConfig, log: &ClientLog) -> Result<()> {
         architecture,
         boot_nic_ids: boot.hardware_ids.clone(),
         boot_nic_instance_id: Some(boot.pnp_device_id.clone()),
+        boot_nic_driver,
         image_revision: config
             .image_revision
             .clone()
@@ -547,7 +586,7 @@ fn report_flow(config: ReporterConfig, log: &ClientLog) -> Result<()> {
         );
         let mut config = config;
         config.installation_verification = false;
-        return report_flow(config, log);
+        return report_flow(config, log, false);
     }
 
     let exported = if config.export_package {
@@ -1180,6 +1219,11 @@ mod tests {
             ["PCI\\VEN_8086&DEV_15F3", "PCI\\VEN_8086"]
         );
         assert_eq!(adapter.published_inf, "oem10.inf");
+        assert!(adapter.boot_nic_driver.is_none());
+        let mut measured: serde_json::Value = serde_json::from_str(single).unwrap();
+        measured["BootNicDriver"] = serde_json::json!({"service":"e1dexpress","flags":0});
+        let adapter = parse_net_adapters(&measured.to_string()).unwrap().remove(0);
+        assert!(!adapter.boot_nic_driver.unwrap().network_boot_enabled());
     }
 
     #[test]
@@ -1286,6 +1330,10 @@ mod tests {
             architecture: "x64".into(),
             boot_nic_ids: vec!["PCI\\VEN_8086&DEV_15F3".into()],
             boot_nic_instance_id: Some(r"PCI\VEN_8086&DEV_15F3\3&11583659&0&FE".into()),
+            boot_nic_driver: Some(BootNicDriverFlags {
+                service: "e2fexpress".into(),
+                flags: 4,
+            }),
         };
         report.validate().unwrap();
         let json = serde_json::to_string(&report).unwrap();
@@ -1359,6 +1407,7 @@ mod tests {
             architecture: "x64".into(),
             boot_nic_ids: vec!["PCI\\VEN_8086&DEV_15F3".into()],
             boot_nic_instance_id: None,
+            boot_nic_driver: None,
             image_revision: Some("rev-9".into()),
             boot_nic_id: Some("PCI\\VEN_8086&DEV_15F3".into()),
         };
@@ -1404,6 +1453,7 @@ mod tests {
             architecture: "x64".into(),
             boot_nic_ids: vec!["PCI\\VEN_8086&DEV_15F3".into()],
             boot_nic_instance_id: None,
+            boot_nic_driver: None,
             image_revision: None,
             boot_nic_id: None,
         };

@@ -80,12 +80,19 @@ export default function CopyImageModal({
     };
 
     load();
+    // Poll only while a copy is actually running; an idle dialog must not
+    // issue a request every two seconds.
+    if (!running) {
+      return () => {
+        cancelled = true;
+      };
+    }
     const timer = setInterval(load, 2000);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [openCopyModal, fetchMasters]);
+  }, [openCopyModal, fetchMasters, running]);
 
   const selectedId = selectedImage?.id ?? "";
   const visibleJobs = selectedId

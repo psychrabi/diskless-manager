@@ -105,6 +105,10 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
   const [gameDisks, setGameDisks] = useState(null);
   const [deletingWriteback, setDeletingWriteback] = useState(false);
   const [preparingWindowsDrivers, setPreparingWindowsDrivers] = useState(false);
+  // An existing assignment can need driver preparation without any form field
+  // changing: a client that reported a new Boot NIC after a WinPE inventory
+  // boot is the common case. The tick makes that an explicit request.
+  const [refreshBootDrivers, setRefreshBootDrivers] = useState(false);
   // Per-client Windows identity. `saved` is the stored plan; `draft` is the
   // dialog's copy, submitted only when it differs.
   const [personalizationDraft, setPersonalizationDraft] = useState(null);
@@ -305,16 +309,16 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
       let preparedAssignment = false;
       const selectedImage = masters?.find((image) => image.name === data.master);
       // A rename, IP or writeback change cannot alter which Boot NIC drivers
-      // the image needs, so only a new client or a changed image/snapshot/MAC
-      // asks the worker to prepare one. Preparing on every save made an
-      // offline servicing worker block edits that had nothing to do with it.
+      // the image needs, so only a new client, a changed image/snapshot/MAC or
+      // the explicit re-prepare tick asks the worker to prepare one. Preparing
+      // on every save made an offline servicing worker block unrelated edits.
       const assignmentChanged =
         !client?.id ||
         Boolean(dirtyFields.master) ||
         Boolean(dirtyFields.snapshot) ||
         Boolean(dirtyFields.mac);
       if (
-        assignmentChanged &&
+        (assignmentChanged || refreshBootDrivers) &&
         checkWindowsDrivers &&
         selectedImage?.os_type === "windows"
       ) {
@@ -331,8 +335,8 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
             request = { ...request, master: prepared.master, snapshot: prepared.snapshot };
             preparedAssignment = true;
             driverMessage = prepared.reused
-              ? ` Reused prepared Windows image '${prepared.master}' with matching NIC drivers.`
-              : ` Windows NIC drivers were prepared in '${prepared.master}'.`;
+              ? ` Reused the Windows revision prepared for this client in '${prepared.master}' with its own Boot NIC identity.`
+              : ` Windows NIC drivers were prepared for this client in '${prepared.master}', including its own Boot NIC identity.`;
           } else if (prepared.already_covered) {
             driverMessage = ` '${prepared.master}' includes matching Boot NIC driver files. A real SAN boot test is still required.`;
           } else {
@@ -446,6 +450,9 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
           );
         }
       }
+      // The explicit re-prepare request is consumed by this save; keeping it
+      // ticked would silently prepare again on the next edit.
+      setRefreshBootDrivers(false);
       onClose();
       reset();
       await refresh();
@@ -744,6 +751,26 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
               <FieldError>{errors.snapshot?.message}</FieldError>
             </FieldContent>
           </Field>
+
+          {client?.id && selectedMasterOs === "windows" && checkWindowsDrivers && (
+            <Field orientation="horizontal">
+              <Checkbox
+                id="refresh-windows-boot-drivers"
+                checked={refreshBootDrivers}
+                onCheckedChange={(checked) => setRefreshBootDrivers(Boolean(checked))}
+              />
+              <FieldContent>
+                <FieldLabel htmlFor="refresh-windows-boot-drivers" className="cursor-pointer">
+                  Prepare Windows Boot NIC drivers again
+                </FieldLabel>
+                <FieldDescription>
+                  Use this after the client records new hardware inventory, for example a new
+                  machine with a different network adapter that boots this image. This client's
+                  own prepared revision is reused instead of built again.
+                </FieldDescription>
+              </FieldContent>
+            </Field>
+          )}
 
           {client?.id && selectedMasterOs === "windows" && personalizationDraft && (
             <div
@@ -1099,7 +1126,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
               disabled={
                 deletingWriteback ||
                 isSubmitting ||
-                !(isDirty || personalizationChanged) ||
+                !(isDirty || personalizationChanged || refreshBootDrivers) ||
                 !isValid
               }
             >

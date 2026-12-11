@@ -888,6 +888,56 @@ async fn report_count(pool: &sqlx::SqlitePool) -> i64 {
 }
 
 #[tokio::test]
+async fn super_status_shows_the_windows_sessions_boot_nic_observation() {
+    let (state, app, admin, _) = setup().await;
+    insert_report_client(&state.db_pool, "check-client", 1, None).await;
+    sqlx::query("INSERT INTO images (id, name, os_type, size_gb, path, created_at, updated_at) VALUES ('image', 'master', 'windows', 20, '/tmp/master', 'now', 'now')")
+        .execute(&state.db_pool).await.unwrap();
+    sqlx::query("INSERT INTO super_sessions (id, client_id, prior_image_id, working_clone, state, created_at, updated_at) VALUES ('super', 'check-client', 'image', 'clone', 'active', '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z')")
+        .execute(&state.db_pool).await.unwrap();
+    let get_status = || async {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/clients/check-client/super/status")
+                    .header("authorization", format!("Bearer {admin}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+    assert_eq!(
+        get_status().await["session"].get("boot_nic_check"),
+        Some(&json!(null))
+    );
+
+    let driver = crate::infrastructure::pxe::BootNicDriverFlags {
+        service: "e2fexpress".into(),
+        flags: 4,
+    };
+    let reported_at = "2026-12-10T08:01:00.000000000Z";
+    state
+        .application
+        .super_sessions
+        .record_boot_nic_check("super", &driver, reported_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_status().await["session"]["boot_nic_check"],
+        json!({
+            "service": "e2fexpress", "network_boot_enabled": false, "reported_at": reported_at
+        })
+    );
+}
+
+#[tokio::test]
 async fn driver_report_from_unknown_client_is_rejected_without_mutation() {
     let (state, app, _, _) = setup().await;
     let (status, body) = submit_report(&app, valid_report("ghost")).await;
@@ -917,9 +967,15 @@ async fn driver_report_without_active_session_is_rejected_without_mutation() {
     .await;
     // No live configfs session exists in tests, so the peer binding fails
     // closed; neither the report row nor the catalog may change.
-    let (status, body) = submit_report(&app, valid_report("nt2")).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(body["message"].as_str().unwrap().contains("session"));
+    let report = valid_report("nt2");
+    let mut with_check = report.clone();
+    with_check["boot_nic_instance_id"] = json!(r"PCI\VEN_8086&DEV_15F3\3&11583659&0&FE");
+    with_check["boot_nic_driver"] = json!({"service": "e2fexpress", "flags": 1});
+    for report in [report, with_check] {
+        let (status, body) = submit_report(&app, report).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body["message"].as_str().unwrap().contains("session"));
+    }
     assert_eq!(report_count(&state.db_pool).await, 0);
 }
 

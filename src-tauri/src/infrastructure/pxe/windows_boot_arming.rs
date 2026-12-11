@@ -29,6 +29,19 @@ const SERVICE_KERNEL_DRIVER: u32 = 0x0000_0001;
 const SERVICE_FILE_SYSTEM_DRIVER: u32 = 0x0000_0002;
 const CM_SERVICE_NETWORK_BOOT_LOAD: u32 = 0x0000_0001;
 
+/// BootFlags observed on the driver of the adapter carrying the Windows system disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootNicDriverFlags {
+    pub service: String,
+    pub flags: u32,
+}
+
+impl BootNicDriverFlags {
+    pub fn network_boot_enabled(&self) -> bool {
+        self.flags & CM_SERVICE_NETWORK_BOOT_LOAD != 0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootNicCriticalDevice {
     pub service: String,
@@ -250,6 +263,126 @@ pub fn boot_arm_config_for_nics(
     Ok(config)
 }
 
+/// Build the boot contract for one client, including that client's own PnP
+/// device instance paths.
+///
+/// A driver family is not a machine identity: two clients with the same INF and
+/// hardware IDs still enumerate at different PCI locations, so the image must
+/// be armed for the exact instance the target board reports. The instance list
+/// is validated against the supplied Boot NIC groups, so a revision can never
+/// carry another client's device identity, and it feeds
+/// [`boot_arm_policy_digest`], which makes the revision hash client-specific.
+#[cfg(not(feature = "windows-servicer"))]
+pub fn boot_arm_config_for_client(
+    catalog: &[super::NetworkDriverPackage],
+    selected_ids: &[String],
+    boot_nic_groups: &[Vec<String>],
+    boot_nic_instances: &[String],
+) -> Result<WindowsBootArmConfig> {
+    let mut config = boot_arm_config_for_nics(catalog, selected_ids, boot_nic_groups)?;
+    config.expected_boot_nic_instances =
+        normalize_boot_nic_instances(boot_nic_instances, &config.expected_boot_nic_groups)?;
+    Ok(config)
+}
+
+/// Normalize, bound and cross-check PnP device instance paths.
+///
+/// Every instance must match at least one hardware ID of the groups it is
+/// armed for. An unrelated instance means the request mixed one client's
+/// identity with another client's NIC set, and the plan fails instead of
+/// publishing a revision nobody can boot.
+#[cfg(not(feature = "windows-servicer"))]
+fn normalize_boot_nic_instances(
+    instances: &[String],
+    groups: &[Vec<String>],
+) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::new();
+    for instance in instances {
+        let clean = instance.trim().trim_matches('"').replace('/', "\\");
+        if clean.is_empty()
+            || clean.len() > 200
+            || clean.split('\\').count() != 3
+            || !clean.chars().all(|character| {
+                character.is_ascii_alphanumeric()
+                    || matches!(character, '\\' | '&' | '_' | '-' | '.' | '{' | '}')
+            })
+        {
+            bail!("invalid Boot NIC instance ID: '{instance}'");
+        }
+        let armed_ids: Vec<String> = groups.iter().flatten().cloned().collect();
+        if !instance_matches_group(&clean, &armed_ids) {
+            bail!(
+                "Boot NIC instance '{clean}' does not match any armed Boot NIC hardware ID; refusing to arm this client's identity for another adapter"
+            );
+        }
+        if !normalized
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&clean))
+        {
+            normalized.push(clean);
+        }
+    }
+    normalized.sort_by_key(|id| id.to_ascii_lowercase());
+    Ok(normalized)
+}
+
+/// `PCI\VEN_..&DEV_..\4&..&0&..` keeps its hardware-ID prefix.
+fn instance_hardware_portion(instance: &str) -> &str {
+    match instance.rsplit_once('\\') {
+        Some((hardware, suffix)) if hardware.contains('\\') && !suffix.is_empty() => hardware,
+        _ => instance,
+    }
+}
+
+/// True when one device instance path belongs to a set of armed hardware IDs.
+///
+/// A generic armed ID (`PCI\VEN_..&DEV_..`) covers an instance whose hardware
+/// portion carries extra `SUBSYS`/`REV` qualifiers, because Windows reports the
+/// most specific ID first and the instance is still the same board.
+fn instance_matches_group(instance: &str, hardware_ids: &[String]) -> bool {
+    let observed = instance.trim().replace('/', "\\").to_ascii_lowercase();
+    let hardware = instance_hardware_portion(&observed).to_ascii_lowercase();
+    hardware_ids.iter().any(|id| {
+        let id = id.trim().to_ascii_lowercase().replace('/', "\\");
+        !id.is_empty()
+            && (hardware == id
+                || hardware
+                    .strip_prefix(&id)
+                    .is_some_and(|rest| rest.starts_with('&'))
+                || observed
+                    .strip_prefix(&id)
+                    .is_some_and(|rest| rest.starts_with('&') || rest.starts_with('\\')))
+    })
+}
+
+/// True when two PCI hardware IDs name the same device even though Windows
+/// enumerated it with more (or fewer) qualifiers than the client reported.
+/// A shorter ID only matches at an `&` segment boundary, so vendor/device
+/// families are never conflated with a different device.
+fn device_ids_match(left: &str, right: &str) -> bool {
+    let left = left.trim().to_ascii_lowercase();
+    let right = right.trim().to_ascii_lowercase();
+    !left.is_empty()
+        && !right.is_empty()
+        && (left == right
+            || left
+                .strip_prefix(&right)
+                .is_some_and(|rest| rest.starts_with('&'))
+            || right
+                .strip_prefix(&left)
+                .is_some_and(|rest| rest.starts_with('&')))
+}
+
+/// Device key below `Enum\PCI` for one instance path, or `None` when the value
+/// is a bare hardware ID.
+fn enum_device_key(instance: &str) -> Option<&str> {
+    let (bus, rest) = instance.split_once('\\')?;
+    if !bus.eq_ignore_ascii_case("PCI") || !rest.contains('\\') {
+        return None;
+    }
+    Some(rest)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowsBootArmConfig {
     #[serde(default)]
@@ -287,6 +420,21 @@ pub struct WindowsBootArmConfig {
     /// Additional adapter bindings for images shared by clients with different NICs.
     #[serde(default)]
     pub critical_device_boot_nics: Vec<BootNicCriticalDevice>,
+    /// Require the plan to stage the client's own device instance into the
+    /// image. `offline_dism` sets this because nothing else in that pipeline
+    /// writes the per-instance identity; the WinPE adaptation strategy leaves
+    /// it off because `install.ps1` writes the identity from the live adapter.
+    #[serde(default)]
+    pub require_boot_nic_identity: bool,
+    /// Exact PnP device instance paths the target client reported for its Boot
+    /// NICs (for example `PCI\VEN_10EC&DEV_8125&SUBSYS_..\4&11583659&0&10`).
+    ///
+    /// This is the client's own board and slot identity, not a driver family.
+    /// It is part of [`boot_arm_policy_digest`], so a revision armed for one
+    /// client is never reused for another, and the plan reports a device
+    /// instance only when this exact path exists in the image.
+    #[serde(default)]
+    pub expected_boot_nic_instances: Vec<String>,
     /// Write conservative Realtek 8125 stability defaults into the selected
     /// NIC service's `Parameters` key. A CDDB-started NIC has no adapter
     /// instance, so the driver falls back to service-level parameters; the
@@ -321,6 +469,8 @@ impl Default for WindowsBootArmConfig {
             require_boot_nic_binding: false,
             critical_device_boot_nic: None,
             critical_device_boot_nics: Vec::new(),
+            expected_boot_nic_instances: Vec::new(),
+            require_boot_nic_identity: false,
             stabilize_nic_driver_defaults: false,
         }
     }
@@ -369,8 +519,18 @@ pub fn boot_arm_policy_digest(config: &WindowsBootArmConfig) -> String {
         })
         .collect::<Vec<_>>();
     nic_groups.sort();
+    // The client's own device instance paths are part of the boot contract:
+    // two machines can share one INF and one hardware-ID family while sitting
+    // at different PCI locations, and only the machine whose instance the
+    // image was armed for is the intended target of that revision.
+    let mut nic_instances = config
+        .expected_boot_nic_instances
+        .iter()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    nic_instances.sort();
     format!(
-        "disk_timeout={};task_offload={};crash_dump={};paging_files={};wfp_lwf={};cddb={};nic_groups={};nic_stability={}",
+        "disk_timeout={};task_offload={};crash_dump={};paging_files={};wfp_lwf={};cddb={};nic_groups={};nic_instances={};nic_stability={}",
         flag(config.increase_disk_timeout),
         flag(config.disable_task_offload),
         flag(config.disable_crash_dump),
@@ -378,6 +538,7 @@ pub fn boot_arm_policy_digest(config: &WindowsBootArmConfig) -> String {
         flag(config.disable_wfp_lwf),
         cddb_entries.join("|"),
         nic_groups.join("|"),
+        nic_instances.join("|"),
         flag(config.stabilize_nic_driver_defaults),
     )
 }
@@ -426,9 +587,19 @@ pub struct WindowsBootInventory {
     pub wfp_lwf_start: Option<u32>,
     #[serde(default)]
     pub enum_pci_devices: Vec<String>,
+    /// Concrete PCI device instance paths (`<hardware ID>\<instance>`), without
+    /// the `PCI\` bus prefix and lowercased. `enum_pci_devices` only holds the
+    /// hardware-ID component, so it cannot tell this client's installed
+    /// adapter from a same-family sibling at another PCI location.
+    #[serde(default)]
+    pub enum_pci_instance_paths: Vec<String>,
     /// Services recorded on concrete PCI instances, keyed by lowercased device ID.
     #[serde(default)]
     pub enum_pci_services: BTreeMap<String, BTreeSet<String>>,
+    /// Network-class driver key recorded on a concrete PCI instance, keyed by
+    /// lowercased device ID (`{4d36e972-...}\0001`).
+    #[serde(default)]
+    pub enum_pci_driver_classes: BTreeMap<String, String>,
     #[serde(default)]
     pub critical_device_database: Vec<ExistingCriticalDevice>,
 }
@@ -487,6 +658,10 @@ pub struct BootNicBindingReport {
     /// next inspection.
     #[serde(default)]
     pub planned_critical_device_database: bool,
+    /// Device instance paths of the target client that belong to this group.
+    /// Empty for a plan that carries no client identity.
+    #[serde(default)]
+    pub instance_ids: Vec<String>,
     pub state: BootNicBindingState,
 }
 
@@ -562,6 +737,58 @@ impl WindowsBootArmer {
         for service in services {
             validate_service_name(service)?;
         }
+        self.with_offline_hive(system_hive, allow_dirty_hive, |mount, dirty| {
+            self.inspect_loaded(mount, dirty, services)
+        })
+    }
+
+    pub(super) fn installed_driver_paths(
+        &self,
+        system_hive: &Path,
+        services: BTreeSet<String>,
+        allow_dirty_hive: bool,
+    ) -> Result<BTreeMap<String, String>> {
+        self.with_offline_hive(system_hive, allow_dirty_hive, |mount, _| {
+            let current = self.query_dword(&format!("{mount}\\Select"), "Current")?;
+            let default = self.query_dword(&format!("{mount}\\Select"), "Default")?;
+            let Some(current) =
+                current.filter(|value| (1..=999).contains(value) && Some(*value) == default)
+            else {
+                return Ok(BTreeMap::new());
+            };
+            let mut paths = BTreeMap::new();
+            for service in services {
+                if validate_service_name(&service).is_err() {
+                    continue;
+                }
+                let key = format!("{mount}\\ControlSet{current:03}\\Services\\{service}");
+                if self.query_dword(&key, "Type")? != Some(SERVICE_KERNEL_DRIVER) {
+                    continue;
+                }
+                let output = self.query(&["query", &key, "/v", "ImagePath"])?;
+                if output.status.success() {
+                    if let Some(path) =
+                        String::from_utf8_lossy(&output.stdout)
+                            .lines()
+                            .find_map(|line| {
+                                parse_reg_value(line, "REG_EXPAND_SZ")
+                                    .or_else(|| parse_reg_value(line, "REG_SZ"))
+                            })
+                    {
+                        paths.insert(service, path.to_owned());
+                    }
+                }
+            }
+            Ok(paths)
+        })
+    }
+
+    fn with_offline_hive<T>(
+        &self,
+        system_hive: &Path,
+        allow_dirty_hive: bool,
+        operation: impl FnOnce(&str, bool) -> Result<T>,
+    ) -> Result<T> {
         validate_system_hive(system_hive)?;
         let dirty = hive_is_dirty(system_hive)?;
         if dirty && !allow_dirty_hive {
@@ -570,7 +797,7 @@ impl WindowsBootArmer {
         let mount = format!("HKLM\\DISKLESS_MANAGER_OFFLINE_{}", std::process::id());
 
         self.load_hive(&mount, system_hive)?;
-        let inspected = self.inspect_loaded(&mount, dirty, services);
+        let inspected = operation(&mount, dirty);
         let unload = self.unload_hive(&mount);
 
         match (inspected, unload) {
@@ -890,11 +1117,33 @@ impl WindowsBootArmer {
             })
             .unwrap_or_default();
         let enum_services = self.query(&["query", &enum_pci_key, "/s", "/v", "Service"])?;
+        let enum_services_output = String::from_utf8_lossy(&enum_services.stdout);
         let enum_pci_services = if enum_services.status.success() {
-            parse_enum_pci_services(&String::from_utf8_lossy(&enum_services.stdout))
+            parse_enum_pci_services(&enum_services_output)
         } else {
             BTreeMap::new()
         };
+        let enum_drivers = self.query(&["query", &enum_pci_key, "/s", "/v", "Driver"])?;
+        let enum_drivers_output = String::from_utf8_lossy(&enum_drivers.stdout);
+        let enum_pci_driver_classes = if enum_drivers.status.success() {
+            parse_enum_pci_driver_classes(&enum_drivers_output)
+        } else {
+            BTreeMap::new()
+        };
+        // An instance key carries a `Service` or `Driver` value; combine both
+        // queries so a staged or installed instance is never missed because
+        // only one of the two values was recorded.
+        let enum_pci_instance_paths =
+            if enum_services.status.success() || enum_drivers.status.success() {
+                parse_enum_pci_instance_paths(&enum_services_output)
+                    .into_iter()
+                    .chain(parse_enum_pci_instance_paths(&enum_drivers_output))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let cddb_key = format!("{mount}\\{control_set}\\Control\\CriticalDeviceDatabase");
         let critical_device_keys = self
             .query(&["query", &cddb_key])
@@ -954,7 +1203,9 @@ impl WindowsBootArmer {
             msiscsi_image_path,
             wfp_lwf_start,
             enum_pci_devices,
+            enum_pci_instance_paths,
             enum_pci_services,
+            enum_pci_driver_classes,
             critical_device_database,
         })
     }
@@ -1227,8 +1478,22 @@ pub fn build_plan(
             }
         }
     }
-    let boot_nic_bindings =
-        classify_boot_nic_bindings(config, inventory, &planned_cddb, &existing, &drivers);
+    let staged_instances = stage_boot_nic_identity_changes(
+        &mut changes,
+        &mut warnings,
+        config,
+        inventory,
+        &existing,
+        &drivers,
+    )?;
+    let boot_nic_bindings = classify_boot_nic_bindings(
+        config,
+        inventory,
+        &planned_cddb,
+        &staged_instances,
+        &existing,
+        &drivers,
+    );
     for report in &boot_nic_bindings {
         if report.planned_critical_device_database
             || matches!(
@@ -1506,6 +1771,20 @@ pub fn build_plan(
         }
     }
 
+    // A captured image can inherit a storage write-protect policy from the
+    // machine it was taken from. Windows then marks every disk read-only, so the
+    // installed system cannot write to its own boot volume.
+    push_dword(
+        &mut changes,
+        format!(
+            "{}\\Control\\StorageDevicePolicies",
+            inventory.active_control_set
+        ),
+        "WriteProtect",
+        0,
+        "clear a storage write-protect policy that makes the boot disk read-only",
+    );
+
     if config.increase_disk_timeout && existing.contains("disk") {
         push_dword(
             &mut changes,
@@ -1576,15 +1855,162 @@ pub fn build_plan(
     })
 }
 
+/// Stage the requesting client's own `Enum\PCI` instance into the image.
+///
+/// Windows binds an adapter to the installed driver through its device
+/// instance path. A device instance that only exists on another machine is not
+/// this client's identity, and a driver-family mapping alone leaves the boot
+/// NIC unable to start before the iSCSI root on a different PCI location.
+///
+/// The image keeps one installed instance per driver service (the adapter it
+/// was captured with). That donor supplies the network-class key the new
+/// instance points at, which reuses the image's existing interface identity.
+/// Hardware IDs, service and class GUID come from the client's own boot-arm
+/// contract, so the staged entry belongs to this client and never to a
+/// same-family sibling. Returns the device keys this plan stages so the
+/// binding report can count them before they exist in the hive.
+fn stage_boot_nic_identity_changes(
+    changes: &mut Vec<RegistryArmChange>,
+    warnings: &mut Vec<String>,
+    config: &WindowsBootArmConfig,
+    inventory: &WindowsBootInventory,
+    existing: &BTreeSet<String>,
+    drivers: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    // Device keys this plan stages; the binding report counts them as a device
+    // instance because the same plan creates them before the image boots.
+    let mut staged = BTreeSet::new();
+    for instance in &config.expected_boot_nic_instances {
+        let instance = instance.trim().replace('/', "\\");
+        let Some(device_key) = enum_device_key(&instance) else {
+            bail!("Boot NIC instance '{instance}' is not a PCI device instance path");
+        };
+        // Already staged: the image already enumerates this exact instance, not
+        // merely another adapter of the same hardware-ID family.
+        if inventory
+            .enum_pci_instance_paths
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(device_key))
+        {
+            continue;
+        }
+        let armed = config
+            .critical_device_boot_nic
+            .iter()
+            .chain(&config.critical_device_boot_nics)
+            .find(|entry| {
+                entry
+                    .hardware_ids
+                    .iter()
+                    .any(|id| instance_matches_group(&instance, std::slice::from_ref(id)))
+            });
+        let Some(entry) = armed else {
+            let message = format!(
+                "no boot-arm mapping covers Boot NIC instance '{instance}'; the image cannot start this adapter before the iSCSI root"
+            );
+            if config.require_boot_nic_identity {
+                bail!("{message}");
+            }
+            warnings.push(message);
+            continue;
+        };
+        if !existing.contains(&entry.service.to_ascii_lowercase())
+            || !drivers.contains(&entry.service.to_ascii_lowercase())
+        {
+            bail!(
+                "Boot NIC identity service {} is not a registered kernel NIC driver",
+                entry.service
+            );
+        }
+        let donor = inventory
+            .enum_pci_services
+            .iter()
+            .filter(|(_, services)| {
+                services
+                    .iter()
+                    .any(|service| service.eq_ignore_ascii_case(&entry.service))
+            })
+            .find_map(|(device, _)| {
+                inventory
+                    .enum_pci_driver_classes
+                    .get(device)
+                    .map(|class| (device.clone(), class.clone()))
+            });
+        let Some((donor_device, donor_class)) = donor else {
+            let message = format!(
+                "the image has no installed {} adapter to stage Boot NIC instance '{instance}' from; prepare this client with the WinPE adaptation strategy, which writes the identity from the live adapter",
+                entry.service
+            );
+            if config.require_boot_nic_identity {
+                bail!("{message}");
+            }
+            warnings.push(message);
+            continue;
+        };
+        if donor_class.len() > 200
+            || !donor_class
+                .to_ascii_lowercase()
+                .starts_with(&NET_CLASS_GUID.to_ascii_lowercase())
+        {
+            bail!("donor adapter '{donor_device}' has no network-class driver key");
+        }
+        // `instance` already starts with `PCI\`; the registry hierarchy adds
+        // the bus level, so the key must use only the device portion.
+        let key = format!("{}\\Enum\\PCI\\{device_key}", inventory.active_control_set);
+        staged.insert(device_key.to_ascii_lowercase());
+        let reason = "stage the requesting client's own Boot NIC device instance";
+        changes.push(RegistryArmChange {
+            key: key.clone(),
+            name: "HardwareID".into(),
+            value: RegistryArmValue::MultiString(entry.hardware_ids.clone()),
+            reason: reason.into(),
+        });
+        changes.push(RegistryArmChange {
+            key: key.clone(),
+            name: "Service".into(),
+            value: RegistryArmValue::String(entry.service.clone()),
+            reason: reason.into(),
+        });
+        changes.push(RegistryArmChange {
+            key: key.clone(),
+            name: "ClassGUID".into(),
+            value: RegistryArmValue::String(NET_CLASS_GUID.to_string()),
+            reason: reason.into(),
+        });
+        changes.push(RegistryArmChange {
+            key: key.clone(),
+            name: "Driver".into(),
+            value: RegistryArmValue::String(donor_class),
+            reason: format!(
+                "reuse the image's installed {donor_device} network-class key for this client's adapter"
+            ),
+        });
+        push_dword(
+            changes,
+            key,
+            "ConfigFlags",
+            0,
+            "stage the device instance as present and started",
+        );
+        warnings.push(format!(
+            "staged Boot NIC instance '{instance}' from the image's {donor_device} driver binding; a real SAN boot on this machine remains the acceptance test"
+        ));
+    }
+    Ok(staged)
+}
+
 /// Classify every expected Boot NIC group against the offline image.
 ///
 /// Groups come from `expected_boot_nic_groups`, or from the legacy single
 /// `expected_boot_nic_ids` list. A group without IDs is skipped: it cannot be
-/// matched to a device and must not be reported as covered.
+/// matched to a device and must not be reported as covered. `staged_instances`
+/// holds the device keys the same plan writes, which count as a device
+/// instance because the plan creates them before the image boots.
 fn classify_boot_nic_bindings(
     config: &WindowsBootArmConfig,
     inventory: &WindowsBootInventory,
     planned_cddb: &BTreeMap<String, String>,
+    staged_instances: &BTreeSet<String>,
     existing: &BTreeSet<String>,
     drivers: &BTreeSet<String>,
 ) -> Vec<BootNicBindingReport> {
@@ -1621,17 +2047,60 @@ fn classify_boot_nic_bindings(
         if services.is_empty() {
             services.extend(fallback_services.into_iter().flatten().cloned());
         }
-        let enum_pci_keys: Vec<String> = hardware_ids
+        // When the plan carries the target client's own instance paths, only
+        // those paths can make this group a device-instance binding. A
+        // same-family sibling on another PCI location belongs to a different
+        // machine and must not count as this client's early-boot binding.
+        let instance_ids: Vec<String> = config
+            .expected_boot_nic_instances
             .iter()
-            .filter_map(|id| {
-                let key = id.trim_start_matches("PCI\\").trim_start_matches("pci\\");
-                inventory
-                    .enum_pci_devices
-                    .iter()
-                    .find(|value| value.eq_ignore_ascii_case(key))
-                    .cloned()
+            .map(|instance| instance.trim().replace('/', "\\"))
+            .filter(|instance| {
+                !instance.is_empty() && instance_matches_group(instance, &hardware_ids)
             })
             .collect();
+        let enum_pci_keys: Vec<String> = if instance_ids.is_empty() {
+            hardware_ids
+                .iter()
+                .filter_map(|id| {
+                    let key = id.trim_start_matches("PCI\\").trim_start_matches("pci\\");
+                    inventory
+                        .enum_pci_devices
+                        .iter()
+                        .find(|value| device_ids_match(value, key))
+                        .cloned()
+                })
+                .collect()
+        } else {
+            // Only an instance that is already in the image or that this plan
+            // stages counts. A same-family sibling at another PCI location
+            // belongs to a different machine.
+            instance_ids
+                .iter()
+                .filter(|instance| {
+                    enum_device_key(instance).is_some_and(|key| {
+                        inventory
+                            .enum_pci_instance_paths
+                            .iter()
+                            .any(|path| path.eq_ignore_ascii_case(key))
+                            || staged_instances.contains(&key.to_ascii_lowercase())
+                    })
+                })
+                .map(|instance| instance_hardware_portion(instance))
+                .map(|hardware| {
+                    hardware
+                        .split_once('\\')
+                        .map_or(hardware, |(_, device)| device)
+                })
+                .filter_map(|device| {
+                    inventory
+                        .enum_pci_devices
+                        .iter()
+                        .find(|value| device_ids_match(value, device))
+                        .cloned()
+                })
+                .collect()
+        };
         let class_binding_services: Vec<String> = services
             .iter()
             .filter(|service| {
@@ -1692,6 +2161,7 @@ fn classify_boot_nic_bindings(
             class_binding_services,
             critical_device_database_keys,
             planned_critical_device_database,
+            instance_ids,
             state,
         });
     }
@@ -1760,6 +2230,53 @@ fn parse_enum_pci_services(output: &str) -> BTreeMap<String, BTreeSet<String>> {
         }
     }
     services
+}
+
+fn parse_enum_pci_driver_classes(output: &str) -> BTreeMap<String, String> {
+    let mut classes = BTreeMap::<String, String>::new();
+    let mut device = None;
+    for line in output.lines().map(str::trim) {
+        if line
+            .to_ascii_lowercase()
+            .starts_with("hkey_local_machine\\")
+        {
+            let key = line.to_ascii_lowercase();
+            device = key
+                .split_once("\\enum\\pci\\")
+                .and_then(|(_, tail)| tail.split_once('\\'))
+                .filter(|(_, instance)| !instance.is_empty() && !instance.contains('\\'))
+                .map(|(hardware_id, _)| hardware_id.to_owned());
+        } else if let (Some(device), Some(class)) = (&device, parse_reg_sz_value(line, "Driver")) {
+            classes.insert(device.clone(), class);
+        }
+    }
+    classes
+}
+
+/// Concrete device instance paths (`<hardware ID>\<instance>`) printed by
+/// `reg query ... /s`, lowercased and without the `PCI\` bus prefix.
+///
+/// The hardware-ID parent key has a single component and deeper keys such as
+/// `...\<instance>\Device Parameters` are not device instances, so only paths
+/// with exactly two non-empty components are kept.
+fn parse_enum_pci_instance_paths(output: &str) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for line in output.lines().map(str::trim) {
+        let lower = line.to_ascii_lowercase();
+        if !lower.starts_with("hkey_local_machine\\") {
+            continue;
+        }
+        let Some((_, tail)) = lower.split_once("\\enum\\pci\\") else {
+            continue;
+        };
+        let mut components = tail.split('\\');
+        let hardware_id = components.next().unwrap_or_default();
+        let instance = components.next().unwrap_or_default();
+        if !hardware_id.is_empty() && !instance.is_empty() && components.next().is_none() {
+            paths.insert(format!("{hardware_id}\\{instance}"));
+        }
+    }
+    paths.into_iter().collect()
 }
 
 fn enum_pci_device_key(line: &str) -> Option<String> {
@@ -1838,35 +2355,36 @@ fn nic_services_contains(inventory: &WindowsBootInventory, service: &str) -> boo
         .any(|candidate| candidate.eq_ignore_ascii_case(service))
 }
 
+/// Read only the fixed 512-byte REGF header.
+///
+/// A SYSTEM hive can be hundreds of megabytes; validation and the dirty check
+/// need nothing beyond the header, and this runs several times per servicing
+/// job.
+fn read_hive_header(path: &Path) -> Result<[u8; 0x200]> {
+    use std::io::Read;
+    let mut header = [0u8; 0x200];
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("failed to read SYSTEM hive {}", path.display()))?;
+    file.read_exact(&mut header)
+        .with_context(|| format!("failed to read SYSTEM hive {}", path.display()))?;
+    if &header[..4] != b"regf" {
+        bail!("file is not a valid REGF hive: {}", path.display());
+    }
+    Ok(header)
+}
+
 fn validate_system_hive(path: &Path) -> Result<()> {
     if !path.is_file() {
         bail!("SYSTEM hive does not exist: {}", path.display());
     }
-    let bytes =
-        fs::read(path).with_context(|| format!("failed to read SYSTEM hive {}", path.display()))?;
-    if bytes.len() < 0x200 || &bytes[..4] != b"regf" {
-        bail!("file is not a valid REGF hive: {}", path.display());
-    }
-    Ok(())
+    read_hive_header(path).map(|_| ())
 }
 
 pub fn hive_is_dirty(path: &Path) -> Result<bool> {
-    let bytes =
-        fs::read(path).with_context(|| format!("failed to read SYSTEM hive {}", path.display()))?;
-    if bytes.len() < 12 || &bytes[..4] != b"regf" {
-        bail!("file is not a valid REGF hive: {}", path.display());
-    }
-    let primary = u32::from_le_bytes(
-        bytes[4..8]
-            .try_into()
-            .expect("hive header length validated"),
-    );
-    let secondary = u32::from_le_bytes(
-        bytes[8..12]
-            .try_into()
-            .expect("hive header length validated"),
-    );
-    Ok(primary != secondary)
+    let header = read_hive_header(path)?;
+    let word =
+        |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().expect("four bytes"));
+    Ok(word(4) != word(8))
 }
 
 fn command_error(output: &Output) -> String {
@@ -1911,9 +2429,214 @@ mod tests {
             msiscsi_image_path: None,
             wfp_lwf_start: None,
             enum_pci_devices: Vec::new(),
+            enum_pci_instance_paths: Vec::new(),
             enum_pci_services: BTreeMap::new(),
+            enum_pci_driver_classes: BTreeMap::new(),
             critical_device_database: Vec::new(),
         }
+    }
+
+    /// Image state for the identity tests: one installed adapter from the
+    /// capture machine, so the plan has a network-class key to bind to.
+    fn identity_inventory() -> WindowsBootInventory {
+        let donor = "ven_8086&dev_15f3&subsys_00008086&rev_11";
+        let mut inventory = inventory();
+        inventory.enum_pci_devices = vec![donor.to_string()];
+        inventory
+            .enum_pci_services
+            .insert(donor.to_string(), ["e2fexpress".to_string()].into());
+        inventory
+            .enum_pci_driver_classes
+            .insert(donor.to_string(), format!("{NET_CLASS_GUID}\\0002"));
+        inventory
+    }
+
+    const IDENTITY_INSTANCE_A: &str = "PCI\\VEN_8086&DEV_15F3\\3&11583659&0&FE";
+    const IDENTITY_INSTANCE_B: &str = "PCI\\VEN_8086&DEV_15F3\\3&2A3B4C5D&0&00E0";
+
+    fn identity_config(instance: &str) -> WindowsBootArmConfig {
+        WindowsBootArmConfig {
+            require_boot_nic_binding: true,
+            require_boot_nic_identity: true,
+            expected_boot_nic_groups: vec![vec!["PCI\\VEN_8086&DEV_15F3".into()]],
+            expected_boot_nic_instances: vec![instance.into()],
+            critical_device_boot_nics: vec![BootNicCriticalDevice {
+                service: "e2fexpress".into(),
+                class_guid: Some(NET_CLASS_GUID.into()),
+                hardware_ids: vec!["PCI\\VEN_8086&DEV_15F3".into()],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plan_stages_the_requesting_clients_own_device_instance() {
+        let inventory = identity_inventory();
+        let plan_a = build_plan(&inventory, &identity_config(IDENTITY_INSTANCE_A)).unwrap();
+        let plan_b = build_plan(&inventory, &identity_config(IDENTITY_INSTANCE_B)).unwrap();
+        // `IDENTITY_INSTANCE_*` already carries the `PCI\` bus prefix, which
+        // the registry hierarchy supplies once.
+        let key_a = format!(
+            "ControlSet001\\Enum\\PCI\\{}",
+            IDENTITY_INSTANCE_A.strip_prefix("PCI\\").unwrap()
+        );
+        let key_b = format!(
+            "ControlSet001\\Enum\\PCI\\{}",
+            IDENTITY_INSTANCE_B.strip_prefix("PCI\\").unwrap()
+        );
+
+        let staged_a: Vec<&RegistryArmChange> = plan_a
+            .changes
+            .iter()
+            .filter(|change| change.key == key_a)
+            .collect();
+        for name in [
+            "HardwareID",
+            "Service",
+            "ClassGUID",
+            "Driver",
+            "ConfigFlags",
+        ] {
+            assert!(
+                staged_a.iter().any(|change| change.name == name),
+                "client A's staged instance is missing {name}"
+            );
+        }
+        assert!(staged_a.iter().any(|change| {
+            change.name == "Service"
+                && matches!(&change.value, RegistryArmValue::String(service) if service == "e2fexpress")
+        }));
+        assert!(staged_a.iter().any(|change| {
+            change.name == "Driver"
+                && matches!(&change.value, RegistryArmValue::String(class) if class == &format!("{NET_CLASS_GUID}\\0002"))
+        }));
+
+        // Neither plan carries the other machine's identity.
+        assert!(!plan_a
+            .changes
+            .iter()
+            .any(|change| change.key.contains(IDENTITY_INSTANCE_B)));
+        assert!(!plan_b
+            .changes
+            .iter()
+            .any(|change| change.key.contains(IDENTITY_INSTANCE_A)));
+        assert!(plan_b.changes.iter().any(|change| change.key == key_b));
+    }
+
+    #[test]
+    fn plan_refuses_an_unstageable_instance_when_identity_is_required() {
+        let mut inventory = identity_inventory();
+        inventory.enum_pci_services.clear();
+        inventory.enum_pci_driver_classes.clear();
+
+        let error = build_plan(&inventory, &identity_config(IDENTITY_INSTANCE_A)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no installed e2fexpress adapter"),
+            "{error:#}"
+        );
+
+        // The WinPE adaptation strategy writes the identity from the live
+        // adapter, so it plans and warns instead of failing.
+        let mut config = identity_config(IDENTITY_INSTANCE_A);
+        config.require_boot_nic_identity = false;
+        let plan = build_plan(&inventory, &config).unwrap();
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("no installed e2fexpress adapter")));
+    }
+
+    #[test]
+    fn an_already_staged_instance_is_the_exact_instance_not_a_family_member() {
+        let mut inventory = identity_inventory();
+        inventory.enum_pci_instance_paths = vec![
+            r"ven_8086&dev_15f3\3&11583659&0&fe".to_string(),
+            r"ven_8086&dev_15f3\3&2a3b4c5d&0&00e0".to_string(),
+        ];
+
+        for instance in [IDENTITY_INSTANCE_A, IDENTITY_INSTANCE_B] {
+            let plan = build_plan(&inventory, &identity_config(instance)).unwrap();
+            assert!(
+                !plan
+                    .changes
+                    .iter()
+                    .any(|change| change.key.contains("\\Enum\\PCI\\")),
+                "an existing instance must not be staged again: {instance}"
+            );
+        }
+
+        inventory.enum_pci_instance_paths = vec![r"ven_8086&dev_15f3\3&11583659&0&fe".to_string()];
+        let plan = build_plan(&inventory, &identity_config(IDENTITY_INSTANCE_A)).unwrap();
+        assert!(!plan
+            .changes
+            .iter()
+            .any(|change| change.key.contains("\\Enum\\PCI\\")));
+        let plan = build_plan(&inventory, &identity_config(IDENTITY_INSTANCE_B)).unwrap();
+        assert!(plan
+            .changes
+            .iter()
+            .any(|change| change.key.eq_ignore_ascii_case(
+                "ControlSet001\\Enum\\PCI\\VEN_8086&DEV_15F3\\3&2A3B4C5D&0&00E0"
+            )));
+    }
+
+    #[test]
+    fn binding_report_does_not_count_a_sibling_instance_of_the_same_family() {
+        let mut inventory = identity_inventory();
+        inventory.enum_pci_instance_paths = vec![r"ven_8086&dev_15f3\3&11583659&0&fe".to_string()];
+        let config = identity_config(IDENTITY_INSTANCE_B);
+        let existing: BTreeSet<String> = inventory
+            .existing_services
+            .iter()
+            .map(|service| service.to_ascii_lowercase())
+            .collect();
+        let drivers: BTreeSet<String> = inventory
+            .driver_services
+            .iter()
+            .map(|service| service.to_ascii_lowercase())
+            .collect();
+
+        // The image only enumerates client A's adapter. It must not report a
+        // device-instance binding for client B's PCI location.
+        let report = classify_boot_nic_bindings(
+            &config,
+            &inventory,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &existing,
+            &drivers,
+        )
+        .remove(0);
+        assert!(report.enum_pci_keys.is_empty());
+        assert_eq!(report.state, BootNicBindingState::ClassBinding);
+
+        // Once the plan stages client B's own instance, the report counts it.
+        let report = classify_boot_nic_bindings(
+            &config,
+            &inventory,
+            &BTreeMap::new(),
+            &BTreeSet::from([r"ven_8086&dev_15f3\3&2a3b4c5d&0&00e0".to_string()]),
+            &existing,
+            &drivers,
+        )
+        .remove(0);
+        assert_eq!(report.state, BootNicBindingState::DeviceInstance);
+        assert_eq!(
+            report.enum_pci_keys,
+            vec!["ven_8086&dev_15f3&subsys_00008086&rev_11"]
+        );
+    }
+
+    /// A captured image can carry a write-protect policy that makes its own
+    /// boot volume read-only, so every plan clears it.
+    #[test]
+    fn plan_clears_a_storage_write_protect_policy() {
+        let plan = build_plan(&inventory(), &WindowsBootArmConfig::default()).unwrap();
+        assert!(plan.changes.iter().any(|change| {
+            change.key == "ControlSet001\\Control\\StorageDevicePolicies"
+                && change.name == "WriteProtect"
+                && matches!(change.value, RegistryArmValue::Dword(0))
+        }));
     }
 
     #[test]
@@ -2353,6 +3076,28 @@ HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_8086&DEV_15F3\4&0
     }
 
     #[test]
+    fn enum_parser_keeps_only_concrete_device_instance_paths() {
+        let output = r"
+HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI
+HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_10EC&DEV_8125
+    Service    REG_SZ    category
+HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_10EC&DEV_8125\3&0
+    Service    REG_SZ    rt640x64
+HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_10EC&DEV_8125\3&0\Device Parameters
+    Service    REG_SZ    nested
+HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_8086&DEV_15F3\4&11583659&0&10
+    Service    REG_SZ    e2fexpress
+";
+        assert_eq!(
+            parse_enum_pci_instance_paths(output),
+            vec![
+                r"ven_10ec&dev_8125\3&0".to_string(),
+                r"ven_8086&dev_15f3\4&11583659&0&10".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn require_boot_nic_binding_turns_warning_into_error() {
         let mut state = inventory();
         state.enum_pci_devices.clear();
@@ -2605,5 +3350,191 @@ HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_8086&DEV_15F3\4&0
         assert!(String::from_utf8_lossy(&event_message.stdout).contains("REG_EXPAND_SZ"));
         assert!(String::from_utf8_lossy(&event_message.stdout)
             .contains(r"%SystemRoot%\System32\netevent.dll"));
+    }
+
+    /// The staging write is the contract that lets a cloned image start its
+    /// own Boot NIC before disk-based PnP. Exercise it through Windows' real
+    /// registry loader so a reg.exe-visible key shape regression (for example
+    /// the historic `Enum\PCI\PCI` nesting) fails here.
+    #[cfg(windows)]
+    #[test]
+    fn native_registry_stages_the_exact_enum_pci_instance_of_a_new_client() {
+        const NET_GUID: &str = "{4d36e972-e325-11ce-bfc1-08002be10318}";
+        let device_id = r"VEN_1AF4&DEV_1000&SUBSYS_00011AF4&REV_00";
+        let hardware_id = format!(r"PCI\{device_id}");
+        let client_instance = format!(r"{hardware_id}\4&22222222&0&00E0");
+        let sibling_instance = format!(r"{hardware_id}\4&33333333&0&00E0");
+        let armer = WindowsBootArmer::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let hive = root.path().join("SYSTEM");
+        let fixture = format!(
+            "HKCU\\Software\\DisklessManagerInstanceStagingTest{}",
+            std::process::id()
+        );
+        let setup = (|| -> Result<()> {
+            let donor_key =
+                format!("{fixture}\\ControlSet001\\Enum\\PCI\\{device_id}\\4&11111111&0&00E0");
+            let class_key = format!("{fixture}\\ControlSet001\\Control\\Class\\{NET_GUID}\\0000");
+            let service_key = format!("{fixture}\\ControlSet001\\Services\\TestNic");
+            for (key, name, kind, value) in [
+                (
+                    format!("{fixture}\\Select"),
+                    "Current",
+                    "REG_DWORD",
+                    "1".to_string(),
+                ),
+                (service_key.clone(), "Type", "REG_DWORD", "1".to_string()),
+                (service_key.clone(), "Start", "REG_DWORD", "3".to_string()),
+                (class_key.clone(), "Class", "REG_SZ", "Net".to_string()),
+                (
+                    class_key.clone(),
+                    "Service",
+                    "REG_SZ",
+                    "TestNic".to_string(),
+                ),
+                (
+                    donor_key.clone(),
+                    "Service",
+                    "REG_SZ",
+                    "TestNic".to_string(),
+                ),
+                (
+                    donor_key.clone(),
+                    "Driver",
+                    "REG_SZ",
+                    format!("{NET_GUID}\\0000"),
+                ),
+                (
+                    donor_key.clone(),
+                    "ConfigFlags",
+                    "REG_DWORD",
+                    "1".to_string(),
+                ),
+            ] {
+                let output =
+                    armer.query(&["add", &key, "/v", name, "/t", kind, "/d", &value, "/f"])?;
+                anyhow::ensure!(output.status.success(), "{}", command_error(&output));
+            }
+            let output = armer.query(&["save", &fixture, hive.to_str().unwrap(), "/y"])?;
+            anyhow::ensure!(output.status.success(), "{}", command_error(&output));
+            Ok(())
+        })();
+        let cleanup = armer.query(&["delete", &fixture, "/f"]).unwrap();
+        setup.unwrap();
+        assert!(cleanup.status.success());
+
+        let config = WindowsBootArmConfig {
+            critical_device_boot_nic: Some(BootNicCriticalDevice {
+                service: "TestNic".into(),
+                class_guid: Some(NET_GUID.into()),
+                hardware_ids: vec![hardware_id.clone()],
+            }),
+            expected_boot_nic_ids: vec![hardware_id.clone()],
+            expected_boot_nic_instances: vec![client_instance.clone()],
+            require_boot_nic_identity: true,
+            ..Default::default()
+        };
+        let result = armer
+            .arm_with_services(&hive, &config, true, &["TestNic".into()])
+            .unwrap();
+        assert!(result.applied);
+        let staged_key = format!(r"ControlSet001\Enum\PCI\{device_id}\4&22222222&0&00E0");
+        let staged_changes: Vec<_> = result
+            .plan
+            .changes
+            .iter()
+            .filter(|change| change.key == staged_key)
+            .collect();
+        assert_eq!(staged_changes.len(), 5, "{staged_changes:#?}");
+        assert!(
+            result
+                .plan
+                .changes
+                .iter()
+                .all(|change| !change.key.to_ascii_lowercase().contains(r"\enum\pci\pci")),
+            "staged key must not repeat the PCI bus level: {:#?}",
+            result.plan.changes
+        );
+        let binding = result
+            .plan
+            .boot_nic_bindings
+            .first()
+            .expect("the plan reports the expected Boot NIC group");
+        assert_eq!(binding.state, BootNicBindingState::DeviceInstance);
+        assert_eq!(binding.instance_ids, vec![client_instance.clone()]);
+
+        let mount = format!("HKLM\\DISKLESS_VERIFY_INSTANCE_{}", std::process::id());
+        armer.load_hive(&mount, &hive).unwrap();
+        let key = format!(r"{mount}\{staged_key}");
+        let value = |name: &str| -> String {
+            let output = armer.query(&["query", &key, "/v", name]).unwrap();
+            assert!(output.status.success(), "{}", command_error(&output));
+            String::from_utf8_lossy(&output.stdout).to_string()
+        };
+        let service = value("Service");
+        let driver = value("Driver");
+        let class_guid = value("ClassGUID");
+        let hardware_ids = value("HardwareID");
+        let config_flags = armer.query_dword(&key, "ConfigFlags");
+        let duplicated = armer.query(&["query", &format!(r"{mount}\ControlSet001\Enum\PCI\PCI")]);
+        let donor_config_flags = armer.query_dword(
+            &format!(r"{mount}\ControlSet001\Enum\PCI\{device_id}\4&11111111&0&00E0"),
+            "ConfigFlags",
+        );
+        armer.unload_hive(&mount).unwrap();
+        assert!(service.contains("REG_SZ") && service.contains("TestNic"));
+        assert!(driver.contains("REG_SZ") && driver.contains(&format!(r"{NET_GUID}\0000")));
+        assert!(class_guid.contains("REG_SZ") && class_guid.contains(NET_GUID));
+        assert!(
+            hardware_ids.contains("REG_MULTI_SZ") && hardware_ids.contains(hardware_id.as_str())
+        );
+        assert_eq!(config_flags.unwrap(), Some(0));
+        assert!(
+            !duplicated.unwrap().status.success(),
+            "the hive must not contain an Enum\\PCI\\PCI level"
+        );
+        assert_eq!(donor_config_flags.unwrap(), Some(1));
+
+        // The exact instance is now present, so re-arming must not rewrite it.
+        let repeat = armer
+            .arm_with_services(&hive, &config, true, &["TestNic".into()])
+            .unwrap();
+        assert!(
+            repeat
+                .plan
+                .changes
+                .iter()
+                .all(|change| change.key != staged_key),
+            "an already staged instance must not be staged again"
+        );
+        assert!(
+            repeat
+                .plan
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("staged Boot NIC instance")),
+            "an already staged instance must not be staged again: {:#?}",
+            repeat.plan.warnings
+        );
+
+        // A sibling at another location is a different machine, so it must be
+        // staged as its own instance instead of being treated as present.
+        let sibling = WindowsBootArmConfig {
+            expected_boot_nic_instances: vec![sibling_instance.clone()],
+            ..config
+        };
+        let result = armer
+            .arm_with_services(&hive, &sibling, true, &["TestNic".into()])
+            .unwrap();
+        let sibling_key = format!(r"ControlSet001\Enum\PCI\{device_id}\4&33333333&0&00E0");
+        assert_eq!(
+            result
+                .plan
+                .changes
+                .iter()
+                .filter(|change| change.key == sibling_key)
+                .count(),
+            5
+        );
     }
 }

@@ -206,7 +206,6 @@ export default function InstallerMedia() {
           ))}
         </CardContent>
       </Card>
-      </Card>
     </div>
   );
 }

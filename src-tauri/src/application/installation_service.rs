@@ -161,7 +161,7 @@ fn check_bcd_bytes(bytes: &[u8]) -> Result<()> {
 fn check_wim_header(header: &[u8]) -> Result<()> {
     ensure!(
         header.len() >= 6 && &header[..6] == b"MSWIM\0",
-        "boot-installer.wim does not look like a WIM (missing MSWIM header); deploy the WinPE boot.wim built with the Windows ADK (copype media/sources/boot.wim), not an ISO or the Windows install.wim"
+        "boot.wim does not look like a WIM (missing MSWIM header); deploy the WinPE boot.wim built with the Windows ADK (copype media/sources/boot.wim), not an ISO or the Windows install.wim"
     );
     Ok(())
 }
@@ -173,13 +173,17 @@ fn check_wim_header(header: &[u8]) -> Result<()> {
 async fn validate_winpe_boot_assets(root: &Path) -> Result<()> {
     let bcd = tokio::fs::read(root.join("BCD")).await?;
     check_bcd_bytes(&bcd).context("WinPE BCD validation failed")?;
-    let mut wim = tokio::fs::File::open(root.join("boot-installer.wim"))
-        .await
-        .context("WinPE installer WIM cannot be opened")?;
+    let wim_name = match tokio::fs::metadata(root.join("boot.wim")).await {
+        Ok(metadata) if metadata.is_file() => "boot.wim",
+        _ => "boot-installer.wim",
+    };
+    let mut wim = tokio::fs::File::open(root.join(wim_name)).await.context(
+        "WinPE installer WIM cannot be opened; deploy boot.wim (or the legacy boot-installer.wim)",
+    )?;
     let wim_metadata = wim.metadata().await?;
     ensure!(
         wim_metadata.len() >= 1024 * 1024,
-        "boot-installer.wim is implausibly small; expected the ADK copype media/sources/boot.wim"
+        "{wim_name} is implausibly small; expected the ADK copype media/sources/boot.wim"
     );
     let mut header = vec![0u8; 64];
     let read = wim.read(&mut header).await?;
@@ -888,15 +892,25 @@ impl InstallationService {
             );
             let root =
                 PathBuf::from(&self.state.settings.read().await.http.root_dir).join("boot/winpe");
-            for name in [
-                "wimboot",
-                "BCD",
-                "boot.sdi",
-                "boot-installer.wim",
-                "installer-v1.json",
-            ] {
+            for name in ["wimboot", "BCD", "boot.sdi", "installer-v1.json"] {
                 ensure!(tokio::fs::metadata(root.join(name)).await.is_ok_and(|m|m.is_file() && m.len()>0),"dedicated WinPE installer prerequisite missing: {name}; see installer/BUILD-WINPE.md");
             }
+            // The WIM was renamed from boot-installer.wim to boot.wim; accept
+            // the legacy name so an upgrade does not invalidate existing media.
+            let mut boot_wim_present = false;
+            for name in ["boot.wim", "boot-installer.wim"] {
+                if tokio::fs::metadata(root.join(name))
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+                {
+                    boot_wim_present = true;
+                    break;
+                }
+            }
+            ensure!(
+                boot_wim_present,
+                "dedicated WinPE installer prerequisite missing: boot.wim (legacy boot-installer.wim is also accepted); see installer/BUILD-WINPE.md"
+            );
             validate_winpe_boot_assets(&root).await?;
             let manifest: serde_json::Value =
                 serde_json::from_slice(&tokio::fs::read(root.join("installer-v1.json")).await?)?;
@@ -1497,15 +1511,40 @@ impl InstallationService {
             password_hash: config["password_hash"].as_str().unwrap_or(""),
         };
         Ok(match asset {
-            "boot"=>context.boot(),
-            "startnet.cmd" if s.recipe=="windows"=>"@echo off\r\nwpeinit\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File X:\\Windows\\System32\\install.ps1\r\n".to_owned(),
-            "install.ps1" if s.recipe=="windows"=>context.windows_script(),
-            "linux-finalize.sh" if matches!(s.recipe.as_str(), "ubuntu" | "rhel") => context.linux_finalize(),
-            "disk-gate.sh" if matches!(s.recipe.as_str(),"ubuntu"|"rhel")=>context.linux_gate(),
-            "user-data" if s.recipe=="ubuntu"=>context.ubuntu(),
-            "meta-data" if s.recipe=="ubuntu"=>format!("instance-id: {}\nlocal-hostname: diskless-client\n",s.id),
-            "ks.cfg" if s.recipe=="rhel"=>context.kickstart(),
-            _=>anyhow::bail!("unsupported installation payload"),
+            "boot" => {
+                // Existing deployments may still carry the WIM under its old
+                // name; serve whichever file is present instead of failing the
+                // boot after an upgrade.
+                let winpe = PathBuf::from(&settings.http.root_dir).join("boot/winpe");
+                let boot_wim = if tokio::fs::metadata(winpe.join("boot.wim"))
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    "boot.wim"
+                } else if tokio::fs::metadata(winpe.join("boot-installer.wim"))
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    "boot-installer.wim"
+                } else {
+                    "boot.wim"
+                };
+                context.boot_with_wim(boot_wim)
+            }
+            "startnet.cmd" if s.recipe == "windows" => context.windows_startnet(),
+            "install.ps1" if s.recipe == "windows" => context.windows_script(),
+            "linux-finalize.sh" if matches!(s.recipe.as_str(), "ubuntu" | "rhel") => {
+                context.linux_finalize()
+            }
+            "disk-gate.sh" if matches!(s.recipe.as_str(), "ubuntu" | "rhel") => {
+                context.linux_gate()
+            }
+            "user-data" if s.recipe == "ubuntu" => context.ubuntu(),
+            "meta-data" if s.recipe == "ubuntu" => {
+                format!("instance-id: {}\nlocal-hostname: diskless-client\n", s.id)
+            }
+            "ks.cfg" if s.recipe == "rhel" => context.kickstart(),
+            _ => anyhow::bail!("unsupported installation payload"),
         })
     }
     /// Bounded WinPE adaptation manifest: the server selects cataloged driver
@@ -2141,7 +2180,7 @@ mod tests {
         tokio::fs::write(winpe.join("BCD"), &bcd).await.unwrap();
         let mut wim = b"MSWIM\0".to_vec();
         wim.resize(1024 * 1024 + 64, 0);
-        tokio::fs::write(winpe.join("boot-installer.wim"), &wim)
+        tokio::fs::write(winpe.join("boot.wim"), &wim)
             .await
             .unwrap();
         tokio::fs::write(

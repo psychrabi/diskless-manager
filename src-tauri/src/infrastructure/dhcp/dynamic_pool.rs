@@ -1,20 +1,32 @@
 use anyhow::{bail, Context, Result};
+use once_cell::sync::Lazy;
 use regex::Regex;
 use std::{collections::BTreeSet, net::Ipv4Addr};
+
+// Constant patterns: compile once instead of on every reservation write.
+static MARKED_POOL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ms)^[ \t]*# diskless-pool-base ([0-9.]+) ([0-9.]+)\n.*?^[ \t]*# diskless-pool-end[ \t]*",
+    )
+    .expect("marked pool pattern is valid")
+});
+static LEGACY_POOL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?m)^[ \t]*pool\s*\{\s*allow members of "pxeclients";\s*range ([0-9.]+) ([0-9.]+);\s*\}"#,
+    )
+    .expect("legacy pool pattern is valid")
+});
+static FIXED_ADDRESS: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\bfixed-address\s+([^;]+);").expect("fixed-address pattern is valid")
+});
 
 pub(crate) fn reconcile_dynamic_pool(primary: &str, clients: &str) -> Result<String> {
     // Persist the original bounds in the generated file, not the progressively
     // smaller ranges. This also allows a completely exhausted pool to recover.
-    let marked = Regex::new(
-        r"(?ms)^[ \t]*# diskless-pool-base ([0-9.]+) ([0-9.]+)\n.*?^[ \t]*# diskless-pool-end[ \t]*",
-    )?;
-    let legacy = Regex::new(
-        r#"(?m)^[ \t]*pool\s*\{\s*allow members of "pxeclients";\s*range ([0-9.]+) ([0-9.]+);\s*\}"#,
-    )?;
-    let matches: Vec<_> = if marked.is_match(primary) {
-        marked.captures_iter(primary).collect()
+    let matches: Vec<_> = if MARKED_POOL.is_match(primary) {
+        MARKED_POOL.captures_iter(primary).collect()
     } else {
-        legacy.captures_iter(primary).collect()
+        LEGACY_POOL.captures_iter(primary).collect()
     };
     if matches.len() != 1 {
         bail!("Cannot identify the manager-owned DHCP pool; regenerate DHCP configuration before changing reservations");
@@ -31,10 +43,9 @@ pub(crate) fn reconcile_dynamic_pool(primary: &str, clients: &str) -> Result<Str
     }
 
     let mut excluded = BTreeSet::new();
-    let addresses = Regex::new(r"\bfixed-address\s+([^;]+);")?;
     for content in [primary, clients] {
         let unquoted = without_comments_and_strings(content);
-        for capture in addresses.captures_iter(&unquoted) {
+        for capture in FIXED_ADDRESS.captures_iter(&unquoted) {
             for address in capture[1].split(',') {
                 let ip = u32::from(address.trim().parse::<Ipv4Addr>().with_context(|| {
                     format!(

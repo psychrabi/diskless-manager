@@ -220,6 +220,7 @@ pub async fn apply_to_clone(
         iscsi: Some(connection),
         reporter: None,
         driver_install_strategy: WindowsDriverInstallStrategy::OfflineDism,
+        prefer_installed_boot_drivers: false,
         personalization: Some(plan.clone()),
     };
     let serviced = RemoteWindowsServicer::new()

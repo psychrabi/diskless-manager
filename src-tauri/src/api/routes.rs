@@ -22,6 +22,7 @@ use crate::api::handlers::{
     client_boot_diagnostics::get_boot_diagnostics,
     client_chap::rotate_client_chap,
     client_delete::delete_client,
+    client_network_diagnostics,
     client_personalization::{delete_personalization, get_personalization, put_personalization},
     client_storage::delete_client_writeback,
     client_update::update_client,
@@ -353,6 +354,10 @@ fn client_routes() -> Router<AppState> {
         .route(
             "/api/clients/{id}/boot-diagnostics",
             get(get_boot_diagnostics),
+        )
+        .route(
+            "/api/clients/{id}/network-diagnostics-boot",
+            post(client_network_diagnostics::queue),
         )
         .route(
             "/api/clients/{id}/windows-personalization",

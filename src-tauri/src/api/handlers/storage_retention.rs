@@ -3,6 +3,7 @@
 //! `GET` is a read-only plan; `POST` records the plan and only deletes when the
 //! configuration is enabled, `dry_run` is off and the caller confirms.
 
+use crate::api::error::{require_admin, ApiResult};
 use axum::{
     extract::{Extension, State},
     http::StatusCode,
@@ -20,25 +21,12 @@ use crate::{
     types::Claims,
 };
 
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
-
 fn service(state: &AppState) -> RetentionService {
     RetentionService::new(
         state.db_pool.clone(),
         state.settings.clone(),
         state.application.images.clone(),
     )
-}
-
-fn require_admin(claims: &Claims) -> ApiResult<()> {
-    if !claims.is_admin() {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "Administrator access required",
-            Value::Null,
-        ));
-    }
-    Ok(())
 }
 
 fn internal(message: &str, source: impl std::fmt::Display) -> (StatusCode, Json<Value>) {

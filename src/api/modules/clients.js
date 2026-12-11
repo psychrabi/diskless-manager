@@ -86,6 +86,10 @@ export async function getClientBootDiagnostics(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/boot-diagnostics`);
 }
 
+export function queueClientNetworkDiagnostics(id) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/network-diagnostics-boot`, { method: "POST" });
+}
+
 export async function rotateChapSecret(id) {
   return apiRequest(`/api/clients/${id}/chap/rotate`, {
     method: "POST",

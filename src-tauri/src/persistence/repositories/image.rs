@@ -412,19 +412,6 @@ impl ImageRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    pub async fn clear_default(&self) -> Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE images
-            SET is_default = 0
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
     pub async fn set_default(&self, id: &str) -> Result<bool> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query("UPDATE images SET is_default = 0")

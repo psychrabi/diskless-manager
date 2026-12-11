@@ -9,13 +9,6 @@ use crate::metrics::MetricsUpdate;
 use crate::state::AppState;
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct DefaultImageResponse {
-    pub name: Option<String>,
-    pub creation_date: Option<String>,
-    pub clones: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub struct ClientOverviewResponse {
     pub total: i64,
     pub online: i64,

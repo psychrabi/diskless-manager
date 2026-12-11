@@ -28,12 +28,26 @@ $ids = @((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Devi
 $signed = @(Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceID -eq $d.InstanceId } | Select-Object -ExpandProperty InfName -Unique)
 if ($signed.Count -gt 1) { throw 'Could not uniquely resolve Boot NIC published INF' }
 $inf = if ($signed.Count -eq 1) { $signed[0] } else { '' }
+$bootNicDriver = $null
+try {
+    $service = [string](Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction Stop).Data
+    if ($service -match '\A[A-Za-z0-9_.-]{1,128}\z') {
+        $key = Get-Item -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$service" -ErrorAction Stop
+        $flags = $key.GetValue('BootFlags')
+        if ($null -eq $flags -or $key.GetValueKind('BootFlags') -eq 'DWord') {
+            $bootNicDriver = @{ service = $service; flags = ([long]$flags -band 4294967295L) }
+        }
+    }
+} catch {
+    # Keep submitting inventory when the boot flag cannot be read.
+}
 $o = [pscustomobject]@{
     Name = $a[0].Name
     MacAddress = $a[0].MacAddress
     InterfaceDescription = $a[0].InterfaceDescription
     Status = $a[0].Status
     ServiceName = [string]$a[0].ServiceName
+    BootNicDriver = $bootNicDriver
     PnPDeviceID = $d.InstanceId
     HardwareIds = [string[]]$ids
     PublishedInf = $inf

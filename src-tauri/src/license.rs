@@ -7,6 +7,19 @@ use std::time::Duration;
 
 const LICENSE_SERVER_URL: &str = "https://license.example.com/api/verify";
 
+// One shared client keeps the connection pool and TLS configuration instead of
+// rebuilding them for every license check.
+static LICENSE_HTTP_CLIENT: once_cell::sync::OnceCell<Client> = once_cell::sync::OnceCell::new();
+
+fn license_http_client() -> Result<&'static Client, String> {
+    LICENSE_HTTP_CLIENT.get_or_try_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|error| format!("failed to build http client: {error}"))
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LicenseVerifyResponse {
     valid: bool,
@@ -23,10 +36,7 @@ pub struct LicenseInfo {
 }
 
 async fn verify_license_remote(key: &str) -> Result<LicenseVerifyResponse, String> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| format!("failed to build http client: {error}"))?;
+    let client = license_http_client()?;
 
     let response = client
         .post(LICENSE_SERVER_URL)

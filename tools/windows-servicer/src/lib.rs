@@ -14,7 +14,13 @@ pub mod service_config;
 
 #[cfg(all(windows, feature = "gui"))]
 pub mod gui;
+#[cfg(all(windows, feature = "winpe", not(feature = "gui")))]
+#[path = "winpe_gui.rs"]
+pub mod gui;
 
+#[cfg(windows)]
+#[path = "../../../src-tauri/src/domain/network_diagnostics.rs"]
+mod network_diagnostics;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_boot_arming.rs"]
 mod windows_boot_arming;
 mod windows_client_report;

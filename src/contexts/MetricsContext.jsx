@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { MetricsContext } from "./metricsContext";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { MetricsContext, MetricsStatusContext } from "./metricsContext";
 
 export const MetricsProvider = ({ children }) => {
   const [metrics, setMetrics] = useState(null);
@@ -96,6 +96,7 @@ export const MetricsProvider = ({ children }) => {
 
           console.log("Global WebSocket disconnected");
           setIsConnected(false);
+          setMetrics(null);
 
           // Attempt to reconnect with exponential backoff
           if (reconnectAttemptsRef.current < maxReconnectAttempts) {
@@ -146,9 +147,13 @@ export const MetricsProvider = ({ children }) => {
     };
   }, []);
 
+  const status = useMemo(() => ({ error, isConnected }), [error, isConnected]);
+
   return (
     <MetricsContext.Provider value={{ metrics, error, isConnected }}>
-      {children}
+      <MetricsStatusContext.Provider value={status}>
+        {children}
+      </MetricsStatusContext.Provider>
     </MetricsContext.Provider>
   );
 };

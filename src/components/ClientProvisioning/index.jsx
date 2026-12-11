@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Input, PageHeader } from "@/components/ui";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -12,7 +12,7 @@ import {
 } from "@/api/modules/clientProvisioning";
 import { listMasters } from "@/api/modules/images";
 import { listInstallerMedia } from "@/api/modules/installerMedia";
-import { ArrowRight, CheckCircle2, Disc3, HardDrive, MonitorCheck } from "lucide-react";
+import { ArrowRight, CheckCircle2, Circle, Disc3, HardDrive, MonitorCheck } from "lucide-react";
 import WinPeConsole from "./WinPeConsole";
 import { cn } from "@/lib/utils";
 
@@ -24,6 +24,10 @@ const recipes = [
 ];
 const factoryPhases = ["Prepare", "Install", "Adapt", "Save", "Verify", "Publish"];
 const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2, saving: 3, verifying: 4, published: 5 };
+// States worth polling for: installers and hardware-identity capture still in
+// flight. Terminal states stop the poll instead of refreshing forever.
+const activeInstallStates = new Set(["preparing", "waiting", "installing", "adapting", "saving", "verifying", "manual"]);
+const activeIdentityStates = new Set(["preparing", "applying", "deleting"]);
 
 export default function ClientProvisioning() {
   const clients = useAppStore((state) => state.clients);
@@ -71,12 +75,22 @@ export default function ClientProvisioning() {
       if (notify && selectedClient.current === requestedClient) toastError("Client provisioning", err.message || "Could not load client operations.");
     } finally { if (selectedClient.current === requestedClient) setLoading(false); }
   }, [clientId, toastError]);
+  // Poll only while the selected client has work in flight; a selected but
+  // idle client must not issue two requests every five seconds.
+  const hasActiveWork = useMemo(
+    () =>
+      consoleId !== null ||
+      sessions.some(({ session }) => activeInstallStates.has(session?.state)) ||
+      activeIdentityStates.has(identity?.cache?.state),
+    [consoleId, sessions, identity]
+  );
   useEffect(() => {
     if (!clientId) return;
     const initial = setTimeout(() => { void load(); }, 0);
+    if (!hasActiveWork) return () => clearTimeout(initial);
     const timer = setInterval(() => { void load(false); }, 5000);
     return () => { clearTimeout(initial); clearInterval(timer); };
-  }, [clientId, load]);
+  }, [clientId, load, hasActiveWork]);
 
   const run = async (action, message, question) => {
     if (question && !await confirm({ title: question.title, description: question.description, confirmText: "Continue", confirmVariant: question.destructive ? "destructive" : "default" })) return;

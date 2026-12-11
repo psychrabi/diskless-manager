@@ -78,12 +78,20 @@ pub async fn inspect_storage(state: &AppState) -> anyhow::Result<ReconciliationS
 
     let mut summary = ReconciliationSummary::new();
 
+    // Discovering game masters is a ZFS listing: resolve it once for the
+    // fleet instead of once per client.
+    let game_masters = if clients.iter().any(|client| client.use_game_disk) {
+        discovered_game_masters(&state.application.storage).await?
+    } else {
+        Vec::new()
+    };
+
     for client in clients {
-        match storage_spec_for_client(
+        match storage_spec_for_client_with_game_masters(
             &state.config,
-            &state.application.storage,
             &state.db_pool,
             &client,
+            &game_masters,
         )
         .await
         {
@@ -200,26 +208,34 @@ pub(crate) async fn stored_game_selection(
     .await?)
 }
 
+/// Discover game master datasets once for a whole reconciliation pass.
+pub(crate) async fn discovered_game_masters(
+    storage: &StorageService,
+) -> anyhow::Result<Vec<String>> {
+    let storage = storage.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || storage.discover_game_masters())
+            .await??
+            .into_iter()
+            .map(|master| master.dataset)
+            .collect(),
+    )
+}
+
 /// Effective game masters: stored selection intersected with discovered
 /// masters, or all discovered masters when the switch is on with an
 /// empty selection. See `StorageService::resolve_game_selection`.
 pub(crate) async fn resolved_game_selection(
     pool: &sqlx::SqlitePool,
-    storage: &StorageService,
     client_id: &str,
     use_game_disk: bool,
+    discovered: &[String],
 ) -> anyhow::Result<Vec<String>> {
     if !use_game_disk {
         return Ok(Vec::new());
     }
     let stored = stored_game_selection(pool, client_id).await?;
-    let storage = storage.clone();
-    let discovered = tokio::task::spawn_blocking(move || storage.discover_game_masters())
-        .await??
-        .into_iter()
-        .map(|master| master.dataset)
-        .collect::<Vec<_>>();
-    Ok(resolve_game_selection(use_game_disk, &stored, &discovered))
+    Ok(resolve_game_selection(use_game_disk, &stored, discovered))
 }
 
 /// Stored CHAP state: (enabled, username, secret).
@@ -288,11 +304,29 @@ pub(crate) async fn storage_spec_for_client(
     pool: &sqlx::SqlitePool,
     client: &Client,
 ) -> anyhow::Result<Option<ClientStorageSpec>> {
+    let discovered = if client.use_game_disk {
+        discovered_game_masters(storage).await?
+    } else {
+        Vec::new()
+    };
+    storage_spec_for_client_with_game_masters(config, pool, client, &discovered).await
+}
+
+/// Shared storage-spec builder for callers that already resolved the game
+/// master list once (fleet reconciliation) or handle a single client.
+pub(crate) async fn storage_spec_for_client_with_game_masters(
+    config: &crate::config::RuntimeConfig,
+    pool: &sqlx::SqlitePool,
+    client: &Client,
+    discovered_game_masters: &[String],
+) -> anyhow::Result<Option<ClientStorageSpec>> {
     if !client.enabled || client.master.trim().is_empty() {
         return Ok(None);
     }
 
-    let defaults = ClientStoragePaths::new(config, &client.name, client.mac.as_str()).await;
+    // The dataset field of the defaults is unused here (the dataset comes from
+    // the persisted master/writeback), so skip the per-client `zfs list`.
+    let defaults = ClientStoragePaths::for_client(config, &client.name);
 
     let target_iqn = client
         .target_iqn
@@ -305,8 +339,13 @@ pub(crate) async fn storage_spec_for_client(
         .unwrap_or_else(|| defaults.backstore.clone());
 
     let use_game_disk = client.use_game_disk;
-    let game_disks =
-        resolved_game_selection(pool, storage, client.id.as_str(), use_game_disk).await?;
+    let game_disks = resolved_game_selection(
+        pool,
+        client.id.as_str(),
+        use_game_disk,
+        discovered_game_masters,
+    )
+    .await?;
     // Enforced targets converge here too: generate on first repair so an
     // enabled-but-credless client (e.g. pre-CHAP record) heals instead of
     // provisioning open. Inspect gains an idempotent one-time write; the

@@ -93,6 +93,20 @@ pub struct ClientStoragePaths {
 }
 
 impl ClientStoragePaths {
+    /// Derive the iSCSI names without querying live ZFS state.
+    ///
+    /// Callers that only need the target IQN and backstore name must not pay
+    /// for a `zfs list`; `new` adds the writeback dataset lookup on top.
+    pub fn for_client(config: &crate::config::RuntimeConfig, client_id: &str) -> Self {
+        let target_iqn = TargetIqn::for_client_name(&configured_target_prefix(config), client_id);
+
+        Self {
+            dataset: String::new(),
+            target_iqn: target_iqn.as_str().to_string(),
+            backstore: format!("block_{}", client_id.to_lowercase()),
+        }
+    }
+
     /// Build the default storage paths for a client.
     ///
     /// Resolves the writeback dataset with an async `zfs list`; callers must
@@ -102,12 +116,9 @@ impl ClientStoragePaths {
         client_id: &str,
         _client_mac: &str,
     ) -> Self {
-        let target_iqn = TargetIqn::for_client_name(&configured_target_prefix(config), client_id);
-
         Self {
             dataset: get_writeback_or_default_dataset_async(config, client_id).await,
-            target_iqn: target_iqn.as_str().to_string(),
-            backstore: format!("block_{}", client_id.to_lowercase()),
+            ..Self::for_client(config, client_id)
         }
     }
 
@@ -117,14 +128,6 @@ impl ClientStoragePaths {
         self.dataset = dataset.into();
         self
     }
-}
-
-pub async fn get_client_paths(
-    config: &crate::config::RuntimeConfig,
-    client_id: &str,
-    client_mac: &str,
-) -> ClientStoragePaths {
-    get_client_paths_with_master(config, client_id, client_mac, "").await
 }
 
 pub async fn get_client_paths_with_master(

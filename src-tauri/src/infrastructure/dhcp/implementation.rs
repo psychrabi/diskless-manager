@@ -1,7 +1,19 @@
 use crate::{infrastructure::command::run_command, DHCP_CLIENTS_PATH, DHCP_CONFIG_PATH};
 use log::info;
+use once_cell::sync::Lazy;
 use regex::Regex;
 use std::path::Path;
+
+// Generic host-block patterns, compiled once. The client name is captured and
+// compared separately instead of being interpolated into a fresh regex per
+// client during reconciliation.
+static HOST_BLOCK_REMOVAL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?ms)^[ \t]*host\s+(\S+)\s*\{.*?^[ \t]*\}[ \t]*(?:\n|$)")
+        .expect("host block removal pattern is valid")
+});
+static HOST_BLOCK_MATCH: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?s)host\s+(\S+)\s*\{.*?\}").expect("host block match pattern is valid")
+});
 
 pub async fn update_dhcp_config(
     client_id: &str,
@@ -124,13 +136,19 @@ pub fn reconcile_client_entry(
     desired_entry: Option<&str>,
 ) -> String {
     let formatted_name = format_client_name(client_name);
-    let host_block_re = Regex::new(&format!(
-        r#"(?ms)^[ \t]*host\s+{}\s*\{{.*?^[ \t]*\}}[ \t]*(?:\n|$)"#,
-        regex::escape(&formatted_name)
-    ))
-    .expect("formatted DHCP host name must produce a valid regex");
-
-    let remaining = host_block_re.replace_all(content, "");
+    // Drop every manager-owned block for this client, keeping all other text
+    // exactly as it was.
+    let mut remaining = String::with_capacity(content.len());
+    let mut last = 0;
+    for captures in HOST_BLOCK_REMOVAL.captures_iter(content) {
+        let matched = captures.get(0).expect("whole host block");
+        if captures.get(1).map(|name| name.as_str()) != Some(formatted_name.as_str()) {
+            continue;
+        }
+        remaining.push_str(&content[last..matched.start()]);
+        last = matched.end();
+    }
+    remaining.push_str(&content[last..]);
     let remaining = remaining.trim_end();
 
     match desired_entry
@@ -207,23 +225,14 @@ option host-name "{formatted_name}";
 /// Check whether a client's DHCP host block exactly matches the desired entry.
 pub fn dhcp_entry_matches(content: &str, client_name: &str, desired_entry: &str) -> bool {
     let formatted_name = format_client_name(client_name);
-
-    let host_block_re = Regex::new(&format!(
-        r#"(?s)host\s+{}\s*\{{.*?\}}"#,
-        regex::escape(&formatted_name)
-    ));
-
-    let Ok(regex) = host_block_re else {
-        return false;
-    };
-
     let desired = normalize_dhcp_block(desired_entry);
 
-    let matches = regex
-        .find_iter(content)
-        .any(|matched| normalize_dhcp_block(matched.as_str()) == desired);
-
-    matches
+    HOST_BLOCK_MATCH
+        .captures_iter(content)
+        .filter(|captures| {
+            captures.get(1).map(|name| name.as_str()) == Some(formatted_name.as_str())
+        })
+        .any(|captures| normalize_dhcp_block(&captures[0]) == desired)
 }
 
 fn normalize_dhcp_block(value: &str) -> String {

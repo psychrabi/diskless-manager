@@ -24,28 +24,39 @@ pub(crate) async fn inventory_details(
     .await
 }
 
-pub(crate) async fn verified_nic_by_mac(
+/// Boot NIC facts for one MAC: hardware IDs, architecture and the client's own
+/// PnP device instance path when the evidence recorded one.
+///
+/// A Windows driver report and a preboot WinPE inventory can both describe the
+/// same machine, and either can be newer: an adapter replacement is first seen
+/// by WinPE, while an in-Windows boot reports the adapter it actually used.
+/// The later observation wins so preparation arms the machine's current PCI
+/// location instead of a stale one; a tie prefers the verified Windows report.
+pub(crate) async fn boot_nic_by_normalized_mac(
     pool: &SqlitePool,
     mac: &str,
-) -> Result<Option<(String, String)>, sqlx::Error> {
+) -> Result<Option<(String, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT report.boot_nic_ids, report.architecture FROM windows_driver_reports AS report JOIN clients AS client ON client.id = report.client_id WHERE lower(replace(replace(client.mac, ':', ''), '-', '')) = ? LIMIT 1",
+        r#"SELECT boot_nic_ids, architecture, boot_nic_instance_id FROM (
+            SELECT report.boot_nic_ids AS boot_nic_ids,
+                   report.architecture AS architecture,
+                   report.boot_nic_instance_id AS boot_nic_instance_id,
+                   report.reported_at AS observed_at,
+                   0 AS source
+            FROM windows_driver_reports AS report
+            JOIN clients AS client ON client.id = report.client_id
+            WHERE lower(replace(replace(client.mac, ':', ''), '-', '')) = ?1
+            UNION ALL
+            SELECT inventory.boot_nic_ids, inventory.architecture,
+                   inventory.boot_nic_instance_id, inventory.observed_at, 1
+            FROM windows_nic_inventory AS inventory
+            WHERE lower(replace(replace(inventory.mac, ':', ''), '-', '')) = ?1
+        )
+        ORDER BY observed_at DESC, source LIMIT 1"#,
     )
     .bind(mac)
     .fetch_optional(pool)
     .await
-}
-
-pub(crate) async fn inventory_nic_by_normalized_mac(
-    pool: &SqlitePool,
-    mac: &str,
-) -> Result<Option<(String, String)>, sqlx::Error> {
-    sqlx::query_as(
-            "SELECT boot_nic_ids, architecture FROM windows_nic_inventory WHERE lower(replace(replace(mac, ':', ''), '-', '')) = ? LIMIT 1",
-        )
-        .bind(mac)
-        .fetch_optional(pool)
-        .await
 }
 
 pub(crate) async fn effective_nic_inventory(

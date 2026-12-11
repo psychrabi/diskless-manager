@@ -203,6 +203,26 @@ chain http://${next-server}:4237/enroll/${client-mac} || shell
     .to_string()
 }
 
+/// Boot the diagnostics WinPE RAM disk, leaving normal boot to the dispatcher.
+pub fn render_network_diagnostics_boot(run_id: &str) -> String {
+    format!(
+        r##"#!ipxe
+echo Starting one-time network diagnostics...
+kernel ${{boot-url}}/boot/winpe/wimboot || goto diagnostics_failed
+initrd ${{boot-url}}/boot/winpe/BCD BCD || goto diagnostics_failed
+initrd ${{boot-url}}/boot/winpe/boot.sdi boot.sdi || goto diagnostics_failed
+initrd --name boot.wim ${{boot-url}}/boot/winpe/boot-network-diagnostics.wim boot.wim || goto diagnostics_failed
+initrd --name network-diagnostics-id.txt /boot/network-diagnostics/{run_id}/run.txt network-diagnostics-id.txt || goto diagnostics_failed
+boot || goto diagnostics_failed
+
+:diagnostics_failed
+echo Network diagnostics boot failed. Returning to normal boot...
+sleep 3
+reboot
+"##
+    )
+}
+
 /// Render a diagnostic-only Auto PNP block using iPXE's PCI configuration
 /// space settings. The scan is intentionally limited to PCI class 02
 /// (network controllers); Windows remains the authority for signed INF

@@ -549,6 +549,50 @@ it("renames a Windows client without asking the servicing worker to prepare driv
   expect(confirm).not.toHaveBeenCalled();
 });
 
+// A client that reported a new Boot NIC keeps its image name and snapshot, so
+// no field is dirty. The explicit tick must still run preparation and apply
+// the widened revision that the server hands back.
+it("re-prepares Boot NIC drivers for an unchanged Windows assignment", async () => {
+  getClientNvmeOfStatus.mockResolvedValue(null);
+  updateClient.mockResolvedValue({});
+  useAppStore.setState(windowsServicingConfigured);
+  prepareWindowsAssignment.mockResolvedValue({
+    master: "auto-serviced-4",
+    snapshot: "auto-serviced-4@serviced-4",
+    prepared: true,
+    reused: true,
+    already_covered: false,
+  });
+  const client = {
+    id: "pc018", name: "PC018", mac: "02:00:00:00:00:18", ip: "192.0.2.18",
+    master: "windows11", snapshot: "windows11@installed", keep_writeback: false,
+  };
+  render(<ClientFormModal client={client} masters={windowsMasters} isOpen onClose={() => {}} refresh={() => {}} />);
+
+  expect(prepareWindowsAssignment).not.toHaveBeenCalled();
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: /prepare windows boot nic drivers again/i }),
+  );
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(prepareWindowsAssignment).toHaveBeenCalledWith({
+    image_name: "windows11",
+    snapshot: "windows11@installed",
+    mac: "02:00:00:00:00:18",
+  }));
+  await waitFor(() => expect(updateClient).toHaveBeenCalledWith("pc018", {
+    master: "auto-serviced-4",
+    snapshot: "auto-serviced-4@serviced-4",
+  }));
+  expect(confirm).not.toHaveBeenCalled();
+  // The tick is consumed by this save, so a later unrelated edit must not
+  // silently prepare the drivers again.
+  expect(
+    screen.getByRole("checkbox", { name: /prepare windows boot nic drivers again/i }),
+  ).not.toBeChecked();
+});
+
 it("keeps a client's current image when only its IP address changes", async () => {
   getClientNvmeOfStatus.mockResolvedValue(null);
   updateClient.mockResolvedValue({});

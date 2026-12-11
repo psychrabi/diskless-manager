@@ -297,18 +297,30 @@ impl AlarmService {
 
         let active: HashSet<&str> = alarms.iter().map(|alarm| alarm.id.as_str()).collect();
         let mut acknowledgements = std::collections::HashMap::new();
+        let mut cleared = Vec::new();
         for row in rows {
-            let alarm_id = row.alarm_id.clone();
-            if active.contains(alarm_id.as_str()) {
-                acknowledgements.insert(alarm_id, row);
+            if active.contains(row.alarm_id.as_str()) {
+                acknowledgements.insert(row.alarm_id.clone(), row);
             } else {
-                // Once an alarm clears, a later occurrence must alert again.
-                sqlx::query("DELETE FROM alarm_acknowledgements WHERE alarm_id = ?")
-                    .bind(&alarm_id)
-                    .execute(&self.pool)
-                    .await
-                    .context("failed to prune a cleared alarm acknowledgement")?;
+                cleared.push(row.alarm_id);
             }
+        }
+
+        if !cleared.is_empty() {
+            // Once an alarm clears, a later occurrence must alert again.
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "DELETE FROM alarm_acknowledgements WHERE alarm_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for alarm_id in &cleared {
+                separated.push_bind(alarm_id);
+            }
+            separated.push_unseparated(")");
+            query
+                .build()
+                .execute(&self.pool)
+                .await
+                .context("failed to prune cleared alarm acknowledgements")?;
         }
 
         for alarm in &mut alarms {

@@ -1,6 +1,6 @@
 import RestartManagerButton from "@/components/RestartManagerButton";
 import { CircleAlert } from "lucide-react";
-import { useMetrics } from "@/contexts/useMetrics";
+import { useMetricsStatus } from "@/contexts/useMetrics";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/ui";
 import { useAppStore } from "@/store/useAppStore";
@@ -15,7 +15,7 @@ import StorageCard from "./StorageCard";
 import StorageMaintenanceCard from "./StorageMaintenanceCard";
 
 export default function Dashboard() {
-  const { error } = useMetrics();
+  const { error } = useMetricsStatus();
   const { loading } = useAppStore(
     useShallow((state) => ({
       loading: state.loading,

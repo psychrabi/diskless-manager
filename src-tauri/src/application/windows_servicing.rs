@@ -266,6 +266,7 @@ pub async fn prepare_managed(
             }),
             reporter,
             driver_install_strategy: request.driver_install_strategy,
+            prefer_installed_boot_drivers: false,
             personalization: request.personalization.clone(),
         };
         let (preparation, count, bytes, cleaned) = if packages.is_empty() {

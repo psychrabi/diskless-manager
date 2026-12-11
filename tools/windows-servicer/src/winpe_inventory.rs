@@ -37,12 +37,33 @@ fn upload_with_retry<T: Eq>(
     attempt()?
 }
 
+fn diagnostics_report_path(id: &str) -> anyhow::Result<String> {
+    let id = id.trim();
+    anyhow::ensure!(
+        id.len() == 36
+            && id.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            }),
+        "invalid network diagnostics run ID"
+    );
+    Ok(format!("/boot/network-diagnostics/{id}/report"))
+}
+
+#[cfg(all(windows, feature = "winpe", not(feature = "gui")))]
+pub(crate) use windows::{network_diagnostics, read_server, report_inventory};
 #[cfg(windows)]
-pub use windows::run;
+pub use windows::{run, run_network_diagnostics};
 
 #[cfg(windows)]
 mod windows {
-    use super::{subsystem_ids, upload_with_retry};
+    use super::{diagnostics_report_path, subsystem_ids, upload_with_retry};
+    use crate::network_diagnostics::{
+        NetworkLink, NetworkProbe, NetworkReport, ECHO_COUNT, ECHO_TIMEOUT_MS,
+    };
     use anyhow::{ensure, Context, Result};
     use serde::Serialize;
     use std::{
@@ -50,6 +71,7 @@ mod windows {
         io,
         mem::{size_of, size_of_val},
         net::{SocketAddr, SocketAddrV4, ToSocketAddrs},
+        path::Path,
         ptr::{null, null_mut},
         thread::sleep,
         time::Duration,
@@ -63,10 +85,13 @@ mod windows {
         },
         Foundation::{
             ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
-            INVALID_HANDLE_VALUE,
+            HANDLE, INVALID_HANDLE_VALUE,
         },
         NetworkManagement::{
-            IpHelper::{GetBestInterface, GetIfEntry2, MIB_IF_ROW2},
+            IpHelper::{
+                GetBestInterface, GetIfEntry2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
+                ICMP_ECHO_REPLY, MIB_IF_ROW2,
+            },
             Ndis::IfOperStatusUp,
         },
         Networking::WinHttp::{
@@ -97,8 +122,29 @@ mod windows {
         let [config] = args.as_slice() else {
             anyhow::bail!("winpe-inventory requires the path to diskless-server.txt");
         };
+        println!("{}", report_inventory(&read_server(Path::new(config))?)?);
+        Ok(())
+    }
+
+    pub fn read_server(config: &Path) -> Result<String> {
         let config = std::fs::read_to_string(config).context("read enrollment listener address")?;
-        let server = config.trim_start_matches('\u{feff}').trim();
+        Ok(config.trim_start_matches('\u{feff}').trim().to_owned())
+    }
+
+    pub fn report_inventory(server: &str) -> Result<String> {
+        let (destination, adapter) = wait_for_route(server)?;
+        let (mac, inventory) = inventory(&adapter)?;
+        let body = serde_json::to_vec(&inventory)?;
+        let path = format!("/inventory/{mac}");
+        post_routed(destination, &adapter, &path, &body)?;
+        Ok(format!(
+            "Inventory accepted for {mac}\r\nBoot NIC: {}\r\n{}",
+            inventory.boot_nic_instance_id,
+            inventory.boot_nic_ids.join("\r\n")
+        ))
+    }
+
+    fn wait_for_route(server: &str) -> Result<(SocketAddrV4, MIB_IF_ROW2)> {
         let mut last_error = None;
         // Link and DHCP may still be settling after wpeinit returns.
         let mut ready = None;
@@ -114,22 +160,153 @@ mod windows {
                 sleep(Duration::from_secs(2));
             }
         }
-        let (destination, adapter) = ready
-            .ok_or_else(|| last_error.unwrap_or_else(|| anyhow::anyhow!("no enrollment route")))?;
-        let (mac, inventory) = inventory(&adapter)?;
-        let body = serde_json::to_vec(&inventory)?;
-        let path = format!("/inventory/{mac}");
+        ready.ok_or_else(|| last_error.unwrap_or_else(|| anyhow::anyhow!("no enrollment route")))
+    }
+
+    fn post_routed(
+        destination: SocketAddrV4,
+        adapter: &MIB_IF_ROW2,
+        path: &str,
+        body: &[u8],
+    ) -> Result<()> {
         upload_with_retry(
-            &(interface_guid(&adapter), adapter.PhysicalAddress),
+            &(interface_guid(adapter), adapter.PhysicalAddress),
             || {
                 let current = routed_adapter(destination)?;
                 Ok((interface_guid(&current), current.PhysicalAddress))
             },
-            || post(destination, &path, &body),
+            || post(destination, path, body),
             || sleep(Duration::from_secs(5)),
-        )?;
-        println!("Inventory accepted for {mac}");
+        )
+    }
+
+    pub fn run_network_diagnostics() -> Result<()> {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        let [config, id_file] = args.as_slice() else {
+            anyhow::bail!("WinPE network diagnostics requires the server address and run ID files");
+        };
+        let id = std::fs::read_to_string(id_file).context("read network diagnostics run ID")?;
+        println!(
+            "{}",
+            network_diagnostics(&read_server(Path::new(config))?, Some(&id))?
+        );
         Ok(())
+    }
+
+    pub fn network_diagnostics(server: &str, run_id: Option<&str>) -> Result<String> {
+        let path = run_id.map(diagnostics_report_path).transpose()?;
+        let (destination, adapter) = wait_for_route(server)?;
+        let speed = |bps| if bps == u64::MAX { 0 } else { bps };
+        let description = decode_string(&adapter.Description);
+        let link = NetworkLink {
+            adapter: if description.is_empty() {
+                decode_string(&adapter.Alias)
+            } else {
+                description
+            },
+            receive_bps: speed(adapter.ReceiveLinkSpeed),
+            transmit_bps: speed(adapter.TransmitLinkSpeed),
+        };
+        let link_summary = format!(
+            "{}\r\nLink: {} Mbps receive / {} Mbps transmit",
+            link.adapter,
+            link.receive_bps / 1_000_000,
+            link.transmit_bps / 1_000_000
+        );
+        if let Some(path) = &path {
+            post_routed(
+                destination,
+                &adapter,
+                path,
+                &serde_json::to_vec(&NetworkReport::Link { link })?,
+            )?;
+        }
+        let (replies, average_ms) = echo_server(*destination.ip())?;
+        let after = routed_adapter(destination).ok().filter(|current| {
+            interface_guid(current) == interface_guid(&adapter)
+                && current.PhysicalAddress == adapter.PhysicalAddress
+        });
+        let probe = NetworkProbe {
+            replies,
+            average_ms,
+            receive_errors: after
+                .as_ref()
+                .and_then(|row| row.InErrors.checked_sub(adapter.InErrors)),
+            transmit_errors: after
+                .as_ref()
+                .and_then(|row| row.OutErrors.checked_sub(adapter.OutErrors)),
+        };
+        let display = |value: Option<u64>| {
+            value.map_or_else(|| "Unavailable".into(), |value| value.to_string())
+        };
+        let summary = format!(
+            "{link_summary}\r\nEcho replies: {replies}/{ECHO_COUNT}\r\nAverage round trip (ms): {}\r\nNIC errors: {} receive / {} transmit",
+            display(average_ms.map(u64::from)),
+            display(probe.receive_errors),
+            display(probe.transmit_errors),
+        );
+        if let Some(path) = &path {
+            post_routed(
+                destination,
+                &adapter,
+                path,
+                &serde_json::to_vec(&NetworkReport::Probe { probe })?,
+            )?;
+            Ok(format!(
+                "Network diagnostics accepted by the server.\r\n{summary}"
+            ))
+        } else {
+            Ok(summary)
+        }
+    }
+
+    struct IcmpHandle(HANDLE);
+
+    impl Drop for IcmpHandle {
+        fn drop(&mut self) {
+            // The handle was opened by IcmpCreateFile and belongs to this guard.
+            unsafe { IcmpCloseHandle(self.0) };
+        }
+    }
+
+    fn echo_server(ip: std::net::Ipv4Addr) -> Result<(u32, Option<u32>)> {
+        // The Windows API returns INVALID_HANDLE_VALUE on failure.
+        let handle = unsafe { IcmpCreateFile() };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error()).context("open IPv4 echo handle");
+        }
+        let handle = IcmpHandle(handle);
+        let address = u32::from_ne_bytes(ip.octets());
+        let payload = [0u8; 16];
+        let mut replies = 0;
+        let mut total_ms = 0u64;
+        for _ in 0..ECHO_COUNT {
+            // Aligned storage for ICMP_ECHO_REPLY, the payload, and ICMP error data.
+            let mut buffer = [0u64; 32];
+            let count = unsafe {
+                IcmpSendEcho(
+                    handle.0,
+                    address,
+                    payload.as_ptr().cast(),
+                    payload.len() as u16,
+                    null(),
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(&buffer) as u32,
+                    ECHO_TIMEOUT_MS,
+                )
+            };
+            if count > 0 {
+                // A nonzero count means the synchronous call wrote at least one reply.
+                let reply = unsafe { &*buffer.as_ptr().cast::<ICMP_ECHO_REPLY>() };
+                if reply.Status == 0 && reply.Address == address {
+                    replies += 1;
+                    total_ms += u64::from(reply.RoundTripTime);
+                }
+            }
+            sleep(Duration::from_millis(100));
+        }
+        let average = total_ms.checked_div(u64::from(replies)).map(|ms| ms as u32);
+        Ok((replies, average))
     }
 
     fn discover_route(server: &str) -> Result<(SocketAddrV4, MIB_IF_ROW2)> {
@@ -475,7 +652,18 @@ mod windows {
 }
 #[cfg(test)]
 mod tests {
-    use super::{subsystem_ids, upload_with_retry};
+    use super::{diagnostics_report_path, subsystem_ids, upload_with_retry};
+
+    #[test]
+    fn diagnostics_report_requires_a_run_id_without_url_components() {
+        let id = "12000000-3420-4ded-bade-010000000999";
+        assert_eq!(
+            diagnostics_report_path(&format!("{id}\n")).unwrap(),
+            format!("/boot/network-diagnostics/{id}/report")
+        );
+        assert!(diagnostics_report_path("12000000-3420-4ded-bade/010000000999").is_err());
+        assert!(diagnostics_report_path("").is_err());
+    }
 
     #[test]
     fn transient_route_errors_retry_but_a_different_nic_prevents_upload() {

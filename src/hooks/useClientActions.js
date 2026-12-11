@@ -1,6 +1,6 @@
 import { useConfirm } from "@/contexts/confirmDialog";
 import { useToastStore } from "@/store/useToastStore";
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { updateClient, deleteClient, enterSuper, saveSuper as saveSuperSession, discardSuper as discardSuperSession } from "../api/modules/clients";
 import { requestInventoryBoot } from "../api/modules/networkDrivers";
 import { isOnlineStatus } from "../lib/clientStatus";
@@ -221,7 +221,7 @@ export const useClientActions = (
         `"${client.name}" will boot WinPE on its next PXE boot to record its network adapter IDs, then return to the normal boot menu. Continue?`,
         'Request Inventory Boot',
         () => requestInventoryBoot(client.id),
-        `Inventory boot requested for '${client.name}'. Reboot the machine to collect its NIC inventory.`,
+        `Inventory boot requested for '${client.name}'. Reboot the machine to collect its NIC inventory, then save the client with "Prepare Windows Boot NIC drivers again" so the image covers the new adapter.`,
         'Inventory boot request cancelled.'
       ),
     [handleAction]
@@ -304,11 +304,22 @@ export const useClientActions = (
       showError("Client Management", "Save is available only for an offline client with an active Super session or a matching pending operation.");
       return;
     }
+    const description = session.direct_master
+      ? "Create a new snapshot of the updated master image and boot this client from it. The pre-session checkpoint is removed."
+      : `Publish ${client.name}'s installer changes as a new image revision and return the client to normal mode?`;
+    const check = session.boot_nic_check;
+    let bootNicNote = "";
+    if (check) {
+      const reportedAt = new Date(check.reported_at).toLocaleString();
+      const flag = check.network_boot_enabled ? "set" : "missing";
+      bootNicNote = `Windows boot NIC driver ${check.service} reported its network boot flag ${flag} at ${reportedAt}.`;
+      if (!check.network_boot_enabled) bootNicNote += " The saved image may fail to boot.";
+    } else if (check === null) {
+      bootNicNote = "This session has no boot NIC check. After driver changes, run diskless-windows-servicer.exe check-boot-nic before shutting down the Super Client.";
+    }
     const ok = await confirm({
       title: retry ? "Retry Super Save" : "Save Super Changes",
-      description: session.direct_master
-        ? "Create a new snapshot of the updated master image and boot this client from it. The pre-session checkpoint is removed."
-        : `Publish ${client.name}'s installer changes as a new image revision and return the client to normal mode?`,
+      description: [description, bootNicNote].filter(Boolean).join(" "),
       ...(session.direct_master && !retry ? {
         showInput: true,
         inputLabel: "Snapshot name",
@@ -369,18 +380,36 @@ export const useClientActions = (
     }
   }, [confirm, showError, success, fetchData, closeContextMenu]);
 
-  return {
-    edit: handleEdit,
-    reboot: handleReboot,
-    shutdown: handleShutdown,
-    wake: handleWake,
-    remote: handleRemote,
-    reset: handleReset,
-    resetToClean: handleResetToClean,
-    inventoryBoot: handleInventoryBoot,
-    delete: handleDelete,
-    startSuper: handleEnableSuper,
-    discardSuper: handleDiscardSuper,
-    saveSuper: handleSaveSuper,
-  };
+  // The handlers are stable callbacks; memoizing the object keeps consumers
+  // such as the memoized ContextMenu from re-rendering on every parent render.
+  return useMemo(
+    () => ({
+      edit: handleEdit,
+      reboot: handleReboot,
+      shutdown: handleShutdown,
+      wake: handleWake,
+      remote: handleRemote,
+      reset: handleReset,
+      resetToClean: handleResetToClean,
+      inventoryBoot: handleInventoryBoot,
+      delete: handleDelete,
+      startSuper: handleEnableSuper,
+      discardSuper: handleDiscardSuper,
+      saveSuper: handleSaveSuper,
+    }),
+    [
+      handleEdit,
+      handleReboot,
+      handleShutdown,
+      handleWake,
+      handleRemote,
+      handleReset,
+      handleResetToClean,
+      handleInventoryBoot,
+      handleDelete,
+      handleEnableSuper,
+      handleDiscardSuper,
+      handleSaveSuper,
+    ]
+  );
 };

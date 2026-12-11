@@ -5,7 +5,8 @@ preparing a reference Windows installation for PXE/iPXE boot over iSCSI.
 The build produces `diskless-windows-servicer.exe` (server SSH servicing,
 service host, and WinPE entry points) and `diskless-windows-servicer-gui.exe`
 (the operator window). The console executable also opens the GUI when run with
-no arguments.
+no arguments. The `winpe` build provides a native operator window for NIC
+inventory and network diagnostics. It can also service an existing Windows image in a private PXE adaptation session. See the [WinPE diagnostics guide](client-report/BUILD-WINPE.md#interactive-winpe-gui) and the [WinPE image servicing guide](../../src-tauri/src/infrastructure/pxe/installer/BUILD-WINPE.md#service-an-existing-image-in-winpe).
 
 ## Prepare a reference PC
 
@@ -72,6 +73,16 @@ Preview using an `id` returned by that command (JSON escapes backslashes):
 Set `apply = $true` to perform the previewed operation. The client re-discovers
 the adapter and rebuilds the plan before applying; it never accepts arbitrary
 registry changes from the CLI. Omitting `apply` means preview.
+
+## Check a Super Client before saving
+
+Before saving a Windows Super Client session, run
+`diskless-windows-servicer.exe check-boot-nic` on the Super Client after the
+last driver change and before shutting it down. It checks the network boot
+flag of the driver carrying the iSCSI system disk and uploads the observation
+using the existing reporter configuration. The Save dialog shows the result
+and its time. A set flag covers this one driver and setting. Confirm the updated
+image boots on matching hardware before wider deployment.
 
 ## Persistent agent service
 

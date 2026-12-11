@@ -1,15 +1,19 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
-import { getClientBootDiagnostics } from "@/api/modules/clients";
+import { getClientBootDiagnostics, queueClientNetworkDiagnostics } from "@/api/modules/clients";
 import BootDiagnosticsSection from "./BootDiagnosticsSection";
 
-vi.mock("@/api/modules/clients", () => ({ getClientBootDiagnostics: vi.fn() }));
+vi.mock("@/api/modules/clients", () => ({
+  getClientBootDiagnostics: vi.fn(),
+  queueClientNetworkDiagnostics: vi.fn(),
+}));
 
 const diagnostics = {
   read_only: true,
   client_id: "pc001",
   name: "PC001",
+  enabled: true,
   firmware: "uefi",
   assigned_image: "pool/windows",
   os_type: "windows",
@@ -33,6 +37,35 @@ const diagnostics = {
 
 beforeEach(() => {
   getClientBootDiagnostics.mockReset();
+  queueClientNetworkDiagnostics.mockReset();
+});
+
+it("queues the next PXE boot and shows measurements after refresh", async () => {
+  const user = userEvent.setup();
+  getClientBootDiagnostics
+    .mockResolvedValueOnce(diagnostics)
+    .mockResolvedValueOnce({ ...diagnostics, network_diagnostics: { status: "queued" } })
+    .mockResolvedValueOnce({
+      ...diagnostics,
+      network_diagnostics: {
+        status: "complete",
+        echo_count: 20,
+        link: { adapter: "Lab Ethernet", receive_bps: 2500000000, transmit_bps: 2500000000 },
+        probe: { replies: 19, average_ms: 2, receive_errors: 1, transmit_errors: 0 },
+      },
+    });
+  queueClientNetworkDiagnostics.mockResolvedValue("");
+  render(<BootDiagnosticsSection clientId="pc001" />);
+  const queue = await screen.findByRole("button", { name: "Queue diagnostics boot" });
+  await user.click(queue);
+  expect(queueClientNetworkDiagnostics).toHaveBeenCalledWith("pc001");
+  expect(await screen.findByText("Queued for the next PXE boot")).toBeInTheDocument();
+  expect(queue).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Refresh boot diagnostics" }));
+  expect(await screen.findByText("19 of 20")).toBeInTheDocument();
+  expect(screen.getByText("Lab Ethernet")).toBeInTheDocument();
+  expect(screen.getByText("2500 Mbps receive / 2500 Mbps transmit")).toBeInTheDocument();
+  expect(queue).toBeEnabled();
 });
 
 it("shows the gateway, target and live handoff", async () => {

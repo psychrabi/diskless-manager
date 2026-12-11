@@ -222,28 +222,11 @@ impl LinuxMetricsReader {
             .copied()
             .map(|client| (client, ClientCounters::default()))
             .collect::<HashMap<_, _>>();
+        // Parse each flow line once, then attribute it to matching clients by
+        // address. The previous nested loop reparsed every line per client,
+        // which is O(flows x clients) for the same result.
         for line in content.lines() {
-            for client in clients {
-                if let Some(entry) = parse_conntrack_counters(line, *client, iscsi_port) {
-                    let aggregate = counters.entry(*client).or_default();
-                    aggregate.network.from_client_bytes = aggregate
-                        .network
-                        .from_client_bytes
-                        .saturating_add(entry.network.from_client_bytes);
-                    aggregate.network.to_client_bytes = aggregate
-                        .network
-                        .to_client_bytes
-                        .saturating_add(entry.network.to_client_bytes);
-                    aggregate.iscsi.from_client_bytes = aggregate
-                        .iscsi
-                        .from_client_bytes
-                        .saturating_add(entry.iscsi.from_client_bytes);
-                    aggregate.iscsi.to_client_bytes = aggregate
-                        .iscsi
-                        .to_client_bytes
-                        .saturating_add(entry.iscsi.to_client_bytes);
-                }
-            }
+            attribute_conntrack_tuples(&parse_conntrack_tuples(line), &mut counters, iscsi_port);
         }
         Ok(counters)
     }
@@ -499,14 +482,13 @@ fn bytes_to_mbps(bytes: u64, seconds: f64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0) / seconds
 }
 
-fn parse_conntrack_counters(line: &str, client: IpAddr, iscsi_port: u16) -> Option<ClientCounters> {
-    let tuples = parse_conntrack_tuples(line);
-    if tuples.is_empty() {
-        return None;
-    }
-    let mut counters = ClientCounters::default();
+fn attribute_conntrack_tuples(
+    tuples: &[ConntrackTuple],
+    clients: &mut HashMap<IpAddr, ClientCounters>,
+    iscsi_port: u16,
+) {
     for tuple in tuples {
-        if tuple.source == client {
+        if let Some(counters) = clients.get_mut(&tuple.source) {
             counters.network.from_client_bytes = counters
                 .network
                 .from_client_bytes
@@ -516,7 +498,7 @@ fn parse_conntrack_counters(line: &str, client: IpAddr, iscsi_port: u16) -> Opti
                     counters.iscsi.from_client_bytes.saturating_add(tuple.bytes);
             }
         }
-        if tuple.destination == client {
+        if let Some(counters) = clients.get_mut(&tuple.destination) {
             counters.network.to_client_bytes =
                 counters.network.to_client_bytes.saturating_add(tuple.bytes);
             if tuple.source_port == iscsi_port || tuple.destination_port == iscsi_port {
@@ -525,7 +507,17 @@ fn parse_conntrack_counters(line: &str, client: IpAddr, iscsi_port: u16) -> Opti
             }
         }
     }
-    Some(counters)
+}
+
+#[cfg(test)]
+fn parse_conntrack_counters(line: &str, client: IpAddr, iscsi_port: u16) -> Option<ClientCounters> {
+    let tuples = parse_conntrack_tuples(line);
+    if tuples.is_empty() {
+        return None;
+    }
+    let mut counters = HashMap::from([(client, ClientCounters::default())]);
+    attribute_conntrack_tuples(&tuples, &mut counters, iscsi_port);
+    counters.remove(&client)
 }
 
 #[derive(Debug)]

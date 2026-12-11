@@ -712,24 +712,25 @@ impl StorageService {
         #[cfg(not(test))]
         {
             // The image backend has no generic property setter; tag clones the
-            // same way the dataset API tags masters (sudo -n zfs set).
-            for (property, value) in [
-                ("org.diskless:type", Self::GAME_CLONE_TYPE),
-                ("org.diskless:client", client_id),
-                ("org.diskless:master", master),
-            ] {
-                let output = std::process::Command::new("sudo")
-                    .args(["-n", "zfs", "set", &format!("{property}={value}"), clone])
-                    .output()
-                    .with_context(|| {
-                        format!("failed to tag game clone '{clone}' ({property}={value})")
-                    })?;
-                if !output.status.success() {
-                    bail!(
-                        "failed to tag game clone '{clone}' ({property}={value}): {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                }
+            // same way the dataset API tags masters (sudo -n zfs set). ZFS
+            // accepts several property assignments in one invocation.
+            let properties = [
+                format!("org.diskless:type={}", Self::GAME_CLONE_TYPE),
+                format!("org.diskless:client={client_id}"),
+                format!("org.diskless:master={master}"),
+            ];
+            let output = std::process::Command::new("sudo")
+                .args(["-n", "zfs", "set"])
+                .args(&properties)
+                .arg(clone)
+                .output()
+                .with_context(|| format!("failed to tag game clone '{clone}'"))?;
+            if !output.status.success() {
+                bail!(
+                    "failed to tag game clone '{clone}' ({}): {}",
+                    properties.join(", "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
             }
             Ok(())
         }

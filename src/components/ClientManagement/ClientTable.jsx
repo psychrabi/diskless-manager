@@ -3,6 +3,7 @@ import { TableVirtuoso } from "react-virtuoso";
 import { Search, SearchX } from "lucide-react";
 import { useAppStore } from "../../store/useAppStore";
 import { useMetrics } from "@/contexts/useMetrics";
+import { getClientIoMetrics } from "@/api/modules/dashboard";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { isOnlineStatus } from "@/lib/clientStatus";
@@ -66,7 +67,11 @@ const FILTERS = [
 const ClientTable = ({ handleClientContextMenu, focusClient }) => {
   const clients = useAppStore((state) => state.clients);
   const setClients = useAppStore((state) => state.setClients);
-  const { metrics } = useMetrics();
+  const { metrics, isConnected } = useMetrics();
+  const [polledMetrics, setPolledMetrics] = useState(null);
+  const liveClients = isConnected ? metrics?.clients : null;
+  const hasLiveClients = Array.isArray(liveClients);
+  const activeMetrics = hasLiveClients ? liveClients : polledMetrics;
   // The deep-linked client seeds the search box. The caller keys this
   // component on the focused client so a new link restarts from a clean view.
   const [query, setQuery] = useState(focusClient?.name ?? "");
@@ -75,20 +80,44 @@ const ClientTable = ({ handleClientContextMenu, focusClient }) => {
 
   const metricsMap = useMemo(() => {
     const map = {};
-    metrics?.clients?.forEach((metric) => {
+    activeMetrics?.forEach((metric) => {
       map[metric.ip] = metric;
     });
     return map;
-  }, [metrics]);
+  }, [activeMetrics]);
 
   useEffect(() => {
-    if (!metrics?.clients) return;
+    if (hasLiveClients) return;
+
+    const controller = new AbortController();
+    let timeout;
+    const refresh = async () => {
+      try {
+        const result = await getClientIoMetrics(controller.signal);
+        if (!controller.signal.aborted && Array.isArray(result.clients)) {
+          setPolledMetrics(result.clients);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) console.warn("Client metrics polling failed:", error);
+      } finally {
+        if (!controller.signal.aborted) timeout = setTimeout(refresh, 5000);
+      }
+    };
+    refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timeout);
+    };
+  }, [hasLiveClients]);
+
+  useEffect(() => {
+    if (!activeMetrics) return;
 
     const updatedClients = syncClientStatuses(clients, metricsMap);
     if (updatedClients !== clients) {
       setClients(updatedClients);
     }
-  }, [clients, metrics?.clients, metricsMap, setClients]);
+  }, [clients, activeMetrics, metricsMap, setClients]);
 
   const shownClients = useMemo(() => {
     const needle = query.trim().toLowerCase();

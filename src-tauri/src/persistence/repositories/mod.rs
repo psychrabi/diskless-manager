@@ -6,6 +6,7 @@ pub mod image;
 pub mod image_version;
 pub mod installation;
 pub mod installer_media;
+pub(crate) mod network_diagnostics;
 pub(crate) mod scheduled_operation;
 pub(crate) mod sqlite_maintenance;
 pub(crate) mod user;

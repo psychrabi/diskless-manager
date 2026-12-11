@@ -1,9 +1,10 @@
 use crate::domain::Client;
 use crate::infrastructure::pxe::{
-    normalize_hardware_ids as normalize_report_ids, DriverInjectionStatus,
+    normalize_hardware_ids as normalize_report_ids, BootNicDriverFlags, DriverInjectionStatus,
     NetworkDriverInjectionPlugin, NetworkDriverPackage,
 };
 use crate::persistence::repositories::client;
+use crate::persistence::repositories::installer_media::SuperSessionState;
 use crate::persistence::repositories::windows_hardware;
 use crate::state::AppState;
 use crate::types::Claims;
@@ -185,6 +186,8 @@ pub struct WindowsDriverReportRequest {
     pub boot_nic_ids: Vec<String>,
     #[serde(default)]
     pub boot_nic_instance_id: Option<String>,
+    #[serde(default)]
+    pub boot_nic_driver: Option<BootNicDriverFlags>,
     /// Exact candidate image revision this boot claims, when the reporter
     /// runs on a designated test client. Absent for plain driver reports.
     #[serde(default)]
@@ -216,6 +219,7 @@ pub async fn submit_report(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut multipart: Multipart,
 ) -> Result<Json<WindowsDriverReportResponse>, (StatusCode, Json<NetworkDriverError>)> {
+    let received_at = chrono::Utc::now();
     let mut report_json: Option<String> = None;
     let mut archive = None;
 
@@ -266,6 +270,21 @@ pub async fn submit_report(
             "windows_version and architecture are required".to_string(),
         ));
     }
+    if let Some(driver) = &report.boot_nic_driver {
+        if archive.is_some()
+            || report.image_revision.is_some()
+            || boot_nic_instance_id.is_none()
+            || !(1..=128).contains(&driver.service.len())
+            || !driver
+                .service
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+        {
+            return Err(bad_request(
+                "invalid Boot NIC driver observation".to_string(),
+            ));
+        }
+    }
 
     let client = resolve_report_client(
         &state,
@@ -281,6 +300,12 @@ pub async fn submit_report(
             }),
         )
     })?;
+    // Bind the observation while Super entry/exit cannot swap the target's LUN.
+    let _binding = if report.boot_nic_driver.is_some() {
+        Some(state.client_mutations.lock_client(client.id.as_ref()).await)
+    } else {
+        None
+    };
     if !verify_report_session(&target_iqn, &client.name, peer.ip()).await {
         return Err((
             StatusCode::FORBIDDEN,
@@ -289,6 +314,44 @@ pub async fn submit_report(
                     .to_string(),
             }),
         ));
+    }
+    if let Some(driver) = &report.boot_nic_driver {
+        let session = state
+            .application
+            .super_sessions
+            .get_for_client(client.id.as_ref())
+            .await
+            .map_err(internal_error)?
+            .filter(|session| {
+                session.state == SuperSessionState::Active
+                    && !session.verification_only
+                    && session.updated_at <= received_at
+            })
+            .ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    Json(NetworkDriverError {
+                        error: "Boot NIC checks require an active writable Super Client session"
+                            .into(),
+                    }),
+                )
+            })?;
+        let reported_at = received_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        state
+            .application
+            .super_sessions
+            .record_boot_nic_check(&session.id, driver, &reported_at)
+            .await
+            .map_err(internal_error)?;
+        return Ok(Json(WindowsDriverReportResponse {
+            client_id: client.id.to_string(),
+            windows_version: report.windows_version.trim().to_string(),
+            architecture: report.architecture.trim().to_string(),
+            boot_nic_ids,
+            package_id: None,
+            reported_at,
+            boot_test: None,
+        }));
     }
 
     // Harvested packages enter through the same safe ZIP extraction and INF

@@ -13,25 +13,12 @@ use axum::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::error::api_error;
+use crate::api::error::{api_error, require_admin, ApiResult};
 use crate::application::image_copy_service::{
     CopyJob, ImageCopyError, ImageCopyRegistry, ImageCopyService,
 };
 use crate::state::AppState;
 use crate::types::Claims;
-
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
-
-fn require_admin(claims: &Claims) -> ApiResult<()> {
-    if !claims.is_admin() {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "Administrator access required",
-            Value::Null,
-        ));
-    }
-    Ok(())
-}
 
 fn service(state: &AppState) -> ImageCopyService {
     ImageCopyService::new(

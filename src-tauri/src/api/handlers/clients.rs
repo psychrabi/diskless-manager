@@ -84,6 +84,62 @@ impl IntoResponse for ErrorResponse {
 /// Result shape shared by the client update handler and its action helpers.
 type UpdateClientResult = Result<Json<Client>, (StatusCode, Json<ErrorResponse>)>;
 
+/// Convert a domain client into the legacy API row shared by the update
+/// handler family.
+pub(super) fn domain_to_legacy(client: crate::domain::Client) -> Client {
+    use crate::domain::{BootMode, ClientStatus, PxeMode};
+
+    Client {
+        installer_media_id: client.installer_media_id,
+        id: client.id.to_string(),
+        name: client.name,
+        mac: client.mac.to_string(),
+        ip: client.ip.to_string(),
+        master: client.master,
+        enabled: client.enabled,
+        created_at: client.created_at,
+        updated_at: client.updated_at,
+        snapshot: client.snapshot,
+        block_store: client.block_store,
+        target_iqn: client.target_iqn,
+        writeback: client.writeback,
+        last_modified: client
+            .last_modified
+            .map(|value| value.format("%Y-%m-%d %H:%M:%S").to_string()),
+        block_device: client.block_device,
+        status: Some(
+            match client.status {
+                ClientStatus::Provisioning => "Provisioning",
+                ClientStatus::Ready => "Ready",
+                ClientStatus::Online => "Online",
+                ClientStatus::Offline => "Offline",
+                ClientStatus::Error => "Error",
+                ClientStatus::Disabled => "Disabled",
+            }
+            .to_string(),
+        ),
+        mode: Some(
+            match client.mode {
+                BootMode::Normal => "normal",
+                BootMode::Super => "super",
+            }
+            .to_string(),
+        ),
+        pxe_mode: Some(
+            match client.pxe_mode {
+                PxeMode::Uefi => "uefi",
+                PxeMode::Bios => "bios",
+            }
+            .to_string(),
+        ),
+        keep_writeback: Some(client.keep_writeback),
+        use_game_disk: Some(client.use_game_disk),
+        chap_user: client.chap_user,
+        chap_secret: client.chap_secret,
+        chap_enabled: Some(client.chap_enabled),
+    }
+}
+
 // ============================================================================
 // Storage helpers
 // ============================================================================
@@ -2250,9 +2306,15 @@ pub async fn rotate_client_chap(
     })))
 }
 
-/// Ask an unprovisioned client to boot WinPE for NIC inventory on its next
-/// enrollment. The flag is consumed when the PXE handler dispatches the
-/// inventory boot; the next boot returns to normal dispatch.
+/// Ask a client to boot WinPE for NIC inventory on its next enrollment.
+///
+/// The flag is consumed when the PXE handler dispatches the inventory boot, so
+/// the boot after that returns to normal dispatch. A provisioned client may
+/// request one too: a shared Windows image revision only carries the Boot NICs
+/// that were inventoried before it was prepared, so a machine with a different
+/// adapter must report its Boot NIC before the server can widen that revision.
+/// The dispatcher serves the inventory script before storage readiness, so this
+/// request never creates, exposes or changes the client's iSCSI target.
 pub async fn request_inventory_boot(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2267,21 +2329,64 @@ pub async fn request_inventory_boot(
             }),
         )
     })?;
-    if existing
-        .target_iqn
-        .as_deref()
-        .is_some_and(|iqn| !iqn.trim().is_empty())
-    {
+    // An open installation session owns this client's next boot. An inventory
+    // request would divert the installer that is still writing the image.
+    let active_installation =
+        crate::persistence::repositories::installation::InstallationRepository::new(
+            state.db_pool.clone(),
+        )
+        .active(existing.id.as_str())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    status: 500,
+                    error: format!("Failed to check installation sessions for: {}", id),
+                }),
+            )
+        })?;
+    if active_installation.is_some() {
         return Err((
             StatusCode::CONFLICT,
             Json(ErrorResponse {
                 status: 409,
-                error: "client is already provisioned; inventory boot is for unprovisioned clients"
+                error: "client has an open installation session; finish or close it before requesting an inventory boot"
                     .to_string(),
             }),
         ));
     }
-    client::request_inventory_boot(&state.db_pool, &id)
+    // A Super session also owns the client's next boot: WinPE inventory would
+    // replace the session's image boot. The repository re-checks this and the
+    // installation session atomically with the write, so a session that starts
+    // after this message-selecting read still cannot lose its boot.
+    let active_super: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM super_sessions WHERE client_id = ? AND state != 'completed')",
+    )
+    .bind(existing.id.as_str())
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                status: 500,
+                error: format!("Failed to check Super sessions for: {}", id),
+            }),
+        )
+    })?;
+    if active_super || existing.is_super_mode() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                status: 409,
+                error:
+                    "client is in a Super session; finish it before requesting an inventory boot"
+                        .to_string(),
+            }),
+        ));
+    }
+    let requested = client::request_inventory_boot(&state.db_pool, &id)
         .await
         .map_err(|error| {
             (
@@ -2292,6 +2397,16 @@ pub async fn request_inventory_boot(
                 }),
             )
         })?;
+    if requested == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                status: 409,
+                error: "client is no longer eligible for an inventory boot; finish or close its installation or Super session and retry"
+                    .to_string(),
+            }),
+        ));
+    }
     tracing::info!(client_id = %id, "requested WinPE NIC inventory boot");
     Ok(Json(serde_json::json!({
         "message": format!("Inventory boot requested for '{}'", existing.name),
@@ -2622,6 +2737,121 @@ mod error_contract_tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(
             error.0.error.contains("snapshot clone"),
+            "{:?}",
+            error.0.error
+        );
+    }
+
+    #[tokio::test]
+    async fn provisioned_client_can_request_a_one_shot_inventory_boot() {
+        let state = test_state().await;
+        let mut request = client_request("tank/image/windows");
+        request.snapshot = Some("tank/image/windows@clean".into());
+        let client = super::ClientManager::new(state.db_pool.clone())
+            .create(request)
+            .await
+            .unwrap();
+        // A provisioned client owns storage. It must still be able to report a
+        // new Boot NIC, because a shared Windows revision only covers the NICs
+        // inventoried before it was prepared.
+        sqlx::query("UPDATE clients SET target_iqn = 'iqn.test:pc001' WHERE id = ?")
+            .bind(client.id.as_str())
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+
+        let response = super::request_inventory_boot(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(client.id.to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(response.0["message"]
+            .as_str()
+            .unwrap()
+            .contains("Inventory boot requested"));
+        let requested: i64 =
+            sqlx::query_scalar("SELECT inventory_boot_requested FROM clients WHERE id = ?")
+                .bind(client.id.as_str())
+                .fetch_one(&state.db_pool)
+                .await
+                .unwrap();
+        assert_eq!(requested, 1);
+    }
+
+    #[tokio::test]
+    async fn inventory_boot_is_refused_while_an_installation_session_is_open() {
+        let state = test_state().await;
+        let client = super::ClientManager::new(state.db_pool.clone())
+            .create(client_request("tank/image/windows"))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO installer_media (id, display_name, media_type, managed_path, byte_size, checksum, validation_state, is_default, created_at, updated_at) VALUES ('media', 'media', 'windows_iso', '/managed/media.iso', 2048, 'sha', 'valid', 0, '', '')")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let session = crate::persistence::repositories::installation::InstallationSession {
+            id: "session".into(),
+            client_id: client.id.to_string(),
+            media_id: "media".into(),
+            kind: "factory".into(),
+            recipe: "windows".into(),
+            firmware: "uefi".into(),
+            source_ip: "192.0.2.9".into(),
+            state: "preparing".into(),
+            assignment_state: "not_requested".into(),
+            cleanup_state: "pending".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        crate::persistence::repositories::installation::InstallationRepository::new(
+            state.db_pool.clone(),
+        )
+        .insert(&session)
+        .await
+        .unwrap();
+
+        let (status, error) = super::request_inventory_boot(
+            axum::extract::State(state),
+            axum::extract::Path(client.id.to_string()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            error.0.error.contains("open installation session"),
+            "{:?}",
+            error.0.error
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_boot_is_refused_while_a_super_session_is_open() {
+        let state = test_state().await;
+        let client = super::ClientManager::new(state.db_pool.clone())
+            .create(client_request("tank/image/windows"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO super_sessions (id, client_id, prior_image_id, working_clone, verification_only, state, created_at, updated_at) VALUES ('super', ?, 'img-win', 'tank/clone', 0, 'active', '', '')",
+        )
+        .bind(client.id.as_str())
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        let (status, error) = super::request_inventory_boot(
+            axum::extract::State(state),
+            axum::extract::Path(client.id.to_string()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            error.0.error.contains("Super session"),
             "{:?}",
             error.0.error
         );

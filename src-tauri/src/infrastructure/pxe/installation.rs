@@ -174,6 +174,14 @@ impl RenderContext<'_> {
         )
     }
     pub fn boot(&self) -> String {
+        self.boot_with_wim("boot.wim")
+    }
+
+    /// Render the boot script using the WIM filename present in the boot root.
+    /// `boot.wim` is the current name; `boot-installer.wim` is the legacy name
+    /// that existing deployments still have on disk. The initrd is always
+    /// presented to wimboot as `boot.wim` because the BCD names that path.
+    pub(crate) fn boot_with_wim(&self, boot_wim: &str) -> String {
         let s = self.session;
         let url = self.url();
         let chap = if self.client.chap_enabled {
@@ -203,7 +211,10 @@ impl RenderContext<'_> {
             // The installer WIM declares ROOT\ISCSIPRT itself, so WinPE
             // starts the port driver and the initiator service logs in to the
             // session's target without a firmware SAN hook.
-            "windows"=>format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/boot-installer.wim boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd {url}/install.ps1 install.ps1 || goto failed\nboot || goto failed\n",self.base,self.base,self.base,self.base),
+            "windows"=> {
+                let script = if self.adapts_existing_windows() { "service-image.ps1" } else { "install.ps1" };
+                format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/{boot_wim} boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd --name {script} {url}/install.ps1 {script} || goto failed\nboot || goto failed\n",self.base,self.base,self.base,self.base)
+            }
             "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             "rhel"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             _=>"goto failed\n".to_owned(),
@@ -249,8 +260,8 @@ impl RenderContext<'_> {
         }
         script
     }
-    pub fn windows_script(&self) -> String {
-        let adapt_existing = self.session.recipe == "windows"
+    pub(crate) fn adapts_existing_windows(&self) -> bool {
+        self.session.recipe == "windows"
             && serde_json::from_str::<serde_json::Value>(&self.session.config_json)
                 .ok()
                 .and_then(|config| {
@@ -258,7 +269,18 @@ impl RenderContext<'_> {
                         .get("adapt_existing")
                         .and_then(|value| value.as_bool())
                 })
-                == Some(true);
+                == Some(true)
+    }
+
+    pub(crate) fn windows_startnet(&self) -> String {
+        if self.adapts_existing_windows() {
+            "@echo off\r\nwpeinit\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File X:\\Windows\\System32\\service-image.ps1 -OfferGui\r\n".to_owned()
+        } else {
+            "@echo off\r\nwpeinit\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File X:\\Windows\\System32\\install.ps1\r\n".to_owned()
+        }
+    }
+
+    pub fn windows_script(&self) -> String {
         // CHAP rides the same server-generated credentials as the iPXE script;
         // the installer presents them when it logs in to its target.
         let (chap_user, chap_secret) = if self.client.chap_enabled {
@@ -276,7 +298,11 @@ impl RenderContext<'_> {
             )
             .replace(
                 "@@ADAPT_EXISTING@@",
-                if adapt_existing { "$true" } else { "$false" },
+                if self.adapts_existing_windows() {
+                    "$true"
+                } else {
+                    "$false"
+                },
             )
             .replace("@@IQN@@", &self.session.target_iqn)
             .replace(
@@ -441,18 +467,53 @@ mod tests {
             password_hash: "",
         }
         .boot();
-        // BCD names ramdisk=[boot]\Boot\boot.wim. The on-disk file is
-        // boot-installer.wim, so `--name boot.wim` is what makes wimboot
-        // find it; without it Boot Manager stops with 0xc000000f.
+        // BCD names ramdisk=[boot]\Boot\boot.wim. wimboot must receive the
+        // same name, or Boot Manager stops with 0xc000000f.
         assert!(
-            script.contains(
-                "initrd --name boot.wim http://boot/boot/winpe/boot-installer.wim boot.wim"
-            ),
+            script.contains("initrd --name boot.wim http://boot/boot/winpe/boot.wim boot.wim"),
             "{script}"
         );
         assert!(script.contains("initrd http://boot/boot/winpe/BCD BCD"));
         assert!(script.contains("initrd http://boot/boot/winpe/boot.sdi boot.sdi"));
         assert!(script.contains("initrd http://installer/api/installer/"));
+    }
+
+    #[test]
+    fn adaptation_boot_offers_the_gui_with_an_unattended_fallback() {
+        let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        for adapt_existing in [true, false] {
+            let session = InstallationSession {
+                recipe: "windows".into(),
+                config_json: serde_json::json!({"adapt_existing": adapt_existing}).to_string(),
+                ..Default::default()
+            };
+            let context = RenderContext {
+                session: &session,
+                base: "http://boot",
+                api: "http://installer",
+                server: "192.0.2.1",
+                client: &client,
+                username: "",
+                password_hash: "",
+            };
+            let boot = context.boot();
+            let startup = context.windows_startnet();
+            assert_eq!(
+                boot.contains("initrd --name service-image.ps1 "),
+                adapt_existing
+            );
+            assert_eq!(startup.contains("-OfferGui"), adapt_existing);
+            assert_eq!(
+                startup.contains("-File X:\\Windows\\System32\\service-image.ps1"),
+                adapt_existing
+            );
+            assert_eq!(
+                startup.contains("-File X:\\Windows\\System32\\install.ps1"),
+                !adapt_existing
+            );
+        }
     }
 
     #[test]
@@ -476,7 +537,26 @@ mod tests {
         }
         assert!(adapt.contains("Get-Partition -DiskNumber $Disk.Number"));
         assert!(adapt.contains("$Candidates.Count -ne 1"));
-        assert!(adapt.contains("Add-PartitionAccessPath @Mount"));
+        // WinPE cannot mount a populated SAN partition into a folder through
+        // StorageWMI, so diskpart picks a free letter and mountvol is the
+        // fallback when no letter can be assigned.
+        assert!(adapt.contains("select partition $($Partition.PartitionNumber)`r`nassign"));
+        assert!(adapt.contains("mountvol.exe"));
+        // diskpart reports E_INVALIDARG for an unmounted clone volume, so the
+        // mount retries and keeps diskpart's own reason in the failure text.
+        assert!(adapt.contains("adapt-assign.log"));
+        assert!(adapt.contains("Add-PartitionAccessPath"));
+        assert!(adapt.contains("Set-Partition -DiskNumber $Disk.Number"));
+        assert!(adapt.contains("Get-ClonePartitionLetter $Disk.Number $Partition"));
+        assert!(!adapt.contains("list volume"));
+        assert!(script.contains("DiskIndex = $DiskNumber"));
+        assert!(script.contains("$_.StartingOffset -eq [UInt64]$Partition.Offset"));
+        let authorize = script
+            .find("Report 'installing' 10 'Connecting to the authorized")
+            .unwrap();
+        assert!(authorize < script.find("Connect-Target $ExpectedIqn $Portal").unwrap());
+        assert!(adapt.contains("Get-Volume -ErrorAction SilentlyContinue"));
+        assert!(adapt.contains("attributes disk clear readonly"));
         // A freshly provisioned draft has no partition table, and Clear-Disk
         // fails on an uninitialized disk in WinPE.
         assert!(fresh.contains("'clean'"));
@@ -504,8 +584,17 @@ mod tests {
         let script = include_str!("installer/install.ps1");
         let adapt = script.split_once("if ($AdaptExisting)").unwrap().1;
         let adapt = adapt.split_once("$Candidates = @()").unwrap().0;
-        assert!(adapt.contains("if ($Disk.IsOffline)"));
-        assert!(adapt.contains("if ((Get-Disk -Number $Disk.Number).IsReadOnly)"));
+        // The clone is only brought online; StorageWMI state changes on a
+        // populated session LUN fail with "Not Supported" in WinPE. Only the
+        // unrelated local disks are offlined, so a local volume cannot share
+        // the clone's identity.
+        assert!(adapt.contains("online disk"));
+        assert!(adapt.contains("attributes disk clear readonly"));
+        assert!(!adapt.contains("$Disk | Set-Disk"));
+        assert!(!adapt.contains("Set-Disk -Number $Disk.Number"));
+        // The adaptation must not touch local disks; only the clone disk is
+        // brought online through diskpart.
+        assert!(!adapt.contains("$Local | Set-Disk"));
         assert!(script.contains("if (-not $AdaptExisting) { $Disk | Set-Disk -IsOffline $true }"));
         assert!(script.contains("if ($Disk -and -not $AdaptExisting)"));
     }
@@ -706,8 +795,14 @@ mod tests {
         ] {
             assert!(windows.find(check).unwrap() < windows.find("diskpart.exe").unwrap());
         }
+        let fresh = windows
+            .split_once(
+                "    # Confirm the image is served before the first destructive instruction",
+            )
+            .unwrap()
+            .1;
         assert!(
-            windows.find("-Method Head").unwrap() < windows.find("diskpart.exe").unwrap(),
+            fresh.find("-Method Head").unwrap() < fresh.find("diskpart.exe").unwrap(),
             "the image source is checked before the target is repartitioned"
         );
         assert!(

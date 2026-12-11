@@ -133,16 +133,39 @@ impl WindowsDriverInjector {
             bail!("no INF files found under {}", driver_root.display());
         }
 
+        // DISM accepts repeated /Driver: arguments, so inject a batch per
+        // process instead of re-opening the mounted image once per INF.
+        // Chunking keeps the command line well below the platform limit.
+        const MAX_BATCH_CHARS: usize = 16_000;
+        let mut batches: Vec<Vec<&Path>> = Vec::new();
+        let mut current: Vec<&Path> = Vec::new();
+        let mut current_chars = 0usize;
+        for inf in &inf_files {
+            let chars = inf.as_os_str().to_string_lossy().len() + "/Driver:".len();
+            if !current.is_empty() && current_chars + chars > MAX_BATCH_CHARS {
+                batches.push(std::mem::take(&mut current));
+                current_chars = 0;
+            }
+            current.push(inf);
+            current_chars += chars;
+        }
+        if !current.is_empty() {
+            batches.push(current);
+        }
+
+        let image = format!("/Image:{}", mount_path.display());
         let mut count = 0usize;
-        for inf in inf_files {
-            let args = vec![
-                "/Image:".to_string() + &mount_path.display().to_string(),
-                "/Add-Driver".to_string(),
-                format!("/Driver:{}", inf.display()),
-            ];
-            run_dism(&self.dism, args)
-                .with_context(|| format!("failed to inject driver {}", inf.display()))?;
-            count += 1;
+        for batch in batches {
+            let mut args = vec![image.clone(), "/Add-Driver".to_string()];
+            args.extend(batch.iter().map(|inf| format!("/Driver:{}", inf.display())));
+            run_dism(&self.dism, args).with_context(|| {
+                format!(
+                    "failed to inject {} driver(s) starting with {}",
+                    batch.len(),
+                    batch[0].display()
+                )
+            })?;
+            count += batch.len();
         }
 
         Ok(count)

@@ -12,7 +12,10 @@ vi.mock("@/contexts/theme", () => ({ useTheme: () => ({ theme: "light", setTheme
 vi.mock("@/contexts/confirmDialog", () => ({ useConfirm: () => vi.fn() }));
 // Header reads the telemetry connection from MetricsProvider, which
 // main.jsx supplies around the whole app.
-vi.mock("@/contexts/useMetrics", () => ({ useMetrics: () => ({ isConnected: true, error: null }) }));
+vi.mock("@/contexts/useMetrics", () => ({
+  useMetrics: () => ({ isConnected: true, error: null }),
+  useMetricsStatus: () => ({ isConnected: true, error: null }),
+}));
 
 function Workspace({ path = "/clients" }) {
   return (
