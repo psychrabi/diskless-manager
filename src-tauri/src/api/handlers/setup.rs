@@ -240,6 +240,10 @@ async fn read_setup_status(state: &AppState) -> Result<SetupStatus, StatusCode> 
         ("http", settings.http.enabled),
         ("samba", settings.samba.enabled),
     ] {
+        if name == "dhcp" && !enabled {
+            checks.push((name, manager.dhcp.proxy_ready().await.unwrap_or(false)));
+            continue;
+        }
         let applied = service_config_snapshot(name).is_ok_and(|config| {
             rows.iter()
                 .find(|(key, _)| key == &format!("setup-service-{name}"))

@@ -172,6 +172,9 @@ impl AppState {
             ssh_executor: Arc::new(SshExecutor::new()),
             application,
         };
+        if let Err(error) = state.application.images.recover_image_storage().await {
+            warn!("Image storage recovery could not be checked: {error:#}");
+        }
         // A retained recovery record must survive an unavailable external
         // dependency (for example an offline Windows servicing worker). Keep
         // serving the management UI so an administrator can retry or discard

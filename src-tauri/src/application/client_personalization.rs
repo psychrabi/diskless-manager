@@ -210,6 +210,7 @@ pub async fn apply_to_clone(
     }
 
     let preparation = WindowsImagePreparationRequest {
+        updates: None,
         image_path: PathBuf::new(),
         driver_root: PathBuf::new(),
         mount_root: None,

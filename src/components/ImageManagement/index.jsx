@@ -1,4 +1,4 @@
-import { buttonVariants } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button-variants";
 import { Card as ShadcnCard, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
 import { Download, File, PlusCircle, Terminal, Wrench } from "lucide-react";
 import { useEffect, useState } from "react";

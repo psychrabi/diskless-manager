@@ -16,7 +16,7 @@ use crate::{
     types::{AuthError, Claims, UserResponse},
 };
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct CreateUserRequest {
     pub username: String,
     pub password: String,
@@ -29,7 +29,7 @@ pub struct UpdateUserRequest {
     pub role: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct UpdateUserPasswordRequest {
     pub password: String,
 }
@@ -224,7 +224,7 @@ pub async fn update_user(
 
     let now = Utc::now().to_rfc3339();
 
-    user::update(&state.db_pool, &user_id, &username, &role, &now)
+    let result = user::update(&state.db_pool, &user_id, &username, &role, &now)
         .await
         .map_err(|e| {
             (
@@ -234,6 +234,14 @@ pub async fn update_user(
                 }),
             )
         })?;
+    if result.rows_affected() == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "Account changed or removal would leave no administrator".into(),
+            }),
+        ));
+    }
 
     info!("user updated: {} (role: {})", username, role);
 
@@ -322,7 +330,7 @@ pub async fn delete_user(
         )
     })?;
 
-    user::delete(&state.db_pool, &user_id).await.map_err(|e| {
+    let result = user::delete(&state.db_pool, &user_id).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
@@ -330,6 +338,14 @@ pub async fn delete_user(
             }),
         )
     })?;
+    if result.rows_affected() == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "Account changed or removal would leave no administrator".into(),
+            }),
+        ));
+    }
 
     info!("user deleted: {}", user.username);
 

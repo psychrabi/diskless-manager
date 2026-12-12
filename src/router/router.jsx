@@ -3,34 +3,29 @@ import UserManagement from "@/components/UserManagement";
 import PublicRoute from "@/components/Authentication/PublicRoute";
 import PublicLayout from "@/components/layouts/PublicLayout";
 import RouteErrorBoundary from "@/components/RouteErrorBoundary";
-import { lazy } from "react";
 import { createBrowserRouter } from "react-router-dom";
 
-const Adminlayout = lazy(() => import("@/components/layouts/AdminLayout"));
-const ClientManagement = lazy(() => import("@/components/ClientManagement"));
-const PendingRecovery = lazy(() => import("@/components/PendingRecovery"));
-const ImageManagement = lazy(() => import("@/components/ImageManagement"));
-const NetworkDrivers = lazy(() => import("@/components/NetworkDrivers"));
-const InstallerMedia = lazy(() => import("@/components/InstallerMedia"));
-const ClientProvisioning = lazy(() => import("@/components/ClientProvisioning"));
-const Dashboard = lazy(() => import("@/components/Dashboard"));
-const Setup = lazy(() => import("@/components/Setup"));
-const SettingManagement = lazy(() => import("@/components/SettingsManagement"));
-const ServiceManagement = lazy(() => import("@/components/ServiceManagement"));
-const DisksManagement = lazy(() => import("@/components/DisksManagement"));
-const LicenseManagement = lazy(() => import("@/components/LicenseManagement"));
-const ApplicationSettings = lazy(() =>
-  import("@/components/ApplicationManagement")
-);
-const Logs = lazy(() => import("@/components/Logs"));
-const SshTester = lazy(() => import("@/components/SshTester/SshTester"));
-const Login = lazy(() => import("@/components/Authentication/Login"));
-const InitialSetup = lazy(() =>
-  import("@/components/Authentication/InitialSetup")
-);
-const ProtectedRoute = lazy(() =>
-  import("@/components/Authentication/ProtectedRoute")
-);
+import {
+  Adminlayout,
+  ClientManagement,
+  PendingRecovery,
+  ImageManagement,
+  NetworkDrivers,
+  InstallerMedia,
+  ClientProvisioning,
+  Dashboard,
+  Setup,
+  SettingManagement,
+  ServiceManagement,
+  DisksManagement,
+  LicenseManagement,
+  ApplicationSettings,
+  Logs,
+  SshTester,
+  Login,
+  InitialSetup,
+  ProtectedRoute,
+} from "./pages";
 
 export const router = createBrowserRouter([
   {

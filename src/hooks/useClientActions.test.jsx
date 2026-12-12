@@ -200,12 +200,12 @@ it("does not delete a client when the confirmation is declined", async () => {
   expect(closeContextMenu).toHaveBeenCalled();
 });
 
-it("asks for a release snapshot name when saving direct master changes", async () => {
+it.each([{ direct_master: true }, { isolated: true }])("asks for a release name for snapshot-based Super saves (%o)", async (sessionType) => {
   const { result } = renderHook(() => useClientActions());
   mocks.confirm.mockResolvedValue(" driver-update ");
   await act(() => result.current.saveSuper(
     { id: "client-1", name: "PC001", status: "Offline" },
-    { session: { state: "active", direct_master: true } },
+    { session: { state: "active", ...sessionType } },
   ));
   expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
     showInput: true,

@@ -221,6 +221,7 @@ fn skip(dataset: &str, reason: &str) -> DormantSkip {
     }
 }
 
+#[derive(Clone)]
 pub struct DormantCleanupService {
     pool: sqlx::SqlitePool,
     settings: Arc<RwLock<Settings>>,
@@ -265,42 +266,47 @@ impl DormantCleanupService {
         let (candidates, mut skipped) =
             classify(&entries, &clients, &spares, config.min_age_hours, now);
 
-        let mut confirmed = Vec::new();
-        // Ownership was just loaded for `classify`; reusing it here avoids a
-        // second round of per-candidate database queries. This plan is
-        // read-only - `run` re-verifies against live state before destroying.
-        let owners: HashSet<String> = clients
-            .iter()
-            .map(|name| name.trim().to_uppercase())
-            .collect();
-        for candidate in candidates {
-            let reason = if owners.contains(&candidate.client_name.trim().to_uppercase()) {
-                Some("a client with this name still exists".to_string())
-            } else if spares.contains(&candidate.dataset) {
-                Some("a prewarmed spare still owns it".to_string())
-            } else {
-                match self.export_skip_reason(
-                    &candidate.dataset,
-                    &candidate.client_name,
-                    &target_prefix,
-                ) {
-                    Ok(reason) => reason,
-                    Err(error) => Some(format!("ownership could not be verified: {error:#}")),
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut confirmed = Vec::new();
+            // Ownership was just loaded for `classify`; reusing it here avoids a
+            // second round of per-candidate database queries. This plan is
+            // read-only - `run` re-verifies against live state before destroying.
+            let owners: HashSet<String> = clients
+                .iter()
+                .map(|name| name.trim().to_uppercase())
+                .collect();
+            for candidate in candidates {
+                let reason = if owners.contains(&candidate.client_name.trim().to_uppercase()) {
+                    Some("a client with this name still exists".to_string())
+                } else if spares.contains(&candidate.dataset) {
+                    Some("a prewarmed spare still owns it".to_string())
+                } else {
+                    match service.export_skip_reason(
+                        &candidate.dataset,
+                        &candidate.client_name,
+                        &target_prefix,
+                    ) {
+                        Ok(reason) => reason,
+                        Err(error) => Some(format!("ownership could not be verified: {error:#}")),
+                    }
+                };
+                match reason {
+                    Some(reason) => skipped.push(skip(&candidate.dataset, &reason)),
+                    None => confirmed.push(candidate),
                 }
-            };
-            match reason {
-                Some(reason) => skipped.push(skip(&candidate.dataset, &reason)),
-                None => confirmed.push(candidate),
             }
-        }
 
-        Ok(DormantPlan {
-            enabled: config.enabled,
-            dry_run: config.dry_run,
-            min_age_hours: config.min_age_hours,
-            candidates: confirmed,
-            skipped,
+            DormantPlan {
+                enabled: config.enabled,
+                dry_run: config.dry_run,
+                min_age_hours: config.min_age_hours,
+                candidates: confirmed,
+                skipped,
+            }
         })
+        .await
+        .context("dormant cleanup planning worker failed")
     }
 
     /// Execute the current plan.
@@ -338,12 +344,29 @@ impl DormantCleanupService {
         }
 
         let target_prefix = self.settings.read().await.iscsi.target_prefix.clone();
+        // Keep the live checks, destruction and audit together even if HTTP times out.
+        let service = self.clone();
+        let actor = actor.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(service.execute_plan(&actor, plan, &target_prefix))
+        })
+        .await
+        .context("dormant cleanup worker failed")?
+    }
+
+    async fn execute_plan(
+        &self,
+        actor: &str,
+        plan: DormantPlan,
+        target_prefix: &str,
+    ) -> Result<DormantRun, DormantCleanupError> {
         let mut deleted = 0;
         let mut failures = Vec::new();
 
         for candidate in &plan.candidates {
             match self
-                .live_skip_reason(&candidate.dataset, &candidate.client_name, &target_prefix)
+                .live_skip_reason(&candidate.dataset, &candidate.client_name, target_prefix)
                 .await
             {
                 Ok(None) => {}
@@ -380,9 +403,15 @@ impl DormantCleanupService {
                 }
                 Err(error) => {
                     let message = format!("{error:#}");
-                    let _ = self
+                    if let Err(audit) = self
                         .record(actor, "failed", candidate, None, Some(&message))
-                        .await;
+                        .await
+                    {
+                        failures.push(format!(
+                            "{}: failed to record cleanup failure: {audit:#}",
+                            candidate.dataset
+                        ));
+                    }
                     failures.push(format!("{}: {message}", candidate.dataset));
                 }
             }
@@ -577,12 +606,14 @@ mod tests {
 
     #[derive(Default)]
     struct FakeBackend {
+        request_thread: Option<std::thread::ThreadId>,
         destroyed: Mutex<Vec<String>>,
         mounted: bool,
     }
 
     impl ImageBackend for FakeBackend {
         fn validate_unmounted(&self, _name: &str) -> Result<()> {
+            assert_ne!(self.request_thread, Some(std::thread::current().id()));
             anyhow::ensure!(!self.mounted, "volume is mounted");
             Ok(())
         }
@@ -593,6 +624,7 @@ mod tests {
             Ok(())
         }
         fn destroy(&self, name: &str) -> Result<()> {
+            assert_ne!(self.request_thread, Some(std::thread::current().id()));
             self.destroyed.lock().unwrap().push(name.to_string());
             Ok(())
         }
@@ -826,7 +858,10 @@ mod tests {
         let mut settings = Settings::default();
         settings.storage.dormant_cleanup.enabled = true;
         settings.storage.dormant_cleanup.dry_run = false;
-        let backend = Arc::new(FakeBackend::default());
+        let backend = Arc::new(FakeBackend {
+            request_thread: Some(std::thread::current().id()),
+            ..Default::default()
+        });
         let service = service(
             pool.clone(),
             settings,

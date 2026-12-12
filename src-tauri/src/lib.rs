@@ -18,6 +18,7 @@ pub use commands::system::authorize_from_terminal;
 pub mod core;
 pub mod platform;
 mod services;
+pub use services::proxy_dhcp;
 pub mod ssh_executor;
 pub mod state;
 pub mod utils;

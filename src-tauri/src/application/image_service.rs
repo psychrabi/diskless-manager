@@ -248,7 +248,9 @@ impl ImageService {
         let id = id.to_owned();
         self.run_blocking(move |service| {
             Box::pin(async move {
+                let _guard = service.lock_master_mutations().await;
                 let mut image = service.get(&id).await?;
+                let expected = image.updated_at;
                 anyhow::ensure!(
                     image.status == "draft",
                     "only a draft image can be published"
@@ -256,7 +258,7 @@ impl ImageService {
                 image.status = "ready".into();
                 image.description = Some(description);
                 image.updated_at = Utc::now();
-                service.repository.update(&image).await?;
+                service.repository.update(&image, expected).await?;
                 Ok(image)
             })
         })
@@ -266,7 +268,9 @@ impl ImageService {
     /// Keep a failed image build visible and removable instead of hiding its
     /// partially written ZVOL as an unreachable draft.
     pub async fn fail_draft(&self, id: &str) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         let mut image = self.get(id).await?;
+        let expected = image.updated_at;
         anyhow::ensure!(
             image.status == "draft",
             "only a draft image can be marked failed"
@@ -275,7 +279,7 @@ impl ImageService {
         image.description =
             Some("Linux image build failed; delete and recreate it to retry.".into());
         image.updated_at = Utc::now();
-        self.repository.update(&image).await?;
+        self.repository.update(&image, expected).await?;
         Ok(image)
     }
 
@@ -354,6 +358,7 @@ impl ImageService {
     }
 
     async fn create_blocking(&self, request: CreateImageRequest, status: &str) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         validate_create_request(&request)?;
 
         let os_type = request.os_type.parse::<OsType>()?;
@@ -377,9 +382,9 @@ impl ImageService {
             .context("failed to create ZFS image volume")?;
 
         if let Err(error) = self.backend.set_os_type(&zfs_name, &request.os_type) {
-            let _ = self.backend.destroy(&zfs_name);
-
-            return Err(error).context("failed to set image OS type");
+            return Err(
+                self.cleanup_volume(&zfs_name, error.context("failed to set image OS type"))
+            );
         }
 
         let now = Utc::now();
@@ -417,21 +422,92 @@ impl ImageService {
         };
 
         if let Err(error) = self.repository.insert(&image).await {
-            let _ = self.backend.destroy(&zfs_name);
-
-            return Err(error).context("failed to persist image metadata");
+            return Err(
+                self.cleanup_volume(&zfs_name, error.context("failed to persist image metadata"))
+            );
         }
 
         Ok(image)
     }
 
+    fn cleanup_volume(&self, dataset: &str, error: anyhow::Error) -> anyhow::Error {
+        match self.backend.destroy(dataset) {
+            Ok(()) => error,
+            Err(cleanup) => {
+                tracing::error!(dataset, %cleanup, "Image volume cleanup failed, manual recovery required");
+                error.context(format!("failed to remove {dataset}: {cleanup:#}"))
+            }
+        }
+    }
+
     pub async fn rename(&self, id: &str, new_name: &str) -> Result<Image> {
-        let id = id.to_owned();
-        let new_name = new_name.to_owned();
-        self.run_blocking(move |service| {
-            Box::pin(async move { service.rename_blocking(&id, &new_name).await })
-        })
+        self.update(
+            id,
+            UpdateImageRequest {
+                name: Some(new_name.into()),
+                os_type: None,
+                description: None,
+                status: None,
+            },
+        )
         .await
+    }
+
+    pub(crate) async fn recover_image_storage(&self) -> Result<()> {
+        self.run_blocking(|service| Box::pin(async move {
+            let _guard = service.lock_master_mutations().await;
+            for record in service.repository.image_storage_recovery().await? {
+                if let Err(error) = service.recover_image_storage_record(&record).await {
+                    tracing::error!(dataset = %record.dataset, %error, "Image storage recovery is pending");
+                }
+            }
+            Ok(())
+        })).await
+    }
+
+    async fn recover_image_storage_record(
+        &self,
+        record: &crate::persistence::repositories::image::ImageStorageRecovery,
+    ) -> Result<()> {
+        let image = self.repository.get(&record.image_id).await?;
+        let current = image.as_ref().map(|image| image.name.as_str());
+        let destination_exists = self.backend.exists(&record.dataset)?;
+        if current == Some(record.dataset.as_str()) && destination_exists {
+            return self
+                .repository
+                .clear_storage_recovery(&record.dataset)
+                .await;
+        }
+        if let Some(old) = &record.old_dataset {
+            anyhow::ensure!(current == Some(old), "image metadata changed during rename");
+            let original_exists = self.backend.exists(old)?;
+            anyhow::ensure!(
+                original_exists != destination_exists,
+                "rename has an ambiguous dataset state"
+            );
+            if destination_exists {
+                self.backend.validate_unmounted(&record.dataset)?;
+                self.backend.rename(&record.dataset, old)?;
+            }
+            if let Some(os_type) = &record.old_os {
+                self.backend.set_os_type(old, os_type)?;
+            }
+        } else if destination_exists {
+            anyhow::ensure!(
+                self.repository.get(&record.dataset).await?.is_none(),
+                "unpublished import destination is now registered"
+            );
+            anyhow::ensure!(
+                self.backend
+                    .owns_pending_import(&record.dataset, &record.image_id)?,
+                "unpublished import volume lacks matching ownership; retained for inspection"
+            );
+            self.backend.validate_unmounted(&record.dataset)?;
+            self.backend.destroy(&record.dataset)?;
+        }
+        self.repository
+            .clear_storage_recovery(&record.dataset)
+            .await
     }
 
     async fn ensure_not_super_master(&self, id: &str) -> Result<()> {
@@ -440,43 +516,6 @@ impl ImageService {
             "Master image is reserved for Super Client"
         );
         Ok(())
-    }
-
-    async fn rename_blocking(&self, id: &str, new_name: &str) -> Result<Image> {
-        let _guard = self.lock_master_mutations().await;
-        validate_zfs_name(new_name)?;
-
-        let mut image = self.get(id).await?;
-        ensure_public_image(&image)?;
-        self.ensure_not_super_master(&image.id).await?;
-
-        if image.parent_id.is_some() {
-            bail!("snapshots cannot be renamed as images");
-        }
-
-        let parent = parent_dataset(&image.name)?;
-
-        let new_full_name = format!("{}/{}", parent, new_name);
-
-        if self.backend.exists(&new_full_name)? {
-            bail!("image '{}' already exists", new_full_name);
-        }
-
-        let old_name = image.name.clone();
-
-        if self.backend.exists(&old_name)? {
-            self.backend.rename(&old_name, &new_full_name)?;
-        }
-
-        image.name = new_full_name.clone();
-
-        image.path = PathBuf::from(format!("/dev/zvol/{}", new_full_name));
-
-        image.updated_at = Utc::now();
-
-        self.repository.update(&image).await?;
-
-        Ok(image)
     }
 
     pub async fn update(&self, id: &str, request: UpdateImageRequest) -> Result<Image> {
@@ -488,8 +527,11 @@ impl ImageService {
     }
 
     async fn update_blocking(&self, id: &str, request: UpdateImageRequest) -> Result<Image> {
-        let mut image = self.get(id).await?;
-        ensure_public_image(&image)?;
+        let os = request
+            .os_type
+            .as_deref()
+            .map(str::parse::<OsType>)
+            .transpose()?;
         anyhow::ensure!(
             !request
                 .status
@@ -497,33 +539,99 @@ impl ImageService {
                 .is_some_and(|status| matches!(status, "draft" | "verifying")),
             "private image statuses are managed by installation sessions"
         );
-
+        let _guard = self.lock_master_mutations().await;
+        let original = self.get(id).await?;
+        let expected = original.updated_at;
+        anyhow::ensure!(
+            !self
+                .repository
+                .image_storage_recovery()
+                .await?
+                .iter()
+                .any(|row| row.image_id == original.id),
+            "image storage recovery is pending"
+        );
+        ensure_public_image(&original)?;
+        let mut image = original.clone();
         if let Some(name) = request.name {
-            // Already on a blocking-pool thread: call the inner job directly
-            // instead of nesting another spawn_blocking.
-            image = self.rename_blocking(&image.id, &name).await?;
+            validate_zfs_name(&name)?;
+            self.ensure_not_super_master(&image.id).await?;
+            anyhow::ensure!(
+                image.parent_id.is_none(),
+                "snapshots cannot be renamed as images"
+            );
+            image.name = format!("{}/{}", parent_dataset(&original.name)?, name);
+            image.path = PathBuf::from(format!("/dev/zvol/{}", image.name));
+            anyhow::ensure!(
+                self.backend.exists(&original.name)?,
+                "source image storage is missing"
+            );
+            anyhow::ensure!(
+                !self.backend.exists(&image.name)?,
+                "image '{}' already exists",
+                image.name
+            );
+            self.backend.validate_unmounted(&original.name)?;
+            self.repository
+                .reserve_rename(&original, &image.name, os.is_some())
+                .await?;
+            self.backend.rename(&original.name, &image.name)?;
         }
-
-        if let Some(os_type) = request.os_type {
-            let parsed = os_type.parse::<OsType>()?;
-
-            self.backend.set_os_type(&image.name, &os_type)?;
-
-            image.os_type = parsed;
+        let restore_os = os.is_some();
+        let result = async {
+            if let Some(os) = os {
+                self.backend.set_os_type(&image.name, os.as_str())?;
+                image.os_type = os;
+            }
+            if let Some(description) = request.description {
+                image.description = Some(description);
+            }
+            if let Some(status) = request.status {
+                image.status = status;
+            }
+            image.updated_at = Utc::now();
+            self.repository.update(&image, expected).await
         }
-
-        if let Some(description) = request.description {
-            image.description = Some(description);
+        .await;
+        if let Err(mut error) = result {
+            let mut recovered = true;
+            // Undo storage changes in reverse order, attempting both even if one fails.
+            if restore_os {
+                if let Err(rollback) = self
+                    .backend
+                    .set_os_type(&image.name, original.os_type.as_str())
+                {
+                    recovered = false;
+                    tracing::error!(dataset=%image.name, %rollback, "Image OS rollback failed");
+                    error = error.context(format!(
+                        "failed to restore OS property on {}: {rollback:#}",
+                        image.name
+                    ));
+                }
+            }
+            if image.name != original.name {
+                if let Err(rollback) = self.backend.rename(&image.name, &original.name) {
+                    recovered = false;
+                    tracing::error!(dataset=%image.name, original=%original.name, %rollback, "Image rename rollback failed");
+                    error = error.context(format!(
+                        "failed to rename {} back to {}: {rollback:#}",
+                        image.name, original.name
+                    ));
+                }
+                if recovered {
+                    if let Err(cleanup) = self.repository.clear_storage_recovery(&image.name).await
+                    {
+                        error = error.context(format!(
+                            "could not clear completed rename recovery: {cleanup:#}"
+                        ));
+                    }
+                }
+            }
+            return Err(error);
         }
-
-        if let Some(status) = request.status {
-            image.status = status;
+        if image.name != original.name {
+            self.repository.clear_storage_recovery(&image.name).await?;
         }
-
-        image.updated_at = Utc::now();
-
-        self.repository.update(&image).await?;
-
         Ok(image)
     }
 
@@ -603,6 +711,7 @@ impl ImageService {
         status: &str,
         allow_draft_source: bool,
     ) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         if !matches!(kind, ImageKind::Master | ImageKind::Clone) {
             bail!("snapshot derivatives must be a master or clone");
         }
@@ -738,15 +847,10 @@ impl ImageService {
         };
 
         if let Err(error) = self.repository.insert(&image).await {
-            if let Err(cleanup_error) = self.backend.destroy(&destination) {
-                log::error!(
-                    "Failed to remove image dataset '{}' after metadata insertion failed: {}",
-                    destination,
-                    cleanup_error
-                );
-            }
-
-            return Err(error).context("failed to persist image from snapshot");
+            return Err(self.cleanup_volume(
+                &destination,
+                error.context("failed to persist image from snapshot"),
+            ));
         }
 
         Ok(image)
@@ -754,7 +858,9 @@ impl ImageService {
 
     /// Publish a completed servicing clone without ZFS promotion, preserving source snapshots.
     pub async fn publish_serviced_clone(&self, id: &str) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         let mut image = self.get(id).await?;
+        let expected = image.updated_at;
         ensure_public_image(&image)?;
         if image.kind != ImageKind::Clone
             || image.status != "preparing"
@@ -767,7 +873,7 @@ impl ImageService {
         image.source_snapshot = None;
         image.status = "ready".into();
         image.updated_at = Utc::now();
-        self.repository.update(&image).await?;
+        self.repository.update(&image, expected).await?;
         Ok(image)
     }
 
@@ -930,6 +1036,7 @@ impl ImageService {
     }
 
     async fn import_blocking(&self, request: ImportImageRequest) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         use crate::infrastructure::image::{ImageConversionBackend, QemuImgBackend};
 
         validate_zfs_name(&request.name)?;
@@ -940,7 +1047,7 @@ impl ImageService {
             bail!("source image '{}' does not exist", request.source_path);
         }
 
-        let os_type = request.os_type.parse::<OsType>()?;
+        request.os_type.parse::<OsType>()?;
 
         let converter = QemuImgBackend::new();
 
@@ -960,21 +1067,53 @@ impl ImageService {
             bail!("source image has zero virtual size");
         }
 
-        import_source(
-            self.backend.as_ref(),
-            source,
-            source_info.format,
-            &destination,
-            size_bytes,
-        )
-        .context("failed to import source image")?;
+        let image_id = Uuid::new_v4().to_string();
+        self.repository
+            .reserve_image_volume(&destination, &image_id)
+            .await?;
+        let result = self
+            .import_volume(
+                &request,
+                source,
+                source_info.format,
+                &destination,
+                size_bytes,
+                image_id,
+            )
+            .await;
+        if result.is_ok() || matches!(self.backend.exists(&destination), Ok(false)) {
+            self.repository.clear_storage_recovery(&destination).await?;
+        } else {
+            tracing::error!(dataset = %destination, "Image import needs storage recovery; inspect retained volume before removing it");
+        }
+        result
+    }
 
-        self.backend.set_os_type(&destination, &request.os_type)?;
+    async fn import_volume(
+        &self,
+        request: &ImportImageRequest,
+        source: &Path,
+        source_format: ImageFormat,
+        destination: &str,
+        size_bytes: u64,
+        image_id: String,
+    ) -> Result<Image> {
+        let os_type = request.os_type.parse::<OsType>()?;
+        self.backend
+            .import_recoverable(source, source_format, destination, size_bytes, &image_id)
+            .context("failed to import source image")?;
+
+        if let Err(error) = self.backend.set_os_type(destination, &request.os_type) {
+            return Err(self.cleanup_volume(
+                destination,
+                error.context("failed to set imported image OS type"),
+            ));
+        }
 
         let image = Image {
-            id: Uuid::new_v4().to_string(),
+            id: image_id,
 
-            name: destination.clone(),
+            name: destination.to_owned(),
 
             kind: ImageKind::Master,
 
@@ -988,7 +1127,7 @@ impl ImageService {
 
             status: "ready".to_string(),
 
-            description: request.description,
+            description: request.description.clone(),
 
             parent_id: None,
 
@@ -1004,9 +1143,10 @@ impl ImageService {
         };
 
         if let Err(error) = self.repository.insert(&image).await {
-            let _ = self.backend.destroy(&destination);
-
-            return Err(error).context("failed to persist imported image");
+            return Err(self.cleanup_volume(
+                destination,
+                error.context("failed to persist imported image"),
+            ));
         }
 
         Ok(image)
@@ -1027,6 +1167,7 @@ impl ImageService {
         }
 
         let mut image = self.get(id).await?;
+        let expected = image.updated_at;
         self.ensure_not_super_master(&image.id).await?;
         ensure_public_image(&image)?;
 
@@ -1048,7 +1189,7 @@ impl ImageService {
 
         image.updated_at = Utc::now();
 
-        self.repository.update(&image).await?;
+        self.repository.update(&image, expected).await?;
 
         Ok(image)
     }
@@ -1523,7 +1664,12 @@ impl ImageService {
         {
             Ok(image) => Ok(image),
             Err(error) => {
-                let _ = self.backend.destroy_snapshot(&source.name, snapshot_name);
+                if let Err(cleanup) = self.backend.destroy_snapshot(&source.name, snapshot_name) {
+                    return Err(error).context(format!(
+                        "failed to remove unrecorded snapshot {}@{}: {cleanup:#}",
+                        source.name, snapshot_name
+                    ));
+                }
                 Err(error).context("failed to persist snapshot metadata")
             }
         }
@@ -1595,6 +1741,87 @@ impl ImageService {
 
     pub(crate) fn rollback_super_checkpoint(&self, dataset: &str, name: &str) -> Result<()> {
         self.backend.rollback_latest_snapshot(dataset, name)
+    }
+
+    pub(crate) fn verify_super_working_volume(&self, working: &str, origin: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.backend.clone_origin(working)?.as_deref() == Some(origin),
+            "Super working volume has an unexpected origin"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn prepare_super_working_volume(
+        &self,
+        master: &str,
+        base: &str,
+        working: &str,
+    ) -> Result<()> {
+        if !self.has_super_checkpoint(master, base)? {
+            self.backend.validate_unmounted(master)?;
+            self.backend.create_snapshot(master, base)?;
+        }
+        let origin = format!("{master}@{base}");
+        if !self.backend.exists(working)? {
+            self.backend.clone_image(&origin, working)?;
+        }
+        self.verify_super_working_volume(working, &origin)?;
+        self.backend.settle_device_changes()
+    }
+
+    pub(crate) fn remove_super_working_volume(
+        &self,
+        working: &str,
+        origin: &str,
+        release: Option<&str>,
+    ) -> Result<()> {
+        if self.backend.exists(working)? {
+            self.verify_super_working_volume(working, origin)?;
+            self.backend.validate_unmounted(working)?;
+            if let Some(name) = release {
+                self.remove_super_checkpoint(working, name)?;
+            }
+            self.backend.destroy(working)?;
+        }
+        Ok(())
+    }
+
+    /// Publish only the session's delta. Prior release snapshots and their
+    /// dependent client clones keep their original names and identities.
+    pub(crate) async fn publish_super_working_volume(
+        &self,
+        image: &Image,
+        base: &str,
+        working: &str,
+        name: &str,
+    ) -> Result<()> {
+        let origin = format!("{}@{base}", image.name);
+        let release = format!("{}@{name}", image.name);
+        if !self.backend.exists(&release)? {
+            self.backend.validate_unmounted(&image.name)?;
+            self.verify_super_working_volume(working, &origin)?;
+            self.backend.validate_unmounted(working)?;
+            if !self.has_super_checkpoint(working, name)? {
+                self.backend.create_snapshot(working, name)?;
+            }
+            self.backend
+                .receive_clone_release(&origin, &format!("{working}@{name}"), &release)?;
+            self.backend.settle_device_changes()?;
+            anyhow::ensure!(
+                self.backend.exists(&release)?,
+                "published release snapshot is missing"
+            );
+        }
+        if !self
+            .snapshots(&image.id)
+            .await?
+            .iter()
+            .any(|snapshot| snapshot.name == name)
+        {
+            self.record_snapshot(image, name, false).await?;
+        }
+        self.remove_super_working_volume(working, &origin, Some(name))?;
+        self.remove_super_checkpoint(&image.name, base)
     }
 
     /// Publish an in-place Super save as a new release snapshot.
@@ -1795,6 +2022,7 @@ impl ImageService {
     }
 
     pub async fn set_default(&self, id_or_name: &str) -> Result<Image> {
+        let _guard = self.lock_master_mutations().await;
         let image = self.get(id_or_name).await?;
         ensure_public_image(&image)?;
 
@@ -1857,7 +2085,23 @@ impl ImageService {
         let mut imported_masters = 0;
         let mut imported_snapshots = 0;
 
+        let pending = self.repository.image_storage_recovery().await?;
         for volume in &volumes {
+            // Writable Super volumes belong to their session journal.
+            if volume
+                .name
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with("super-work-"))
+            {
+                continue;
+            }
+            if pending.iter().any(|row| {
+                row.dataset == volume.name
+                    || row.old_dataset.as_deref() == Some(volume.name.as_str())
+            }) {
+                continue;
+            }
             let is_volume = volume.dataset_type == "volume";
 
             // Only consider ZVOLs under the image parent (e.g. "pool/image-disk/..").
@@ -2067,20 +2311,6 @@ fn parent_dataset(zfs_name: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("invalid ZFS image name '{}'", zfs_name))
 }
 
-fn import_source(
-    backend: &dyn ImageBackend,
-    source: &Path,
-    format: ImageFormat,
-    destination: &str,
-    size_bytes: u64,
-) -> Result<()> {
-    if format == ImageFormat::Raw {
-        backend.import_raw(source, destination, size_bytes)
-    } else {
-        backend.import_converted(source, destination, size_bytes)
-    }
-}
-
 #[cfg(test)]
 mod storage_presence_tests {
     use super::*;
@@ -2101,6 +2331,10 @@ mod storage_presence_tests {
         allow_destroy: bool,
     }
     impl ImageBackend for FakeStorage {
+        fn validate_unmounted(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+
         fn clone_origin(&self, _: &str) -> Result<Option<String>> {
             Ok((!self.promoted.load(std::sync::atomic::Ordering::SeqCst))
                 .then(|| "pool/origin@snapshot".to_owned()))
@@ -2110,6 +2344,10 @@ mod storage_presence_tests {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
+        fn owns_pending_import(&self, _: &str, image_id: &str) -> Result<bool> {
+            Ok(image_id == "owned-test-import")
+        }
+
         fn exists(&self, name: &str) -> Result<bool> {
             if self.fail {
                 bail!("storage query failed");
@@ -2130,8 +2368,9 @@ mod storage_presence_tests {
             self.log.lock().unwrap().push(format!("create:{name}"));
             Ok(())
         }
-        fn rename(&self, _: &str, _: &str) -> Result<()> {
-            unreachable!()
+        fn rename(&self, from: &str, to: &str) -> Result<()> {
+            self.log.lock().unwrap().push(format!("rename:{from}:{to}"));
+            Ok(())
         }
         fn clone_image(&self, source: &str, destination: &str) -> Result<()> {
             self.log
@@ -2268,6 +2507,196 @@ mod storage_presence_tests {
             is_default: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_missing_storage_and_invalid_os_before_rename() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = service_with_log(&["pool/base"], log.clone()).await;
+        for name in ["pool/base", "pool/missing"] {
+            service
+                .repository
+                .insert(&image(name, name, None))
+                .await
+                .unwrap();
+        }
+        let request = UpdateImageRequest {
+            name: Some("new".into()),
+            os_type: Some("invalid".into()),
+            description: None,
+            status: None,
+        };
+        assert!(service.update("pool/base", request).await.is_err());
+        assert!(log.lock().unwrap().is_empty());
+        assert!(service.rename("pool/missing", "other").await.is_err());
+        assert_eq!(
+            service.get("pool/missing").await.unwrap().name,
+            "pool/missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_and_default_selection_preserve_each_other() {
+        let service = service(&["pool/base"], false).await;
+        service
+            .repository
+            .insert(&image("id", "pool/base", None))
+            .await
+            .unwrap();
+        let request = UpdateImageRequest {
+            name: None,
+            os_type: None,
+            description: Some("edited".into()),
+            status: None,
+        };
+        let (edit, selection) =
+            tokio::join!(service.update("id", request), service.set_default("id"));
+        edit.unwrap();
+        selection.unwrap();
+        let saved = service.get("id").await.unwrap();
+        assert!(saved.is_default);
+        assert_eq!(saved.description.as_deref(), Some("edited"));
+    }
+
+    #[tokio::test]
+    async fn edit_restores_dataset_on_database_failure() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = service_with_log(&["pool/base"], log.clone()).await;
+        service
+            .repository
+            .insert(&image("id", "pool/base", None))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER reject_edit BEFORE UPDATE ON images BEGIN SELECT RAISE(ABORT,'write failed'); END")
+            .execute(service.repository.test_pool()).await.unwrap();
+        assert!(service.rename("id", "new").await.is_err());
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["rename:pool/base:pool/new", "rename:pool/new:pool/base"]
+        );
+        assert_eq!(service.get("id").await.unwrap().name, "pool/base");
+    }
+
+    #[tokio::test]
+    async fn rename_refuses_an_image_with_a_saved_client_assignment() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = service_with_log(&["pool/base"], log.clone()).await;
+        service
+            .repository
+            .insert(&image("base", "pool/base", None))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO clients(id,name,mac,ip,master,snapshot,created_at,updated_at) VALUES ('pc','pc','02:00:00:00:00:01','192.0.2.2','pool/base','pool/base@v1','','')")
+            .execute(service.repository.test_pool()).await.unwrap();
+        assert!(service.rename("base", "new").await.is_err());
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(service.get("base").await.unwrap().name, "pool/base");
+    }
+
+    #[tokio::test]
+    async fn interrupted_rename_restores_the_dataset_from_the_saved_intent() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = service_with_log(&["pool/new"], log.clone()).await;
+        let image = image("base", "pool/base", None);
+        service.repository.insert(&image).await.unwrap();
+        service
+            .repository
+            .reserve_rename(&image, "pool/new", false)
+            .await
+            .unwrap();
+        service.recover_image_storage().await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["rename:pool/new:pool/base"]);
+        assert!(service
+            .repository
+            .image_storage_recovery()
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupted_import_retains_the_unpublished_volume_and_intent() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = service_with_log(&["pool/import"], log.clone()).await;
+        service
+            .repository
+            .reserve_image_volume("pool/import", "intended")
+            .await
+            .unwrap();
+        service.recover_image_storage().await.unwrap();
+        assert_eq!(
+            service.repository.image_storage_recovery().await.unwrap()[0].dataset,
+            "pool/import"
+        );
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupted_import_removes_a_volume_with_matching_ownership() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = service_with_log(&["pool/import"], log.clone()).await;
+        service
+            .repository
+            .reserve_image_volume("pool/import", "owned-test-import")
+            .await
+            .unwrap();
+        service.recover_image_storage().await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["destroy:pool/import"]);
+        assert!(service
+            .repository
+            .image_storage_recovery()
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_image_metadata_write_is_rejected() {
+        let service = service(&["pool/base"], false).await;
+        let stale = image("base", "pool/base", None);
+        service.repository.insert(&stale).await.unwrap();
+        service
+            .update(
+                "base",
+                UpdateImageRequest {
+                    name: None,
+                    os_type: None,
+                    description: Some("new description".into()),
+                    status: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(service
+            .repository
+            .update(&stale, stale.updated_at)
+            .await
+            .is_err());
+        assert_eq!(
+            service.get("base").await.unwrap().description.as_deref(),
+            Some("new description")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_reports_orphan_when_cleanup_fails() {
+        let service = service(&[], false).await;
+        sqlx::query("CREATE TRIGGER reject_create BEFORE INSERT ON images BEGIN SELECT RAISE(ABORT,'write failed'); END")
+            .execute(service.repository.test_pool()).await.unwrap();
+        let err = service
+            .create(CreateImageRequest {
+                name: "base".into(),
+                os_type: "linux".into(),
+                size_gb: 1,
+                format: None,
+                description: None,
+            })
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        for part in ["write failed", "pool/images/base", "unexpected destroy"] {
+            assert!(message.contains(part), "{message}");
         }
     }
 
@@ -2447,22 +2876,24 @@ mod storage_presence_tests {
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
 
-        import_source(
-            &backend,
-            Path::new("/images/source.raw"),
-            ImageFormat::Raw,
-            "pool/image-disk/test",
-            1024,
-        )
-        .unwrap();
-        import_source(
-            &backend,
-            Path::new("/images/source.qcow2"),
-            ImageFormat::Qcow2,
-            "pool/image-disk/test-2",
-            2048,
-        )
-        .unwrap();
+        backend
+            .import_recoverable(
+                Path::new("/images/source.raw"),
+                ImageFormat::Raw,
+                "pool/image-disk/test",
+                1024,
+                "test-import",
+            )
+            .unwrap();
+        backend
+            .import_recoverable(
+                Path::new("/images/source.qcow2"),
+                ImageFormat::Qcow2,
+                "pool/image-disk/test-2",
+                2048,
+                "test-import",
+            )
+            .unwrap();
 
         assert_eq!(
             *imports.lock().unwrap(),
@@ -2956,8 +3387,10 @@ mod storage_presence_tests {
             .unwrap_err()
             .to_string()
             .contains("default"));
-        master.is_default = false;
-        service.repository.update(&master).await.unwrap();
+        sqlx::query("UPDATE images SET is_default = 0 WHERE id = 'master'")
+            .execute(service.repository.test_pool())
+            .await
+            .unwrap();
         service
             .repository
             .insert(&image("snap", "gone", Some("master")))

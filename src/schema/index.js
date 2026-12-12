@@ -17,6 +17,8 @@ const httpUrl = (message) =>
 
 // Mirrors the server-side LiveBootEntry validation.
 export const liveBootEntrySchema = z.object({
+  architecture: z.enum(["any", "x86_64", "arm64"]).default("any"),
+  shim: z.union([z.literal(""), httpUrl("Use an HTTP or HTTPS shim URL")]).default(""),
   label: z.string().trim().min(1, "Label is required").max(64, "Label is too long"),
   kernel: httpUrl("Kernel must be an http(s) URL"),
   initrd: z
@@ -26,6 +28,9 @@ export const liveBootEntrySchema = z.object({
       "Initrd must be empty or an http(s) URL"
     ),
   cmdline: z.string().refine((value) => !value.includes("\n"), "Command line must be one line"),
+}).refine((entry) => !entry.shim || entry.architecture !== "any", {
+  message: "Select the architecture that matches this shim",
+  path: ["shim"],
 });
 
 export const liveBootSchema = z.object({

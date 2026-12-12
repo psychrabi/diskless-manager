@@ -359,6 +359,16 @@ impl SuperSession {
             .then_some((dataset, snapshot))
     }
 
+    pub(crate) fn isolated_base(&self) -> Option<(&str, &str)> {
+        let (dataset, snapshot) = self.working_origin_snapshot.as_deref()?.rsplit_once('@')?;
+        (snapshot == format!("super-base-{}", self.id.replace('-', "")))
+            .then_some((dataset, snapshot))
+    }
+
+    pub(crate) fn publication_base(&self) -> Option<(&str, &str)> {
+        self.isolated_base().or_else(|| self.master_checkpoint())
+    }
+
     pub(crate) fn boot_dataset(&self) -> &str {
         self.master_checkpoint()
             .map_or(self.working_clone.as_str(), |(dataset, _)| dataset)
@@ -442,12 +452,12 @@ impl SuperSessionRepository {
         .bind(session.resume_state.map(SuperSessionState::as_str))
         .bind(session.created_at.to_rfc3339())
         .bind(session.updated_at.to_rfc3339())
-        .bind(session.master_checkpoint().is_some())
+        .bind(session.publication_base().is_some())
         .execute(&self.pool)
         .await
         .context("failed to insert Super-session")?;
         if result.rows_affected() == 0 {
-            if let Some((dataset, _)) = session.master_checkpoint() {
+            if let Some((dataset, _)) = session.publication_base() {
                 self.ensure_exclusive_master(&session.client_id, dataset)
                     .await?;
             }

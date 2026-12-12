@@ -86,7 +86,7 @@ pub async fn login(
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct ValidateTokenRequest {
     pub token: String,
 }
@@ -118,7 +118,7 @@ pub async fn validate_auth_token(
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct UpdateAdminPasswordRequest {
     pub old_password: String,
     pub new_password: String,
@@ -129,7 +129,7 @@ pub struct UpdateAdminPasswordResponse {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct BootstrapAdminRequest {
     pub username: String,
     pub password: String,

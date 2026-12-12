@@ -49,12 +49,24 @@ pub async fn create_backup(
         .config_path
         .parent()
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let bytes = create_bundle(&state.db_pool, dir, crate::auth::jwt_secret())
-        .await
-        .map_err(|error| {
-            log::error!("backup failed: {error}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let dir = dir.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    let bytes = tokio::task::spawn_blocking(move || {
+        runtime.block_on(create_bundle(
+            &state.db_pool,
+            &dir,
+            crate::auth::jwt_secret(),
+        ))
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "backup worker failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .map_err(|error| {
+        log::error!("backup failed: {error}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -86,16 +98,27 @@ pub async fn restore_backup(
         )
     })?;
     let configured = std::env::var("JWT_SECRET").ok();
-    stage_restore(dir, &bytes, configured.as_deref())
-        .await
-        .map_err(|error| {
-            let status = if dir.join(PENDING).exists() {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, Json(serde_json::json!({"error":error.to_string()})))
-        })?;
+    let staging_dir = dir.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(stage_restore(&staging_dir, &bytes, configured.as_deref()))
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "restore worker failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error":"Restore staging failed"})),
+        )
+    })?
+    .map_err(|error| {
+        let status = if dir.join(PENDING).exists() {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, Json(serde_json::json!({"error":error.to_string()})))
+    })?;
     Ok(Json(
         serde_json::json!({"message":"Restore staged. Restart the server to apply it.", "restart_required":true}),
     ))

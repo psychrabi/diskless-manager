@@ -158,7 +158,9 @@ describe("Client provisioning page", () => {
     await user.type(screen.getByLabelText("Published image name"), "ubuntu-workstations");
     expect(prepare).toBeDisabled();
     await user.type(screen.getByLabelText("Linux username"), "operator");
-    await user.type(screen.getByLabelText("SHA-512 password hash"), passwordHash);
+    const passwordInput = screen.getByLabelText("SHA-512 password hash");
+    await user.click(passwordInput);
+    await user.paste(passwordHash);
     expect(prepare).toBeEnabled();
 
     // Declining the erase confirmation sends nothing.

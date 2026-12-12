@@ -4,7 +4,7 @@ mod nfs;
 mod samba;
 mod tftp;
 
-pub use dhcp::DhcpService;
+pub use dhcp::{proxy_dhcp, DhcpService};
 pub use http::HttpService;
 pub use nfs::NfsService;
 pub use samba::SambaService;
@@ -214,7 +214,9 @@ impl ServiceManager {
 
     pub async fn restart_all(&self) -> anyhow::Result<()> {
         self.http.reload().await?;
-        self.dhcp.reload().await?;
+        if self.settings.dhcp.enabled {
+            self.dhcp.reload().await?;
+        }
         self.tftp.reload().await?;
         self.reload_iscsi().await?;
         self.nfs.reload().await?;
@@ -303,6 +305,9 @@ impl ServiceManager {
 
     /// Persist a service across reboots without changing its running state.
     pub async fn enable_boot(&self, service: &str) -> anyhow::Result<()> {
+        if service == "dhcp" {
+            self.dhcp.ensure_proxy_stopped().await?;
+        }
         let units = crate::platform::detect().boot_units(service);
         if units.is_empty() {
             anyhow::bail!("Unknown service: {}", service);

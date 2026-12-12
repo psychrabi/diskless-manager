@@ -1,7 +1,7 @@
 import { Label } from "@/components/ui/label";
 import { Alert } from "@/components/ui/alert";
 import { useEffect, useState, useCallback } from "react";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { serverSchema } from "@/schema";
 import { useSettings } from "@/hooks/useSettings";
@@ -58,7 +58,7 @@ export default function NetworkConfig({ applyOnSave = true, onSaved }) {
     register,
     handleSubmit,
     setValue,
-    watch,
+    control,
     formState: { errors, isSubmitting },
     reset,
   } = useForm({
@@ -66,23 +66,27 @@ export default function NetworkConfig({ applyOnSave = true, onSaved }) {
     defaultValues: DEFAULT_FORM_VALUES,
   });
 
-  const selectedInterfaces = watch("interface");
+  const selectedInterfaces = useWatch({ control, name: "interface" });
 
-  const loadData = useCallback(async () => {
-    setLoadingInterfaces(true);
-    try {
-      const ifaces = await fetchInterfaces();
-      setInterfaces(ifaces || []);
-      await fetchServerInfo();
-    } catch (err) {
-      console.error("Failed to load network data:", err);
-    } finally {
-      setLoadingInterfaces(false);
-    }
-  }, [fetchInterfaces, fetchServerInfo]);
+  const loadData = useCallback(
+    () => Promise.resolve()
+      .then(fetchInterfaces)
+      .then((ifaces) => {
+        setInterfaces(ifaces || []);
+        return fetchServerInfo();
+      })
+      .catch((err) => console.error("Failed to load network data:", err))
+      .finally(() => setLoadingInterfaces(false)),
+    [fetchInterfaces, fetchServerInfo],
+  );
 
   useEffect(() => {
     loadData();
+  }, [loadData]);
+
+  const refreshInterfaces = useCallback(() => {
+    setLoadingInterfaces(true);
+    void loadData();
   }, [loadData]);
 
   useEffect(() => {
@@ -190,7 +194,7 @@ export default function NetworkConfig({ applyOnSave = true, onSaved }) {
             loading={loadingInterfaces}
             interfaces={interfaces}
             selectedInterfaces={selectedInterfaces}
-            onRefresh={loadData}
+            onRefresh={refreshInterfaces}
             onToggle={handleInterfaceToggle}
             errorMessage={errors.interface?.message}
           />

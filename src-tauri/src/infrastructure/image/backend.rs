@@ -74,6 +74,16 @@ pub trait ImageBackend: Send + Sync {
     }
     fn create_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()>;
 
+    /// Apply a clone's snapshot as an incremental release without forcing a rollback.
+    fn receive_clone_release(
+        &self,
+        _origin: &str,
+        _source: &str,
+        _destination: &str,
+    ) -> Result<()> {
+        anyhow::bail!("incremental clone publication is unavailable")
+    }
+
     fn destroy_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()>;
 
     fn rollback_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()>;
@@ -90,6 +100,26 @@ pub trait ImageBackend: Send + Sync {
     /// Convert a non-raw source directly into the destination image volume.
     fn import_converted(&self, _source: &Path, _destination: &str, _size_bytes: u64) -> Result<()> {
         anyhow::bail!("converted image import is unavailable")
+    }
+
+    /// Import with a durable operation identity when supported by the backend.
+    fn import_recoverable(
+        &self,
+        source: &Path,
+        format: ImageFormat,
+        destination: &str,
+        size_bytes: u64,
+        _image_id: &str,
+    ) -> Result<()> {
+        if format == ImageFormat::Raw {
+            self.import_raw(source, destination, size_bytes)
+        } else {
+            self.import_converted(source, destination, size_bytes)
+        }
+    }
+
+    fn owns_pending_import(&self, _destination: &str, _image_id: &str) -> Result<bool> {
+        Ok(false)
     }
 
     fn verify(&self, name: &str) -> Result<bool>;

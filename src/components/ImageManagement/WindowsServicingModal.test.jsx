@@ -1,10 +1,10 @@
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import WindowsServicingModal from "./WindowsServicingModal";
-const mocks = vi.hoisted(() => ({ capabilities: vi.fn(), prepare: vi.fn(), success: vi.fn(), error: vi.fn(), confirm: vi.fn() }));
+const mocks = vi.hoisted(() => ({ catalog: vi.fn(), capabilities: vi.fn(), prepare: vi.fn(), success: vi.fn(), error: vi.fn(), confirm: vi.fn() }));
 vi.mock("@/api/modules/images", () => ({ listMasters: async () => [{id:"win",name:"diskless/image-disk/windows11",os_type:"windows",status:"ready",snapshots:[{name:"installed"}]}], getDriverReadiness: async () => ({image_id:"win",latest_ready_revision:{id:"rev-ready-1"},candidate_count:1,failed_count:0}), publishImageVersion: vi.fn(), validateWindowsComputerName: vi.fn() }));
 vi.mock("@/api/modules/networkDrivers", () => ({listNetworkDrivers: async () => [{id:"netkvm",name:"VirtIO Ethernet"}], listDriverRevisions: async () => [{id:"rev-candidate-1",status:"awaiting-test"}], listBootTests: async () => [{id:"test-1",status:"candidate"}]}));
-vi.mock("@/api/modules/windowsServicing", () => ({getRemoteWindowsServicingCapabilities: mocks.capabilities, prepareWindowsImageManaged: mocks.prepare, prepareWindowsImageRemote: vi.fn(), prepareWindowsImageRemoteCatalog: vi.fn()}));
+vi.mock("@/api/modules/windowsServicing", () => ({getRemoteWindowsServicingCapabilities: mocks.capabilities, prepareWindowsImageManaged: mocks.prepare, prepareWindowsImageRemote: vi.fn(), prepareWindowsImageRemoteCatalog: mocks.catalog}));
 vi.mock("@/store/useToastStore", () => ({useToastStore: () => ({success:mocks.success,error:mocks.error})}));
 vi.mock("@/store/useAppStore", () => ({useAppStore: (selector) => selector({appConfig:{settings:{windows_servicing:{driver_install_strategy:"offline_dism"}}}})}));
 vi.mock("@/contexts/confirmDialog", () => ({useConfirm: () => mocks.confirm}));
@@ -111,4 +111,25 @@ it("shows driver revision readiness for the selected image", async () => {
   fireEvent.change(screen.getByLabelText("Source Windows image"),{target:{value:"win"}});
   expect(await screen.findByTestId("driver-readiness")).toHaveTextContent(/Latest tested revision: rev-read/);
   expect(await screen.findByText(/Candidate rev-cand.*: boot test candidate/)).toBeInTheDocument();
+});
+
+it("blocks invalid update hashes and sends a reviewed WIM update to the worker", async () => {
+  mocks.capabilities.mockResolvedValue({ available: true, elevated: true, platform: "windows", wim_updates: true, iscsi_volume_servicing: true });
+  mocks.catalog.mockResolvedValue({ preparation: { committed: false, drivers_added: 1, update_packages: [{ file: "kb.msu" }] } });
+  render(<WindowsServicingModal isOpen />);
+  await fillForm();
+  const change = (label, value) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  change("Image source", "wim");
+  change("WIM image path on worker", "C:\\Images\\install.wim");
+  fireEvent.click(screen.getByText("Add update package"));
+  change("Update folder on worker", "C:\\Updates");
+  change("File name", "kb.msu");
+  const dryRun = screen.getByRole("button", { name: "Dry Run" });
+  expect(dryRun).toBeDisabled();
+  change("Expected SHA-256", "a".repeat(64));
+  fireEvent.click(dryRun);
+  expect(await screen.findByText(/Updates tested and discarded/)).toBeInTheDocument();
+  expect(mocks.catalog).toHaveBeenCalledWith(expect.objectContaining({
+    commit: false, updates: { directory: "C:\\Updates", packages: [{ file: "kb.msu", sha256: "a".repeat(64) }] },
+  }));
 });

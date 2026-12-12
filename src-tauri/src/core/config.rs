@@ -79,6 +79,17 @@ pub struct ClientFeaturesConfig {
     pub enable_experimental_nvme_target: bool,
 }
 
+/// Architecture of the live kernel. Older catalogs were unrestricted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LiveBootArch {
+    #[default]
+    Any,
+    #[serde(rename = "x86_64")]
+    X86_64,
+    Arm64,
+}
+
 /// One Linux live-boot entry offered to unregistered PXE clients.
 ///
 /// The kernel and initrd are fetched by iPXE from the given URLs, so they can
@@ -86,6 +97,8 @@ pub struct ClientFeaturesConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct LiveBootEntry {
+    pub architecture: LiveBootArch,
+    pub shim: String,
     pub label: String,
     pub kernel: String,
     pub initrd: String,
@@ -96,6 +109,10 @@ impl LiveBootEntry {
     pub const MAX_LABEL_CHARS: usize = 64;
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.shim.trim().is_empty() || self.architecture != LiveBootArch::Any,
+            "select a specific architecture for a distribution shim"
+        );
         let label = self.label.trim();
         anyhow::ensure!(!label.is_empty(), "live boot entry needs a label");
         anyhow::ensure!(
@@ -107,9 +124,13 @@ impl LiveBootEntry {
             !label.chars().any(char::is_control),
             "live boot label contains control characters"
         );
-        for (name, value) in [("kernel", &self.kernel), ("initrd", &self.initrd)] {
+        for (name, value) in [
+            ("kernel", &self.kernel),
+            ("initrd", &self.initrd),
+            ("shim", &self.shim),
+        ] {
             let value = value.trim();
-            if name == "initrd" && value.is_empty() {
+            if name != "kernel" && value.is_empty() {
                 continue;
             }
             anyhow::ensure!(
@@ -845,6 +866,7 @@ mod compatibility_tests {
             kernel: "http://mirror/ubuntu/vmlinuz".into(),
             initrd: "http://mirror/ubuntu/initrd.img".into(),
             cmdline: "ip=dhcp".into(),
+            ..Default::default()
         });
         assert!(settings.validate().is_ok());
 

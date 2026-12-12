@@ -50,6 +50,7 @@ pub(crate) async fn insert(
     .await
 }
 
+// Keep the last-admin check inside each write so concurrent removals serialize.
 pub(crate) async fn update(
     pool: &SqlitePool,
     id: &str,
@@ -62,12 +63,16 @@ pub(crate) async fn update(
         UPDATE users
         SET username = ?, role = ?, updated_at = ?, session_version = session_version + 1
         WHERE id = ?
+          AND (? = 'admin' OR role <> 'admin' OR EXISTS (
+              SELECT 1 FROM users AS other WHERE other.role = 'admin' AND other.id <> users.id
+          ))
         "#,
     )
     .bind(username)
     .bind(role)
     .bind(updated_at)
     .bind(id)
+    .bind(role)
     .execute(pool)
     .await
 }
@@ -97,6 +102,9 @@ pub(crate) async fn delete(pool: &SqlitePool, id: &str) -> Result<SqliteQueryRes
         r#"
         DELETE FROM users
         WHERE id = ?
+          AND (role <> 'admin' OR EXISTS (
+              SELECT 1 FROM users AS other WHERE other.role = 'admin' AND other.id <> users.id
+          ))
         "#,
     )
     .bind(id)

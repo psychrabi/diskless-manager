@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod driver_injection;
 pub mod driver_manifest;
 pub mod driver_selection;
@@ -7,6 +8,7 @@ mod ipxe;
 pub mod live_boot;
 pub mod nic_inventory;
 pub mod nvmeof;
+pub mod proxy;
 pub mod windows_boot_arming;
 pub mod windows_driver_coverage;
 pub mod windows_driver_injection;

@@ -1,3 +1,7 @@
+import { usePxeAction } from "@/hooks/usePxeAction";
+import PxeProgress from "./PxeProgress";
+import { useState } from "react";
+import catalog from "@/schema/liveCatalog.json";
 import { Controller, useFieldArray } from "react-hook-form";
 import { Button, Input } from "../../ui";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -10,7 +14,26 @@ import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/
  * before a machine is enrolled and never attaches anything over iSCSI.
  */
 function LiveBootForm({ control, register, errors }) {
+  const [preset, setPreset] = useState(catalog[0].id);
+  const [mirror, setMirror] = useState("");
   const { fields, append, remove } = useFieldArray({ control, name: "entries" });
+
+  const task = usePxeAction();
+  const addPreset = (url) => {
+    const item = catalog.find((entry) => entry.id === preset);
+    const base = url.trim().replace(/\/+$/, "");
+    append({
+      label: item.label, architecture: item.architecture, shim: "", cmdline: item.cmdline,
+      kernel: base ? `${base}/${preset}/kernel` : item.kernel,
+      initrd: base ? `${base}/${preset}/initrd` : item.initrd,
+    });
+  };
+
+  const cache = async () => {
+    const result = await task.run({ action: "cache", id: preset },
+      "Downloading the kernel and initramfs to the server…", "Boot files cached. Save Live Boot settings to publish the entry.");
+    if (result) addPreset(result.base);
+  };
 
   return (
     <div className="flex flex-col gap-4">
@@ -40,11 +63,34 @@ function LiveBootForm({ control, register, errors }) {
             Offer live boot to unregistered clients
           </FieldLabel>
           <FieldDescription>
-            Requires at least one entry. The menu times out into an iPXE shell.
+            The first compatible image boots after 15 seconds. Choose a specific architecture for each distribution shim.
           </FieldDescription>
         </FieldContent>
       </Field>
 
+      <div className="grid gap-3 rounded-lg border p-3 md:grid-cols-2">
+        <label className="grid gap-1 text-sm">
+          Distribution
+          <select className="rounded-md border bg-background p-2" disabled={Boolean(task.pending)} value={preset} onChange={(event) => setPreset(event.target.value)}>
+            {catalog.map((item) => <option key={item.id} value={item.id}>{item.label} ({item.architecture})</option>)}
+          </select>
+        </label>
+        <label className="grid gap-1 text-sm">
+          Local cache URL (optional)
+          <input className="rounded-md border bg-background p-2" placeholder="http://server/live-cache" value={mirror} onChange={(event) => setMirror(event.target.value)} />
+        </label>
+        <p className="text-sm text-muted-foreground md:col-span-2">
+          Installers can modify local disks. The first compatible entry starts automatically.
+          Add directly from a mirror or cache the kernel and initramfs on this server. The installer or live filesystem may still need internet access.
+        </p>
+        <Button type="button" variant="outline" disabled={fields.length >= 32 || Boolean(task.pending)} onClick={() => addPreset(mirror)}>
+          Add distribution
+        </Button>
+        <Button type="button" variant="outline" disabled={fields.length >= 32 || Boolean(task.pending)} onClick={cache}>
+          Cache and add distribution
+        </Button>
+        <PxeProgress {...task} />
+      </div>
       <div className="flex flex-col gap-3">
         {fields.map((field, index) => (
           <fieldset key={field.id} className="rounded-lg border border-border p-3">
@@ -55,6 +101,23 @@ function LiveBootForm({ control, register, errors }) {
                 register={register(`entries.${index}.label`)}
                 error={errors.entries?.[index]?.label?.message}
                 placeholder="Ubuntu Live"
+              />
+              <label className="grid gap-1 text-sm">
+                Architecture
+                <select
+                  className="rounded-md border bg-background px-3 py-2"
+                  {...register(`entries.${index}.architecture`)}
+                >
+                  <option value="any">Any architecture</option>
+                  <option value="x86_64">x86_64</option>
+                  <option value="arm64">ARM64</option>
+                </select>
+              </label>
+              <Input
+                label="Distribution shim URL (optional, UEFI)"
+                register={register(`entries.${index}.shim`)}
+                error={errors.entries?.[index]?.shim?.message}
+                placeholder="https://mirror.example/EFI/BOOT/BOOTX64.EFI"
               />
               <Input
                 label="Kernel URL"
@@ -86,7 +149,7 @@ function LiveBootForm({ control, register, errors }) {
           <Button
             type="button"
             variant="outline"
-            onClick={() => append({ label: "", kernel: "", initrd: "", cmdline: "" })}
+            onClick={() => append({ architecture: "any", shim: "", label: "", kernel: "", initrd: "", cmdline: "" })}
           >
             Add live boot entry
           </Button>

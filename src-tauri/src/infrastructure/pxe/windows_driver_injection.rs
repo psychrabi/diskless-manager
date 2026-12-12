@@ -44,6 +44,19 @@ impl WindowsDriverInjector {
         Ok(Self { dism })
     }
 
+    pub(crate) fn add_update(&self, mount: &Path, package: &Path) -> Result<()> {
+        run_dism(
+            &self.dism,
+            [
+                format!("/Image:{}", mount.display()),
+                "/Add-Package".into(),
+                format!("/PackagePath:{}", package.display()),
+                "/NoRestart".into(),
+            ],
+        )
+        .context("failed to service offline Windows update")
+    }
+
     pub fn with_dism(path: impl Into<PathBuf>) -> Self {
         Self { dism: path.into() }
     }
@@ -378,6 +391,32 @@ fn find_command(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn offline_update_uses_one_package_argument_and_propagates_dism_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("dism");
+        fs::write(
+            &fake,
+            r#"#!/bin/sh
+[ "$1" = "/Image:offline mount" ] && [ "$2" = "/Add-Package" ] &&
+[ "$3" = "/PackagePath:updates folder/kb.msu" ] && [ "$4" = "/NoRestart" ]
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let dism = WindowsDriverInjector::with_dism(fake);
+        dism.add_update(
+            Path::new("offline mount"),
+            Path::new("updates folder/kb.msu"),
+        )
+        .unwrap();
+        assert!(dism
+            .add_update(Path::new("offline mount"), Path::new("wrong.cab"))
+            .is_err());
+    }
+
     #[test]
     fn windows_driver_search_respects_recursive_option() {
         let root = tempfile::tempdir().unwrap();

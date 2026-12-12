@@ -49,6 +49,8 @@ pub struct RemoteWindowsServicingCapabilities {
     #[serde(default)]
     pub nexboot_boot_time: bool,
     #[serde(default)]
+    pub wim_updates: bool,
+    #[serde(default)]
     pub nic_collection: bool,
     #[serde(default)]
     pub local_nic_installation: bool,
@@ -220,7 +222,18 @@ impl RemoteWindowsServicer {
             .context("failed to serialize Windows servicing request")?;
 
         let executor = self.executor(request.username, request.password);
-        let command = powershell_helper_command(&executable, "prepare");
+        // An older helper would silently ignore extra JSON fields on "prepare".
+        let verb = if let Some(plan) = &request.preparation.updates {
+            plan.validate(&request.preparation.image_path)?;
+            anyhow::ensure!(
+                request.preparation.iscsi.is_none() && request.preparation.mount_root.is_none(),
+                "updates require an offline WIM"
+            );
+            "prepare-updated-wim"
+        } else {
+            "prepare"
+        };
+        let command = powershell_helper_command(&executable, verb);
         let output = executor
             .execute_command_with_input(&request.host, &command, &payload)
             .await

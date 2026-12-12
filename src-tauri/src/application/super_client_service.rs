@@ -595,6 +595,14 @@ impl SuperClientService {
                 "Super checkpoint is missing or the master assignment changed"
             );
         }
+        if let Some((master, base)) = session.isolated_base() {
+            anyhow::ensure!(
+                client.master == master,
+                "Super Client master assignment changed"
+            );
+            self.images
+                .verify_super_working_volume(&session.working_clone, &format!("{master}@{base}"))?;
+        }
         let mut spec = self.normal_spec(client).await?;
         spec.dataset = session.boot_dataset().to_owned();
         spec.source = StorageSource::ExistingVolume(spec.dataset.clone());
@@ -734,18 +742,15 @@ impl SuperClientService {
         .await?;
 
         let session_id = Uuid::new_v4().to_string();
-        // Every writable Super session owns the master directly and starts from
-        // a rollback checkpoint, even when the client is normally assigned a
-        // snapshot clone. Only disposable verification sessions use a working
-        // clone and never touch the master.
-        let direct = !verification_only;
-        if direct {
+        // Reserve the master for incremental publication. Clients already
+        // booting from its immutable snapshots keep their own storage.
+        if !verification_only {
             self.sessions
                 .ensure_exclusive_master(client_id, &image.name)
                 .await?;
         }
-        let source_snapshot_name = if direct {
-            format!("pre-super-{}", session_id.replace('-', ""))
+        let source_snapshot_name = if !verification_only {
+            format!("super-base-{}", session_id.replace('-', ""))
         } else {
             match client
                 .snapshot
@@ -766,7 +771,12 @@ impl SuperClientService {
             }
         };
         let origin_snapshot = format!("{}@{}", image.name, source_snapshot_name);
-        let working_name = format!("super-{}", session_id.replace('-', ""));
+        let working_prefix = if verification_only {
+            "super-"
+        } else {
+            "super-work-"
+        };
+        let working_name = format!("{working_prefix}{}", session_id.replace('-', ""));
         let (working_dataset, _) = session_working_clone_path(&image.name, &working_name)?;
         let now = Utc::now();
         let mut session = SuperSession {
@@ -869,6 +879,13 @@ impl SuperClientService {
                 .ensure_exclusive_master(&session.client_id, master)
                 .await?;
             master.to_owned()
+        } else if let Some((master, base)) = session.isolated_base() {
+            self.sessions
+                .ensure_exclusive_master(&session.client_id, master)
+                .await?;
+            self.images
+                .prepare_super_working_volume(master, base, &working_path)?;
+            working_path
         } else {
             self.ensure_snapshot(&source.id, snapshot_name)
                 .await
@@ -938,7 +955,9 @@ impl SuperClientService {
                 std::slice::from_ref(&normal.backstore),
             )?;
             self.iscsi.remove_target(&spec.target_iqn)?;
-            self.images.ensure_super_checkpoint(master, checkpoint)?;
+            if !self.images.has_super_checkpoint(master, checkpoint)? {
+                self.images.ensure_super_checkpoint(master, checkpoint)?;
+            }
             anyhow::ensure!(
                 self.images.has_super_checkpoint(master, checkpoint)?,
                 "Super checkpoint was not created"
@@ -971,6 +990,14 @@ impl SuperClientService {
                 self.images.remove_super_checkpoint(master, checkpoint)?;
             }
         }
+        if let Some((master, base)) = session.isolated_base() {
+            self.images.remove_super_working_volume(
+                &session.working_clone,
+                &format!("{master}@{base}"),
+                None,
+            )?;
+            self.images.remove_super_checkpoint(master, base)?;
+        }
         let normal = self.normal_spec(client).await?;
         self.storage
             .ensure_client_storage_for_boot(&normal)
@@ -981,7 +1008,7 @@ impl SuperClientService {
                 .await
                 .context("failed to remove session-owned working clone")?;
         }
-        if session.master_checkpoint().is_none() {
+        if session.publication_base().is_none() {
             self.remove_session_origin_snapshot(session).await?;
         }
         Ok(())
@@ -1017,40 +1044,40 @@ impl SuperClientService {
             session.state == SuperSessionState::Active,
             "Super session is not active and requires recovery"
         );
-        let started =
-            if let (true, Some((master, checkpoint))) = (save, session.master_checkpoint()) {
-                let name = snapshot_name
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .ok_or(SuperSessionConflict::InvalidSnapshotName)?;
-                anyhow::ensure!(
-                    crate::validation::validate_snapshot_name(name).is_ok()
-                        && !name.starts_with("pre-super-")
-                        && !name.starts_with("super-"),
-                    SuperSessionConflict::InvalidSnapshotName
-                );
-                anyhow::ensure!(
-                    self.images.has_super_checkpoint(master, checkpoint)?,
-                    "Super checkpoint is missing"
-                );
-                anyhow::ensure!(
-                    !self.images.has_super_checkpoint(master, name)?
-                        && !self
-                            .images
-                            .snapshots(&session.prior_image_id)
-                            .await?
-                            .iter()
-                            .any(|snapshot| snapshot.name == name),
-                    SuperSessionConflict::SnapshotNameTaken
-                );
-                self.sessions
-                    .begin_checkpoint_save(&session.id, name)
-                    .await?
-            } else {
-                self.sessions
-                    .transition_state(&session.id, SuperSessionState::Active, expected)
-                    .await?
-            };
+        let started = if let (true, Some((master, checkpoint))) = (save, session.publication_base())
+        {
+            let name = snapshot_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .ok_or(SuperSessionConflict::InvalidSnapshotName)?;
+            anyhow::ensure!(
+                crate::validation::validate_snapshot_name(name).is_ok()
+                    && !name.starts_with("pre-super-")
+                    && !name.starts_with("super-"),
+                SuperSessionConflict::InvalidSnapshotName
+            );
+            anyhow::ensure!(
+                self.images.has_super_checkpoint(master, checkpoint)?,
+                "Super checkpoint is missing"
+            );
+            anyhow::ensure!(
+                !self.images.has_super_checkpoint(master, name)?
+                    && !self
+                        .images
+                        .snapshots(&session.prior_image_id)
+                        .await?
+                        .iter()
+                        .any(|snapshot| snapshot.name == name),
+                SuperSessionConflict::SnapshotNameTaken
+            );
+            self.sessions
+                .begin_checkpoint_save(&session.id, name)
+                .await?
+        } else {
+            self.sessions
+                .transition_state(&session.id, SuperSessionState::Active, expected)
+                .await?
+        };
         anyhow::ensure!(
             started,
             "Super-session state changed before operation started"
@@ -1165,7 +1192,7 @@ impl SuperClientService {
             client_id,
         )
         .await?;
-        if let Some((master, checkpoint)) = session.master_checkpoint() {
+        if let Some((master, checkpoint)) = session.publication_base() {
             return self
                 .finish_master_checkpoint(&client, session, &target, master, checkpoint, save)
                 .await;
@@ -1336,7 +1363,29 @@ impl SuperClientService {
             self.prior_assignment(client, session).await?
         };
 
-        let normal = self.normal_spec(&client).await?;
+        let mut normal = self.normal_spec(&client).await?;
+        if let (true, StorageSource::Snapshot(release)) = (save, &normal.source) {
+            let parent = normal
+                .dataset
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .context("client writeback dataset has no parent")?;
+            let replacement = format!("{parent}/release-writeback-{}", session.id.replace('-', ""));
+            // Keep the old client disk intact. Reuse the same replacement
+            // if a prior attempt created it before target setup failed.
+            if self.storage.volume_exists(&replacement)?
+                || (self.storage.volume_exists(&normal.dataset)?
+                    && self.storage.clone_origin(&normal.dataset)?.as_deref() != Some(release))
+            {
+                normal.dataset = replacement;
+            }
+            client.writeback = Some(normal.dataset.clone());
+            client.block_device = Some(normal.block_device().to_string_lossy().into_owned());
+            anyhow::ensure!(
+                !self.clients.has_other_storage_owner(&client).await?,
+                "release writeback storage is shared with another client"
+            );
+        }
         let checkpoint_exists = self.images.has_super_checkpoint(master, checkpoint)?;
         let finished = if save {
             !checkpoint_exists
@@ -1349,11 +1398,10 @@ impl SuperClientService {
                 .validate_client_target_for_replacement(&normal)
                 .is_err()
         {
-            // The live master, not the new writeback clone, is what the Super
-            // target currently exports. Validate and remove exactly that.
+            // Validate ownership of the session's actual writable export.
             let mut super_spec = normal.clone();
-            super_spec.dataset = master.to_owned();
-            super_spec.source = StorageSource::ExistingVolume(master.to_owned());
+            super_spec.dataset = session.boot_dataset().to_owned();
+            super_spec.source = StorageSource::ExistingVolume(super_spec.dataset.clone());
             super_spec.backstore =
                 StorageService::super_session_working_backstore(&session.working_clone);
             super_spec.use_game_disk = false;
@@ -1369,23 +1417,45 @@ impl SuperClientService {
             );
             self.storage.remove_super_session_target(target, &owned)?;
         }
-        self.storage.validate_unmounted(master)?;
-        if save {
-            let name = name.context("Saved snapshot name is missing")?;
+        if session.isolated_base().is_some() {
             let _guard = self.images.lock_master_mutations().await;
-            // Create the release first; only then drop the pre-super rollback
-            // point. A failed snapshot keeps the checkpoint for recovery.
-            self.images
-                .publish_super_release(&image, master, checkpoint, &name)
-                .await?;
-        } else {
-            if !rolled_back {
-                self.images.rollback_super_checkpoint(master, checkpoint)?;
-                self.sessions
-                    .record_checkpoint_rollback(&session.id)
+            if save {
+                let name = name.context("Saved snapshot name is missing")?;
+                self.images
+                    .publish_super_working_volume(&image, checkpoint, &session.working_clone, &name)
                     .await?;
+            } else {
+                self.images.remove_super_working_volume(
+                    &session.working_clone,
+                    &format!("{master}@{checkpoint}"),
+                    None,
+                )?;
+                self.images.remove_super_checkpoint(master, checkpoint)?;
+                if !rolled_back {
+                    self.sessions
+                        .record_checkpoint_rollback(&session.id)
+                        .await?;
+                }
             }
-            self.images.remove_super_checkpoint(master, checkpoint)?;
+        } else {
+            self.storage.validate_unmounted(master)?;
+            if save {
+                let name = name.context("Saved snapshot name is missing")?;
+                let _guard = self.images.lock_master_mutations().await;
+                // Create the release first; only then drop the pre-super rollback
+                // point. A failed snapshot keeps the checkpoint for recovery.
+                self.images
+                    .publish_super_release(&image, master, checkpoint, &name)
+                    .await?;
+            } else {
+                if !rolled_back {
+                    self.images.rollback_super_checkpoint(master, checkpoint)?;
+                    self.sessions
+                        .record_checkpoint_rollback(&session.id)
+                        .await?;
+                }
+                self.images.remove_super_checkpoint(master, checkpoint)?;
+            }
         }
         let storage = self.storage.ensure_client_storage_for_boot(&normal)?;
         anyhow::ensure!(
@@ -1555,6 +1625,7 @@ mod tests {
         mounted: AtomicBool,
         rolled_back: Mutex<Vec<String>>,
         newer_snapshot: AtomicBool,
+        fail_receive: AtomicBool,
         fail_create_snapshot: AtomicBool,
     }
 
@@ -1625,6 +1696,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(format!("{dataset}@{snapshot}"));
+            Ok(())
+        }
+        fn receive_clone_release(
+            &self,
+            origin: &str,
+            source: &str,
+            destination: &str,
+        ) -> Result<()> {
+            anyhow::ensure!(
+                !self.fail_receive.swap(false, Ordering::SeqCst),
+                "injected incremental receive failure"
+            );
+            let (working, _) = source.rsplit_once('@').unwrap();
+            anyhow::ensure!(self.clone_origin(working)?.as_deref() == Some(origin));
+            anyhow::ensure!(self.exists(source)? && self.exists(origin)?);
+            anyhow::ensure!(self.snapshots.lock().unwrap().insert(destination.into()));
             Ok(())
         }
         fn destroy_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
@@ -2564,7 +2651,7 @@ mod tests {
         assert_eq!(session.state, SuperSessionState::Active);
         assert_eq!(
             session.working_clone,
-            format!("pool/super-{}", session.id.replace('-', ""))
+            format!("pool/super-work-{}", session.id.replace('-', ""))
         );
         assert_eq!(tokio::fs::read_to_string(&menu).await.unwrap(), normal_menu);
         assert_eq!(updated.mode, BootMode::Super);
@@ -2573,13 +2660,13 @@ mod tests {
         assert_eq!(target.luns[0].lun, 0);
         assert_eq!(
             target.luns[0].block_device,
-            PathBuf::from("/dev/zvol/pool/master")
+            PathBuf::from(format!("/dev/zvol/{}", session.working_clone))
         );
         assert_eq!(
             target.luns[0].backstore,
-            format!("super_super-{}", session.id.replace('-', ""))
+            format!("super_super-work-{}", session.id.replace('-', ""))
         );
-        assert!(session.master_checkpoint().is_some());
+        assert!(session.isolated_base().is_some());
         assert_eq!(
             sessions
                 .get_for_client(client.id.as_str())
@@ -2619,28 +2706,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_assigned_client_starts_super_on_master_with_pre_super_checkpoint() {
-        let (service, _, _, backend, iscsi, client, _root) = fixture().await;
-        // The fixture client normally boots a writeback clone of its snapshot.
-        assert!(client.snapshot.is_some());
-
+    async fn writable_session_exports_an_uncataloged_clone_and_discard_leaves_master_alone() {
+        let (service, _, sessions, backend, iscsi, client, _root) = fixture().await;
+        let image_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM images")
+            .fetch_one(sessions.pool())
+            .await
+            .unwrap();
         let session = service
             .enter(client.id.as_str(), false, false)
             .await
             .unwrap();
-
-        // Starting Super still creates the pre-super rollback point on the
-        // master and boots the master directly, regardless of the snapshot
-        // assignment used for normal boot.
-        let (master, checkpoint) = session.master_checkpoint().unwrap();
-        assert_eq!(master, "pool/master");
-        assert!(checkpoint.starts_with("pre-super-"));
-        assert!(backend.exists(&format!("{master}@{checkpoint}")).unwrap());
+        let working = &session.working_clone;
+        let origin = session.working_origin_snapshot.as_deref().unwrap();
+        assert_eq!(
+            backend.clone_origin(working).unwrap().as_deref(),
+            Some(origin)
+        );
         assert_eq!(
             iscsi.target.lock().unwrap().as_ref().unwrap().luns[0].block_device,
-            PathBuf::from("/dev/zvol/pool/master")
+            PathBuf::from(format!("/dev/zvol/{working}"))
         );
-        assert!(!backend.exists(&session.working_clone).unwrap());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM images")
+                .fetch_one(sessions.pool())
+                .await
+                .unwrap(),
+            image_count
+        );
+
+        service.discard(client.id.as_str()).await.unwrap();
+        assert!(!backend.exists(working).unwrap());
+        assert!(!backend.exists(origin).unwrap());
+        assert!(backend.exists("pool/master@v1").unwrap());
+        assert!(backend.rolled_back.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2666,7 +2764,7 @@ mod tests {
         assert_eq!(
             session.working_origin_snapshot,
             Some(format!(
-                "pool/master@pre-super-{}",
+                "pool/master@super-base-{}",
                 session.id.replace('-', "")
             ))
         );
@@ -2718,7 +2816,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_super_save_creates_release_then_removes_checkpoint() {
+    async fn isolated_save_publishes_release_then_removes_working_storage() {
         let (service, clients, _, backend, iscsi, mut client, _root) = fixture().await;
         client.snapshot = None;
         client.writeback = None;
@@ -2729,7 +2827,7 @@ mod tests {
             .enter(client.id.as_str(), false, false)
             .await
             .unwrap();
-        let (master, checkpoint) = session.master_checkpoint().unwrap();
+        let (master, checkpoint) = session.isolated_base().unwrap();
         let original = format!("{master}@{checkpoint}");
         assert!(backend.exists(&original).unwrap());
         assert!(service
@@ -2738,10 +2836,10 @@ mod tests {
             .await
             .is_err());
 
-        assert!(!backend.exists(&session.working_clone).unwrap());
+        assert!(backend.exists(&session.working_clone).unwrap());
         assert_eq!(
             iscsi.target.lock().unwrap().as_ref().unwrap().luns[0].block_device,
-            PathBuf::from("/dev/zvol/pool/master")
+            PathBuf::from(format!("/dev/zvol/{}", session.working_clone))
         );
         assert!(service.save(client.id.as_str(), None).await.is_err());
         service
@@ -2749,8 +2847,8 @@ mod tests {
             .await
             .unwrap();
 
-        // The release is created from the updated master, then the pre-super
-        // rollback point is removed.
+        assert!(!backend.exists(&session.working_clone).unwrap());
+        assert!(backend.exists("pool/master@v1").unwrap());
         assert!(backend.exists("pool/master@release-2").unwrap());
         assert!(!backend.exists(&original).unwrap());
         assert!(backend.rolled_back.lock().unwrap().is_empty());
@@ -2776,7 +2874,146 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_super_save_keeps_checkpoint_when_release_fails() {
+    async fn super_save_preserves_an_existing_writeback_from_the_previous_snapshot() {
+        let (service, clients, _, backend, iscsi, mut client, _root) = fixture().await;
+        let dataset = "pool/CLIENT-A-disk";
+        backend.clone_image("pool/master@v1", dataset).unwrap();
+        client.writeback = Some(dataset.into());
+        client.block_device = Some(format!("/dev/zvol/{dataset}"));
+        clients.update(&client).await.unwrap();
+        // An offline client can have its writeback on disk with no target.
+        service
+            .iscsi
+            .remove_target(client.target_iqn.as_deref().unwrap())
+            .unwrap();
+        let session = service
+            .enter(client.id.as_str(), false, false)
+            .await
+            .unwrap();
+        iscsi.fail_create_once.store(true, Ordering::SeqCst);
+        assert!(service
+            .save(client.id.as_str(), Some("release-2".into()))
+            .await
+            .is_err());
+        service
+            .save(client.id.as_str(), Some("release-2".into()))
+            .await
+            .unwrap();
+
+        let saved = clients.find_by_id(&client.id).await.unwrap().unwrap();
+        assert_eq!(saved.master, client.master);
+        assert_eq!(saved.snapshot.as_deref(), Some("pool/master@release-2"));
+        assert_ne!(saved.writeback.as_deref(), Some(dataset));
+        assert!(service
+            .images
+            .get_optional(saved.writeback.as_deref().unwrap())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            backend.clone_origin(dataset).unwrap().as_deref(),
+            Some("pool/master@v1")
+        );
+        assert_eq!(
+            backend
+                .clone_origin(saved.writeback.as_deref().unwrap())
+                .unwrap()
+                .as_deref(),
+            saved.snapshot.as_deref()
+        );
+        assert!(!backend.exists(&session.working_clone).unwrap());
+    }
+
+    #[tokio::test]
+    async fn windows_snapshot_supplies_two_isolated_normal_boot_disks() {
+        let (service, clients, sessions, backend, first_target, first, _root) = fixture().await;
+        sqlx::query("UPDATE images SET os_type = 'windows' WHERE id IN ('master-id', 'snap-id')")
+            .execute(sessions.pool())
+            .await
+            .unwrap();
+        let mut second = first.clone();
+        second.id = ClientId::new();
+        second.name = "client-b".into();
+        second.mac = MacAddress::parse("02:00:00:00:00:02").unwrap();
+        second.ip = "192.0.2.2".parse().unwrap();
+        second.target_iqn = Some("iqn.test:client-b".into());
+        second.block_store = Some("block_client_b".into());
+        second.writeback = Some("pool/CLIENT-B-disk".into());
+        second.block_device = Some("/dev/zvol/pool/CLIENT-B-disk".into());
+        clients.insert(&second).await.unwrap();
+
+        let first_spec = crate::core::reconciliation::storage_spec_for_client(
+            &service.config,
+            &service.storage,
+            sessions.pool(),
+            &first,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let second_spec = crate::core::reconciliation::storage_spec_for_client(
+            &service.config,
+            &service.storage,
+            sessions.pool(),
+            &second,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let second_target = Arc::new(FakeIscsi::default());
+        let second_storage = StorageService::new(backend.clone(), second_target.clone());
+        service
+            .storage
+            .ensure_client_storage_for_boot(&first_spec)
+            .unwrap();
+        second_storage
+            .ensure_client_storage_for_boot(&second_spec)
+            .unwrap();
+
+        let first = first_target.target.lock().unwrap().clone().unwrap();
+        let second = second_target.target.lock().unwrap().clone().unwrap();
+        assert_ne!(first.target_iqn, second.target_iqn);
+        assert_ne!(first.luns[0].backstore, second.luns[0].backstore);
+        assert_ne!(first.luns[0].block_device, second.luns[0].block_device);
+        for spec in [first_spec, second_spec] {
+            assert_eq!(
+                backend.clone_origin(&spec.dataset).unwrap().as_deref(),
+                Some("pool/master@v1")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preparing_recovery_reuses_a_checkpoint_created_before_target_publication() {
+        let (service, _, sessions, backend, iscsi, client, _root) = fixture().await;
+        let mut session = active_session(&client, SuperSessionState::Preparing);
+        session.installer_media_id = None;
+        let checkpoint = format!("pre-super-{}", session.id.replace('-', ""));
+        session.working_origin_snapshot = Some(format!("pool/master@{checkpoint}"));
+        sessions.insert(&session).await.unwrap();
+        backend.create_snapshot("pool/master", &checkpoint).unwrap();
+        iscsi
+            .remove_target(client.target_iqn.as_deref().unwrap())
+            .unwrap();
+        // A second create would fail just as it does on ZFS when the name exists.
+        backend.fail_create_snapshot.store(true, Ordering::SeqCst);
+        service.recover_incomplete().await.unwrap();
+        assert_eq!(
+            sessions
+                .get_for_client(client.id.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            SuperSessionState::Active
+        );
+        assert!(backend
+            .exists(&format!("pool/master@{checkpoint}"))
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn isolated_save_keeps_overlay_when_incremental_receive_fails() {
         let (service, clients, _, backend, _, mut client, _root) = fixture().await;
         client.snapshot = None;
         client.writeback = None;
@@ -2788,15 +3025,15 @@ mod tests {
             .await
             .unwrap();
         let checkpoint = session.working_origin_snapshot.unwrap();
-        backend.fail_create_snapshot.store(true, Ordering::SeqCst);
+        backend.fail_receive.store(true, Ordering::SeqCst);
 
         assert!(service
             .save(client.id.as_str(), Some("release-2".into()))
             .await
             .is_err());
 
-        // Creation failed before cleanup: the rollback point must survive so
-        // the session can be retried or discarded.
+        // Retain the unpublished changes and base for a retry.
+        assert!(backend.exists(&session.working_clone).unwrap());
         assert!(backend.exists(&checkpoint).unwrap());
         assert!(!backend.exists("pool/master@release-2").unwrap());
 
@@ -2808,16 +3045,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_super_discard_retains_checkpoint_when_rollback_is_unsafe() {
-        let (service, clients, _, backend, _, mut client, _root) = fixture().await;
-        client.snapshot = None;
-        client.writeback = None;
-        client.block_device = Some("/dev/zvol/pool/master".into());
-        clients.update(&client).await.unwrap();
-        let session = service
-            .enter(client.id.as_str(), false, false)
-            .await
-            .unwrap();
+    async fn legacy_direct_discard_retains_checkpoint_when_rollback_is_unsafe() {
+        let (service, clients, sessions, backend, _, client, _root) = fixture().await;
+        let mut session = active_session(&client, SuperSessionState::Preparing);
+        session.installer_media_id = None;
+        session.working_origin_snapshot = Some(format!(
+            "pool/master@pre-super-{}",
+            session.id.replace('-', "")
+        ));
+        sessions.insert(&session).await.unwrap();
+        service.recover_incomplete().await.unwrap();
         let checkpoint = session.working_origin_snapshot.unwrap();
 
         backend.newer_snapshot.store(true, Ordering::SeqCst);
@@ -2839,7 +3076,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_super_requires_exclusive_master_but_allows_snapshot_assignments() {
+    async fn isolated_super_reserves_master_but_allows_snapshot_assignments() {
         let (service, clients, _, _, _, mut client, _root) = fixture().await;
         client.snapshot = None;
         client.writeback = None;

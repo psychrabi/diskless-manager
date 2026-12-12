@@ -275,7 +275,7 @@ export const useClientActions = (
       title: verificationOnly ? "Start Verification Session" : "Start Super Session",
       description: verificationOnly
         ? `Start a disposable installer boot test for ${client.name}. Its working changes will be discarded and cannot be saved.`
-        : `Start ${client.name} directly from the master image. A pre-super checkpoint lets you undo the session's changes, and saving publishes a new snapshot.`,
+        : `Start ${client.name} on a private working disk. Save publishes a snapshot on the existing image. Other clients keep their current assignments.`,
       confirmText: verificationOnly ? "Start Test Session" : "Start Super Session",
       cancelText: "Cancel",
       confirmVariant: "primary",
@@ -304,9 +304,12 @@ export const useClientActions = (
       showError("Client Management", "Save is available only for an offline client with an active Super session or a matching pending operation.");
       return;
     }
-    const description = session.direct_master
-      ? "Create a new snapshot of the updated master image and boot this client from it. The pre-session checkpoint is removed."
-      : `Publish ${client.name}'s installer changes as a new image revision and return the client to normal mode?`;
+    const savesSnapshot = session.isolated || session.direct_master;
+    const description = session.isolated
+      ? "Publish the working disk as a new snapshot and assign it to this client. Other clients keep their current assignments."
+      : session.direct_master
+        ? "Create a new snapshot of the updated master image and boot this client from it. The pre-session checkpoint is removed."
+        : `Publish ${client.name}'s installer changes as a new image revision and return the client to normal mode?`;
     const check = session.boot_nic_check;
     let bootNicNote = "";
     if (check) {
@@ -320,7 +323,7 @@ export const useClientActions = (
     const ok = await confirm({
       title: retry ? "Retry Super Save" : "Save Super Changes",
       description: [description, bootNicNote].filter(Boolean).join(" "),
-      ...(session.direct_master && !retry ? {
+      ...(savesSnapshot && !retry ? {
         showInput: true,
         inputLabel: "Snapshot name",
         inputPlaceholder: "driver-update-2",
@@ -330,8 +333,8 @@ export const useClientActions = (
       confirmVariant: "primary",
       size: "2xl",
     });
-    const snapshotName = session.direct_master && !retry && typeof ok === "string" ? ok.trim() : "";
-    if (session.direct_master && !retry && typeof ok === "string" && !snapshotName) {
+    const snapshotName = savesSnapshot && !retry && typeof ok === "string" ? ok.trim() : "";
+    if (savesSnapshot && !retry && typeof ok === "string" && !snapshotName) {
       showError("Client Management", "Enter a snapshot name.");
       return;
     }
@@ -339,7 +342,7 @@ export const useClientActions = (
     try {
       if (snapshotName) await saveSuperSession(client.id, snapshotName);
       else await saveSuperSession(client.id);
-      success("Client Management", session.direct_master
+      success("Client Management", savesSnapshot
         ? "Super changes saved. The client now boots from the new snapshot."
         : "Super changes saved as a new image revision.");
       fetchData?.();

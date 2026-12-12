@@ -250,6 +250,7 @@ pub async fn prepare_managed(
             None
         };
         let preparation = WindowsImagePreparationRequest {
+            updates: None,
             image_path: PathBuf::new(),
             driver_root: request.driver_root.clone().unwrap_or_default(),
             mount_root: None,

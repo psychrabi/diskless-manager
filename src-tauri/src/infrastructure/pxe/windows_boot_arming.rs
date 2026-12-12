@@ -1387,14 +1387,18 @@ impl WindowsBootArmer {
     }
 
     fn unload_hive(&self, mount: &str) -> Result<()> {
-        let output = self.query(&["unload", mount])?;
-        if !output.status.success() {
-            bail!(
-                "failed to unload offline SYSTEM hive: {}",
-                command_error(&output)
-            );
-        }
-        Ok(())
+        retry_hive_unload(
+            || {
+                let output = self.query(&["unload", mount])?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "failed to unload offline SYSTEM hive: {}",
+                    command_error(&output)
+                );
+                Ok(())
+            },
+            std::thread::sleep,
+        )
     }
 
     fn query(&self, args: &[&str]) -> Result<Output> {
@@ -1403,6 +1407,21 @@ impl WindowsBootArmer {
             .output()
             .with_context(|| format!("failed to execute {}", self.reg.display()))
     }
+}
+
+// Windows may briefly retain handles after the last registry operation.
+// Retry only cleanup, never replay the writes or report success while mounted.
+fn retry_hive_unload(
+    mut unload: impl FnMut() -> Result<()>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<()> {
+    for delay_ms in [100, 250, 500] {
+        if unload().is_ok() {
+            return Ok(());
+        }
+        wait(std::time::Duration::from_millis(delay_ms));
+    }
+    unload().context("offline SYSTEM hive still mounted after four unload attempts")
 }
 
 pub fn build_plan(
@@ -2871,6 +2890,25 @@ mod tests {
             .changes
             .iter()
             .any(|change| change.name == "PagingFiles"));
+    }
+
+    #[test]
+    fn hive_cleanup_stops_on_success_and_propagates_persistent_failure() {
+        let mut attempts = 0;
+        retry_hive_unload(
+            || {
+                attempts += 1;
+                anyhow::ensure!(attempts > 1, "busy");
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        let mut waits = 0;
+        let error = retry_hive_unload(|| anyhow::bail!("still busy"), |_| waits += 1).unwrap_err();
+        assert_eq!(waits, 3);
+        assert!(format!("{error:#}").contains("still busy"));
     }
 
     #[test]

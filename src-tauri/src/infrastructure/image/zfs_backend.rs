@@ -146,6 +146,64 @@ impl ZfsImageBackend {
         Ok(partitions)
     }
 
+    fn import_to_volume(
+        &self,
+        source: &Path,
+        format: ImageFormat,
+        destination: &str,
+        size_bytes: u64,
+        image_id: Option<&str>,
+    ) -> Result<()> {
+        use crate::infrastructure::image::conversion::{ImageConversionBackend, QemuImgBackend};
+
+        let size_gb = size_bytes.div_ceil(1024 * 1024 * 1024).max(1);
+        if let Some(image_id) = image_id {
+            // Set ownership as part of ZVOL creation so a crash cannot leave
+            // a partially written volume without a recoverable identity.
+            self.command.execute([
+                "zfs",
+                "create",
+                "-s",
+                "-V",
+                &format!("{size_gb}G"),
+                "-o",
+                "volblocksize=128K",
+                "-o",
+                &format!("org.diskless:import-id={image_id}"),
+                destination,
+            ])?;
+        } else {
+            self.create_volume(destination, size_gb)?;
+        }
+        let device = format!("/dev/zvol/{destination}");
+        let result = self.settle_device_changes().and_then(|()| {
+            if format != ImageFormat::Raw {
+                return QemuImgBackend::new().convert_to_raw(source, Path::new(&device));
+            }
+            let source = source.to_str().context("source path is not valid UTF-8")?;
+            let output = std::process::Command::new("dd")
+                .args([
+                    &format!("if={source}"),
+                    &format!("of={device}"),
+                    "bs=16M",
+                    "conv=fdatasync",
+                    "status=progress",
+                ])
+                .output()
+                .context("failed to execute dd")?;
+            anyhow::ensure!(
+                output.status.success(),
+                "failed to import raw image: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            Ok(())
+        });
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => self.cleanup_failed_import(destination, error),
+        }
+    }
+
     fn cleanup_failed_import(&self, destination: &str, error: anyhow::Error) -> Result<()> {
         match self.destroy(destination) {
             Ok(()) => Err(error),
@@ -258,6 +316,11 @@ impl ImageBackend for ZfsImageBackend {
             .context("failed to destroy ZFS image")
     }
 
+    fn receive_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+        self.command
+            .receive_incremental(origin, source, destination)
+    }
+
     fn rename(&self, old_name: &str, new_name: &str) -> Result<()> {
         self.command
             .execute(["zfs", "rename", old_name, new_name])
@@ -317,59 +380,37 @@ impl ImageBackend for ZfsImageBackend {
     }
 
     fn import_raw(&self, source: &Path, destination: &str, size_bytes: u64) -> Result<()> {
-        let source = source
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("source path is not valid UTF-8"))?;
-        let size_gb = size_bytes.div_ceil(1024 * 1024 * 1024);
-
-        self.create_volume(destination, size_gb.max(1))?;
-        let device = format!("/dev/zvol/{}", destination);
-        let result = (|| {
-            self.settle_device_changes()?;
-            let output = std::process::Command::new("dd")
-                .args([
-                    &format!("if={source}"),
-                    &format!("of={device}"),
-                    "bs=16M",
-                    "conv=fdatasync",
-                    "status=progress",
-                ])
-                .output()
-                .context("failed to execute dd")?;
-            if !output.status.success() {
-                bail!(
-                    "failed to import raw image: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
-            Ok(())
-        })();
-
-        if let Err(error) = result {
-            return self.cleanup_failed_import(destination, error);
-        }
-
-        Ok(())
+        self.import_to_volume(source, ImageFormat::Raw, destination, size_bytes, None)
     }
 
     fn import_converted(&self, source: &Path, destination: &str, size_bytes: u64) -> Result<()> {
-        use crate::infrastructure::image::conversion::{ImageConversionBackend, QemuImgBackend};
+        self.import_to_volume(source, ImageFormat::Qcow2, destination, size_bytes, None)
+    }
 
-        let size_gb = size_bytes.div_ceil(1024 * 1024 * 1024);
-        self.create_volume(destination, size_gb.max(1))?;
-        let device_path = format!("/dev/zvol/{destination}");
-        let device = Path::new(&device_path);
-        let result = self
-            .settle_device_changes()
-            .and_then(|()| QemuImgBackend::new().convert_to_raw(source, device));
+    fn import_recoverable(
+        &self,
+        source: &Path,
+        format: ImageFormat,
+        destination: &str,
+        size_bytes: u64,
+        image_id: &str,
+    ) -> Result<()> {
+        self.import_to_volume(source, format, destination, size_bytes, Some(image_id))
+    }
 
-        if let Err(error) = result {
-            return self
-                .cleanup_failed_import(destination, error)
-                .context("failed to convert source image into ZVOL");
-        }
-
-        Ok(())
+    fn owns_pending_import(&self, destination: &str, image_id: &str) -> Result<bool> {
+        let value = self.command.execute_output([
+            "zfs",
+            "get",
+            "-H",
+            "-s",
+            "local",
+            "-o",
+            "value",
+            "org.diskless:import-id",
+            destination,
+        ])?;
+        Ok(value.trim() == image_id)
     }
 
     fn verify(&self, name: &str) -> Result<bool> {

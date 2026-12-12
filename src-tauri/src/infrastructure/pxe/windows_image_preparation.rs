@@ -47,6 +47,8 @@ pub enum WindowsDriverInstallStrategy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowsImagePreparationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<WindowsUpdatePlan>,
     #[serde(default)]
     pub image_path: PathBuf,
     pub driver_root: PathBuf,
@@ -75,8 +77,100 @@ pub struct WindowsImagePreparationRequest {
     pub personalization: Option<WindowsPersonalizationPlan>,
 }
 
+/// A trusted administrator supplies the expected digest independently of DISM.
+/// Only sibling CAB/MSU files are allowed, in manifest order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsUpdate {
+    pub file: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsUpdatePlan {
+    pub directory: PathBuf,
+    pub packages: Vec<WindowsUpdate>,
+}
+
+impl WindowsUpdatePlan {
+    /// Worker-local paths only. UNC paths and traversal must never cause a
+    /// credential-bearing network access from the elevated worker.
+    pub fn validate(&self, image: &Path) -> Result<()> {
+        let local = |path: &Path| {
+            let value = path.to_string_lossy();
+            let bytes = value.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'/' | b'\\')
+                && !value[2..].contains(':')
+                && !value.chars().any(char::is_control)
+                && !value.split(['/', '\\']).any(|part| part == "..")
+        };
+        anyhow::ensure!(
+            local(image)
+                && image
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wim"))
+                && local(&self.directory),
+            "updates require a local drive path for the WIM and package folder"
+        );
+        validate_packages(&self.packages)
+    }
+}
+
+fn validate_packages(updates: &[WindowsUpdate]) -> Result<()> {
+    anyhow::ensure!(
+        (1..=32).contains(&updates.len()),
+        "expected 1 to 32 update packages"
+    );
+    let mut names = BTreeSet::new();
+    for update in updates {
+        let name = update.file.to_ascii_lowercase();
+        anyhow::ensure!(
+            (name.ends_with(".msu") || name.ends_with(".cab"))
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && names.insert(name)
+                && update.sha256.len() == 64
+                && update.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid or duplicate update package"
+        );
+    }
+    Ok(())
+}
+
+fn stage_updates(parent: &Path, updates: &[WindowsUpdate], stage: &Path) -> Result<()> {
+    validate_packages(updates)?;
+    for update in updates {
+        let source = parent.join(&update.file);
+        anyhow::ensure!(
+            source.symlink_metadata()?.is_file(),
+            "expected a regular update file"
+        );
+        // Service the private copy we hashed, even if the source is replaced.
+        let copy = stage.join(&update.file);
+        fs::copy(source, &copy)?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut fs::File::open(copy)?, &mut hash)?;
+        anyhow::ensure!(
+            format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&update.sha256),
+            "update package SHA-256 mismatch for {}",
+            update.file
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowsImagePreparationResult {
+    #[serde(default)]
+    pub update_packages: Vec<WindowsUpdate>,
+    /// Offline preparation does not prove firmware or OS handoff.
+    #[serde(default)]
+    pub cold_boot_validated: bool,
     pub image_path: String,
     pub image_index: u32,
     pub driver_root: String,
@@ -108,10 +202,48 @@ impl WindowsImagePreparer {
         &self,
         request: WindowsImagePreparationRequest,
     ) -> Result<WindowsImagePreparationResult> {
+        if let Some(plan) = &request.updates {
+            plan.validate(&request.image_path)?;
+            anyhow::ensure!(
+                request.iscsi.is_none() && request.mount_root.is_none(),
+                "updates are limited to offline WIM preparation"
+            );
+        }
+        self.prepare_with_updates(request, None)
+    }
+
+    /// Optional updates are restricted to a transactionally mounted WIM.
+    pub fn prepare_with_updates(
+        &self,
+        request: WindowsImagePreparationRequest,
+        manifest: Option<&Path>,
+    ) -> Result<WindowsImagePreparationResult> {
         if let Some(connection) = &request.iscsi {
+            anyhow::ensure!(manifest.is_none(), "updates require an offline WIM");
             return super::windows_iscsi_servicing::prepare(connection, &request);
         }
         validate_request(&request)?;
+
+        let update_stage = (manifest.is_some() || request.updates.is_some())
+            .then(TempDir::new)
+            .transpose()?;
+        let updates = match (manifest, update_stage.as_ref()) {
+            (Some(path), Some(dir)) => {
+                let packages: Vec<WindowsUpdate> = serde_json::from_slice(&fs::read(path)?)?;
+                stage_updates(
+                    path.parent().context("missing manifest directory")?,
+                    &packages,
+                    dir.path(),
+                )?;
+                packages
+            }
+            (None, Some(dir)) => {
+                let plan = request.updates.as_ref().context("missing update plan")?;
+                stage_updates(&plan.directory, &plan.packages, dir.path())?;
+                plan.packages.clone()
+            }
+            _ => Vec::new(),
+        };
 
         let temporary_mount = if request.mount_root.is_none() {
             Some(TempDir::new().context("failed to create temporary DISM mount directory")?)
@@ -132,6 +264,12 @@ impl WindowsImagePreparer {
             .mount_index(&request.image_path, &mount_path, request.image_index)?;
 
         let operation = (|| -> Result<(usize, PathBuf, WindowsBootArmResult)> {
+            if let Some(dir) = &update_stage {
+                for update in &updates {
+                    self.driver_injector
+                        .add_update(&mount_path, &dir.path().join(&update.file))?;
+                }
+            }
             let (resolved_driver_root, _driver_archive_temp) =
                 super::windows_driver_injection::resolve_driver_root(&request.driver_root)?;
             let architecture = windows_image_architecture(&mount_path)?;
@@ -184,7 +322,11 @@ impl WindowsImagePreparer {
 
         if request.commit {
             if let Err(error) = self.driver_injector.commit_mount(&mount_path) {
-                let _ = self.driver_injector.discard_mount(&mount_path);
+                if let Err(cleanup) = self.driver_injector.discard_mount(&mount_path) {
+                    return Err(error.context(format!(
+                        "commit failed and mount discard also failed: {cleanup:#}"
+                    )));
+                }
                 return Err(error).context("failed to commit prepared Windows image");
             }
         } else {
@@ -194,6 +336,8 @@ impl WindowsImagePreparer {
         }
 
         Ok(WindowsImagePreparationResult {
+            cold_boot_validated: false,
+            update_packages: updates,
             image_path: request.image_path.display().to_string(),
             image_index: request.image_index,
             driver_root: request.driver_root.display().to_string(),
@@ -211,6 +355,10 @@ impl WindowsImagePreparer {
         mut request: WindowsImagePreparationRequest,
         allow_empty_drivers: bool,
     ) -> Result<WindowsImagePreparationResult> {
+        anyhow::ensure!(
+            request.updates.is_none(),
+            "updates are unavailable for client volumes"
+        );
         if request.iscsi.is_some() || !request.image_path.is_dir() {
             bail!("an offline Windows volume is required");
         }
@@ -322,6 +470,8 @@ impl WindowsImagePreparer {
             }
         }
         Ok(WindowsImagePreparationResult {
+            cold_boot_validated: false,
+            update_packages: Vec::new(),
             image_path: request.image_path.display().to_string(),
             image_index: 0,
             driver_root: request.driver_root.display().to_string(),
@@ -977,6 +1127,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn updates_are_verified_in_a_private_copy_before_mount() {
+        let src = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let package = src.path().join("kb.msu");
+        fs::write(&package, b"known").unwrap();
+        let mut plan = WindowsUpdatePlan {
+            directory: r"C:\Updates".into(),
+            packages: vec![WindowsUpdate {
+                file: "kb.msu".into(),
+                sha256: format!("{:x}", Sha256::digest(b"known")),
+            }],
+        };
+        let image = Path::new(r"C:\Images\master.wim");
+        plan.validate(image).unwrap();
+        assert!(plan
+            .validate(Path::new(r"\\host\share\master.wim"))
+            .is_err());
+        stage_updates(src.path(), &plan.packages, stage.path()).unwrap();
+        fs::write(&package, b"changed").unwrap();
+        assert_eq!(fs::read(stage.path().join("kb.msu")).unwrap(), b"known");
+        assert!(stage_updates(
+            src.path(),
+            &plan.packages,
+            tempfile::tempdir().unwrap().path()
+        )
+        .is_err());
+        plan.packages[0].file = "../kb.msu".into();
+        assert!(plan.validate(image).is_err());
+    }
+
+    #[test]
     fn reuses_a_registered_nic_matching_the_image_architecture_and_client() {
         let root = tempfile::tempdir().unwrap();
         let windows = root.path().join("Windows");
@@ -1224,6 +1405,7 @@ AddService=WrongArch,0x2,Driver
     #[test]
     fn rejects_zero_image_index_before_servicing() {
         let request = WindowsImagePreparationRequest {
+            updates: None,
             image_path: PathBuf::from("missing.wim"),
             driver_root: PathBuf::from("missing-drivers"),
             mount_root: None,
@@ -1252,6 +1434,7 @@ AddService=WrongArch,0x2,Driver
         fs::write(&image, b"synthetic WIM placeholder").unwrap();
         fs::create_dir(&drivers).unwrap();
         let request = WindowsImagePreparationRequest {
+            updates: None,
             image_path: image,
             driver_root: drivers,
             mount_root: None,
@@ -1288,6 +1471,7 @@ AddService=WrongArch,0x2,Driver
         zip.finish().unwrap();
 
         let request = WindowsImagePreparationRequest {
+            updates: None,
             image_path: image,
             driver_root: zip_path,
             mount_root: None,

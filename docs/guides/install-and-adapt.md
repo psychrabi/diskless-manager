@@ -13,6 +13,20 @@ The administrator-only **Image factory** page builds a new image without writing
 
 Publishing leaves the client's existing assignment in place by default. If **Assign to this client after verification** was selected, the server waits for the client to power off, cleans up the verification resources, then assigns the published image through the normal storage reconciliation path and records the result in the session. If assignment fails, the image stays published and the failure is shown for administrator action; it is not rolled back.
 
+## Maintain a shared Windows image
+
+Assign the same ready snapshot to each client that should boot the shared image. Each client boots its own writable clone and iSCSI target. Keep direct access to the writable master exclusive to the maintenance client. Clients with different boot NICs still need matching drivers in the shared snapshot.
+
+A writable Super session snapshots the master and exports a private ZFS clone to the maintenance client. **Save** publishes the clone's changes as a release snapshot on the same image and moves the maintenance client onto it. Other clients keep their current snapshot until you reassign them. **Discard** removes the private clone and restores the maintenance client's original assignment. The session reserves the master so other clients can continue booting from its published snapshots while maintenance is underway.
+
+If the usual writeback dataset still contains an older clone when you save, the server creates a separate writeback for the new release and retains the old disk.
+
+## Rename and import recovery
+
+Rename is available for images without client assignments or managed descendants. Move client assignments to another image before renaming. Renaming a dataset changes the paths clients and snapshots use to find it.
+
+After an interruption, the server uses the saved rename record to reconcile ZFS with the catalog. It cleans up a failed import only when the volume still carries the matching import ID and is unmounted. Ambiguous cases stay in the recovery log. Inspect the named dataset and its ownership before making manual storage changes.
+
 ## Publishing image versions
 
 Committing a Windows servicing clone and publishing it are separate steps. After a run commits, **Publish version** posts the clone's asset id and a version name to `/api/image-versions/post-commit`. The clone becomes a `ready` master and a version record keeps the base name, version label, OS type, provenance and the authenticated administrator who published it. The source image, its snapshots and every client assignment are left untouched.

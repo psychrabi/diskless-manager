@@ -289,8 +289,37 @@ async fn deleting_an_account_revokes_http_validation_and_websocket_access() {
 }
 
 #[tokio::test]
+async fn last_administrator_cannot_be_demoted_or_deleted() {
+    let (state, app, admin, _) = setup().await;
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            "/api/users/admin",
+            &admin,
+            json!({"role":"user"})
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    let result = crate::persistence::repositories::user::delete(&state.db_pool, "admin")
+        .await
+        .unwrap();
+    assert_eq!(result.rows_affected(), 0);
+    assert_eq!(
+        request(&app, "GET", "/api/users", &admin, json!(null)).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn changing_roles_revokes_existing_sessions() {
     let (state, app, admin, _) = setup().await;
+    // Keep another administrator available after the role change.
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'operator'")
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
     assert_eq!(
         request(
             &app,
@@ -1092,4 +1121,28 @@ async fn network_driver_catalog_mutations_are_admin_only() {
         .await,
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn pxe_management_rejects_operators_unknown_sources_and_conflicting_dhcp() {
+    let (_, app, admin, user) = setup().await;
+    for input in [
+        json!({"action":"install_loaders"}),
+        json!({"action":"proxy","enabled":true}),
+        json!({"action":"cache","id":"alpine-x86_64"}),
+    ] {
+        assert_eq!(
+            request(&app, "POST", "/api/pxe/manage", &user, input).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for input in [
+        json!({"action":"cache","id":"../other"}),
+        json!({"action":"proxy","enabled":true}),
+    ] {
+        assert_eq!(
+            request(&app, "POST", "/api/pxe/manage", &admin, input).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

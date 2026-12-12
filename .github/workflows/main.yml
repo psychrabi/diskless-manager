@@ -117,12 +117,14 @@ jobs:
           mkdir -p release/diskless-manager
           install -m 755 src-tauri/target/release/diskless-manager packaging/install.sh release/diskless-manager/
           install -m 644 systemd/diskless-manager.service release/diskless-manager/
+          install -m 644 systemd/diskless-proxy-dhcp.service release/diskless-manager/
           cp -r dist release/diskless-manager/
           tar -C release -czf diskless-manager-linux-x86_64.tar.gz diskless-manager
           tar -tzf diskless-manager-linux-x86_64.tar.gz > release/contents.txt
           grep -qx diskless-manager/dist/index.html release/contents.txt
           grep -qx diskless-manager/install.sh release/contents.txt
           grep -qx diskless-manager/diskless-manager.service release/contents.txt
+          grep -qx diskless-manager/diskless-proxy-dhcp.service release/contents.txt
           grep -qx diskless-manager/diskless-manager release/contents.txt
 
       - name: Upload server archive

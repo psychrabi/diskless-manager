@@ -1,9 +1,10 @@
+import PxeTools from "./PxeTools";
 import { Controller } from "react-hook-form";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Input } from "../../ui";
 
-const DHCPForm = ({ register, control, errors }) => {
+const DHCPForm = ({ register, control, errors, config, setValue }) => {
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
       <Label htmlFor="dhcp-enabled" className="flex items-center gap-2 text-sm font-medium md:col-span-3">
@@ -24,6 +25,7 @@ const DHCPForm = ({ register, control, errors }) => {
         />
         <span className="ml-2">DHCP Server (Start at boot)</span>
       </Label>
+      <PxeTools control={control} setValue={setValue} config={config} />
       <Input
         label="Start IP"
         register={register("start_ip")}

@@ -26,6 +26,8 @@ use crate::infrastructure::{
 /// Infrastructure implementations are constructed here and injected
 /// into application services.
 pub struct ApplicationServices {
+    /// Limit privileged boot downloads without blocking client mutations.
+    pub pxe_download: tokio::sync::Mutex<()>,
     pub image_backend: Arc<dyn ImageBackend>,
     pub iscsi_backend: IscsiBackend,
     pub iscsi: Arc<dyn IscsiProvisioner>,
@@ -115,6 +117,7 @@ impl ApplicationServices {
             provisioning,
             nvmeof_boot,
             image_copies: ImageCopyRegistry::default(),
+            pxe_download: tokio::sync::Mutex::new(()),
         }
     }
 }

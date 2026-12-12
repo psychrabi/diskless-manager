@@ -7,6 +7,14 @@ use crate::core::image::{
     DriverRevisionStatus, Image, ImageDriverRevision, ImageFormat, ImageKind, OsType,
 };
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct ImageStorageRecovery {
+    pub dataset: String,
+    pub image_id: String,
+    pub old_dataset: Option<String>,
+    pub old_os: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct ImageRepository {
     pool: SqlitePool,
@@ -160,8 +168,18 @@ impl ImageRepository {
         Ok(())
     }
 
-    pub async fn update(&self, image: &Image) -> Result<()> {
-        sqlx::query(
+    pub async fn update(&self, image: &Image, expected: DateTime<Utc>) -> Result<()> {
+        // Preserve the exact SQLite value for compare-and-swap, including
+        // timestamps written by older releases in UTC without an offset.
+        let stored: String = sqlx::query_scalar("SELECT updated_at FROM images WHERE id = ?")
+            .bind(&image.id)
+            .fetch_one(&self.pool)
+            .await?;
+        anyhow::ensure!(
+            parse_image_datetime(&stored)? == expected,
+            "image changed during update"
+        );
+        let result = sqlx::query(
             r#"
             UPDATE images
             SET
@@ -176,9 +194,8 @@ impl ImageRepository {
                 parent_id = ?,
                 source_snapshot = ?,
                 checksum = ?,
-                is_default = ?,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND updated_at = ?
             "#,
         )
         .bind(&image.name)
@@ -193,12 +210,83 @@ impl ImageRepository {
         .bind(&image.parent_id)
         .bind(&image.source_snapshot)
         .bind(&image.checksum)
-        .bind(if image.is_default { 1_i64 } else { 0_i64 })
         .bind(image.updated_at.to_rfc3339())
         .bind(&image.id)
+        .bind(stored)
         .execute(&self.pool)
         .await?;
 
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "image changed or disappeared during update"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn reserve_rename(
+        &self,
+        image: &Image,
+        destination: &str,
+        restore_os: bool,
+    ) -> Result<()> {
+        let result = sqlx::query(
+            "INSERT INTO image_storage_recovery (dataset, image_id, old_dataset, old_os)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM clients
+                 WHERE master IN (?1, ?3) OR writeback IN (?1, ?3)
+                    OR block_device IN ('/dev/zvol/' || ?1, '/dev/zvol/' || ?3)
+                    OR substr(snapshot, 1, length(?3) + 1) = ?3 || '@'
+                    OR substr(snapshot, 1, length(?1) + 1) = ?1 || '@'
+             ) AND NOT EXISTS (SELECT 1 FROM images WHERE parent_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM image_storage_recovery WHERE dataset = ?3 OR old_dataset = ?1)"
+        )
+        .bind(destination)
+        .bind(&image.id)
+        .bind(&image.name)
+        .bind(restore_os.then(|| image.os_type.as_str()))
+        .execute(&self.pool)
+        .await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "image has boot assignments, dependent images, or pending recovery"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn reserve_image_volume(&self, dataset: &str, image_id: &str) -> Result<()> {
+        let result = sqlx::query(
+            "INSERT INTO image_storage_recovery (dataset, image_id)
+             SELECT ?1, ?2 WHERE NOT EXISTS (
+                 SELECT 1 FROM image_storage_recovery WHERE old_dataset = ?1
+             )
+             ON CONFLICT(dataset) DO UPDATE SET image_id = excluded.image_id
+             WHERE image_storage_recovery.old_dataset IS NULL",
+        )
+        .bind(dataset)
+        .bind(image_id)
+        .execute(&self.pool)
+        .await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "dataset has pending rename recovery"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn image_storage_recovery(&self) -> Result<Vec<ImageStorageRecovery>> {
+        Ok(sqlx::query_as(
+            "SELECT dataset, image_id, old_dataset, old_os FROM image_storage_recovery",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn clear_storage_recovery(&self, dataset: &str) -> Result<()> {
+        sqlx::query("DELETE FROM image_storage_recovery WHERE dataset = ?")
+            .bind(dataset)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -258,7 +346,7 @@ impl ImageRepository {
             .map_or(dataset, |(parent, _)| parent);
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM super_master_reservations
-             WHERE dataset = ?1 OR substr(dataset, 1, length(?1) + 1) = ?1 || '/')",
+             WHERE dataset = ?1 OR working_clone = ?1 OR substr(dataset, 1, length(?1) + 1) = ?1 || '/')",
         )
         .bind(dataset)
         .fetch_one(&self.pool)
@@ -352,6 +440,55 @@ impl ImageRepository {
         id: &str,
         prune_missing_storage_revisions: bool,
     ) -> Result<bool> {
+        if !prune_missing_storage_revisions {
+            let assigned: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM images i JOIN clients c
+                 ON c.master = i.name OR c.writeback = i.name
+                 WHERE i.id = ? AND i.kind != 'snapshot')",
+            )
+            .bind(id)
+            .fetch_one(&mut **transaction)
+            .await?;
+            anyhow::ensure!(
+                !assigned,
+                "cannot delete image while clients are assigned to it"
+            );
+
+            let in_use: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM windows_revision_boot_tests t
+                 JOIN windows_image_driver_revisions r ON r.id = t.revision_id
+                 WHERE t.status = 'candidate' AND (t.candidate_image_id = ?1 OR r.revision_image_id = ?1))
+                 OR EXISTS(SELECT 1 FROM windows_image_driver_revisions
+                           WHERE revision_image_id = ?1 AND status = 'preparing')",
+            )
+            .bind(id)
+            .fetch_one(&mut **transaction)
+            .await?;
+            anyhow::ensure!(
+                !in_use,
+                "cannot delete image: driver preparation or a boot test is still active"
+            );
+
+            // A failed attempt without output or test history owns no storage.
+            sqlx::query(
+                "DELETE FROM windows_image_driver_revisions
+                 WHERE source_image_id = ? AND status = 'failed' AND revision_image_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM windows_revision_boot_tests
+                                 WHERE revision_id = windows_image_driver_revisions.id)",
+            )
+            .bind(id)
+            .execute(&mut **transaction)
+            .await?;
+        }
+        // Output IDs have no foreign key. Invalidate the cached result so a
+        // subsequent adaptation can rebuild it instead of reusing a deleted disk.
+        sqlx::query(
+            "UPDATE windows_image_driver_revisions SET status = 'failed', revision_image_id = NULL, updated_at = ? WHERE revision_image_id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&mut **transaction)
+        .await?;
         // Preserve historical test results when their candidate image is removed.
         sqlx::query("UPDATE windows_revision_boot_tests SET candidate_image_id = NULL WHERE candidate_image_id = ?")
             .bind(id)
@@ -372,13 +509,6 @@ impl ImageRepository {
                 .bind(id)
                 .execute(&mut **transaction)
                 .await?;
-            sqlx::query(
-                "UPDATE windows_image_driver_revisions SET status = 'failed', revision_image_id = NULL, updated_at = ? WHERE revision_image_id = ? AND status != 'failed'",
-            )
-            .bind(Utc::now().to_rfc3339())
-            .bind(id)
-            .execute(&mut **transaction)
-            .await?;
             // If the underlying disk is gone, Super sessions that only exist to
             // reference it cannot be preserved; detach or drop them so the
             // metadata can be removed.
@@ -872,6 +1002,78 @@ mod delete_missing_storage_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_adapted_image_releases_only_unused_revisions_atomically() {
+        let pool = pool().await;
+        let repo = ImageRepository::new(pool.clone());
+        insert_image(&repo, "base", "pool/base").await;
+        insert_image(&repo, "adapt", "pool/adapt").await;
+        sqlx::query("INSERT INTO windows_image_driver_revisions
+            (id, source_image_id, source_snapshot, revision_image_id, driver_set_hash, status, created_at, updated_at) VALUES
+            ('output','base','snap','adapt','hash','awaiting-test','2026-10-12T00:00:00Z','2026-10-12T00:00:00Z'),
+            ('retry','adapt','snap',NULL,'hash','failed','2026-10-12T00:00:00Z','2026-10-12T00:00:00Z')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO windows_revision_boot_tests
+            (id,revision_id,test_client_id,expected_nic_id,candidate_image_id,candidate_snapshot,status,created_at)
+            VALUES ('test','output','pc','nic','adapt','snap','candidate','')")
+            .execute(&pool).await.unwrap();
+        assert!(repo
+            .delete("adapt")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("boot test"));
+        sqlx::query("UPDATE windows_revision_boot_tests SET status='failed'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO clients(id,name,mac,ip,master,created_at,updated_at)
+            VALUES ('pc','pc','02:00:00:00:00:01','192.0.2.2','pool/adapt','','')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(repo
+            .delete("adapt")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("clients are assigned"));
+        sqlx::query("UPDATE clients SET master='pool/base'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (tx, _) = repo.begin_delete("adapt", false, &[]).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(repo.list_driver_revisions("adapt").await.unwrap().len(), 1);
+        assert_eq!(
+            repo.list_driver_revisions("base").await.unwrap()[0]
+                .revision_image_id
+                .as_deref(),
+            Some("adapt")
+        );
+
+        assert!(repo.delete("adapt").await.unwrap());
+        assert!(repo
+            .list_driver_revisions("adapt")
+            .await
+            .unwrap()
+            .is_empty());
+        let revisions = repo.list_driver_revisions("base").await.unwrap();
+        assert_eq!(revisions[0].status, DriverRevisionStatus::Failed);
+        assert!(revisions[0].revision_image_id.is_none());
+        let test: (String, Option<String>) = sqlx::query_as(
+            "SELECT status,candidate_image_id FROM windows_revision_boot_tests WHERE id='test'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(test, ("failed".into(), None));
     }
 
     #[tokio::test]

@@ -53,7 +53,7 @@ use crate::api::handlers::{
         status as network_driver_status, submit_report as submit_network_driver_report,
     },
     nvmeof::{inspect_nvmeof_boot, prepare_nvmeof_boot, remove_nvmeof_boot},
-    pxe::select_network_drivers,
+    pxe::{manage_pxe, proxy_status, select_network_drivers},
     reconciliation::{
         inspect_storage_reconciliation, list_pending_client_recoveries,
         repair_storage_reconciliation, retry_pending_client_recovery,
@@ -113,7 +113,8 @@ fn request_timeout_for(path: &str) -> Duration {
         "/api/images/linux-builder/preflight" | "/api/images/linux-builder/build" => {
             Duration::from_secs(3900)
         }
-        "/api/pxe/windows/prepare-image"
+        "/api/pxe/manage"
+        | "/api/pxe/windows/prepare-image"
         | "/api/pxe/windows/prepare-image/remote"
         | "/api/pxe/windows/prepare-image/remote/catalog"
         | "/api/pxe/windows/prepare-image/managed" => Duration::from_secs(3900),
@@ -607,6 +608,7 @@ fn system_routes() -> Router<AppState> {
 
 fn network_driver_routes() -> Router<AppState> {
     Router::new()
+        .route("/api/pxe/manage", get(proxy_status).post(manage_pxe))
         .route(
             "/api/pxe/network-drivers",
             get(list_network_drivers).post(import_network_driver),

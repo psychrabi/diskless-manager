@@ -1,9 +1,10 @@
+import { useSidebar } from "@/components/ui/sidebar-context";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { Boxes } from "lucide-react";
 import {
   Sidebar as SidebarRoot, SidebarContent, SidebarFooter, SidebarGroup,
   SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuButton,
-  SidebarMenuItem, SidebarRail, SidebarSeparator, useSidebar,
+  SidebarMenuItem, SidebarRail, SidebarSeparator,
 } from "@/components/ui/sidebar";
 import { navSections } from "./navigation";
 import NavUser from "./NavUser";

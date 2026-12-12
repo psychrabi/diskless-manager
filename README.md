@@ -134,6 +134,126 @@ sudoers rule and validates it before replacing the existing rule. Retry
 **Authorize** in the browser afterwards; an existing grant returns
 **Already Authorized**.
 
+### Mixed-architecture live boot
+
+In **Settings → Live Boot**, add one entry per kernel architecture. Existing
+entries default to **Any architecture**. Review them before enabling a mixed
+fleet. With enrollment closed, an unknown machine boots the first matching
+entry after 15 seconds. A failed boot returns to manual selection. With no
+match, only shell and reboot are available.
+
+For UEFI Secure Boot, supply the distribution's matching signed shim URL
+alongside its signed kernel. This is a separate step from the DHCP shim
+that starts iPXE. The iPXE build must support the shim command. BIOS skips
+the distribution shim. Verify the complete chain on each target firmware.
+Use public boot URLs without credentials because unknown clients receive
+the generated script.
+
+**Add distribution** fills in a preset for Alpine live or a Debian, Ubuntu
+Server, Fedora or Rocky Linux installer. Verify the architecture and URLs
+before saving. These are editable release recipes. Ubuntu Server uses the
+24.04.5 ISO, so review the ISO URL when the 24.04 netboot tree changes.
+Allow outbound HTTPS from the boot environment or use a compatible mirror.
+Installers may write local disks. Put your preferred unattended default first.
+
+### Provisioning PXE files
+
+In **Settings → DHCP**, select **Use the signed x64 and ARM64 shims** if
+needed, then **Install and fill bootloader paths**. The server verifies
+downloads before installing them in `ipxe-2.0.0/` under the TFTP root. The
+existing paths remain active until you review the fields and save DHCP.
+Keep the server's boot directories restricted to trusted administrators.
+
+In **Settings → Live Boot**, select a distribution and **Cache and add
+distribution**. The server downloads the matching kernel and initramfs, or
+verifies and reuses an existing pair. The new entry points to the server
+HTTP root. Review it and save Live Boot settings. Only **Add distribution**
+uses the optional custom mirror field.
+
+#### Optional CLI provisioning
+
+Use the server account's current configuration file. These commands read the
+specified TOML directly. Confirm the roots match the running server and that
+the account can write them. Only use directories controlled by trusted admins.
+
+```sh
+config="$HOME/.config/com.diskless.local/config.toml"
+diskless-manager pxe-loaders "$config"
+diskless-manager pxe-cache "$config" alpine-x86_64
+```
+
+The loader command verifies pinned SHA-256 values for the iPXE 2.0.0 release
+archive and both iPXE 16.1 shims. It needs tar and gzip. It refuses to replace
+different existing files. Back those up outside the TFTP tree before updating.
+Select the resulting files in DHCP settings.
+
+| Firmware | Loader | Optional first stage |
+| --- | --- | --- |
+| BIOS | `undionly.kpxe` | |
+| IA32 | `ipxe.efi` | |
+| x86_64 | `x86_64-sb/snponly.efi` | `x86_64-sb/snponly-shimx64.efi` |
+| ARM64 | `arm64-sb/snponly.efi` | `arm64-sb/snponly-shimaa64.efi` |
+
+The cache command publishes a kernel, initrd and SHA256SUMS together under
+`live-cache/<id>/` in the HTTP root. Use the ID shown in the distribution
+catalog in `src/schema/liveCatalog.json`. Set **Local cache URL** to the public base, for example
+`http://192.168.1.250/live-cache`, before adding the preset. To refresh,
+move the old directory aside first. The recorded checksums describe downloaded
+bytes. They do not authenticate distribution releases. The installer repository,
+ISO or Alpine modloop still needs a reachable mirror.
+
+Reapply HTTP configuration to regenerate the managed dispatcher. It probes up
+to 64 interfaces for DHCP and a boot server. It sends the selected adapter's
+MAC for enrollment and keeps that identity for storage. A denied enrollment
+or failed storage login never triggers a switch to a different MAC.
+
+### Optional proxy DHCP
+
+Use this mode when the router assigns leases. Reserve client addresses there.
+Install dnsmasq with the host package manager and avoid starting its default
+instance on the PXE interface. Clear **DHCP Server** in settings, save, and
+stop and disable the existing ISC DHCP unit on the selected LAN before enabling
+the proxy. Saving the checkbox alone does not stop a running system service.
+
+In **Services**, stop ISC DHCP and turn off **Starts on boot**. In
+**Settings → DHCP**, select **Activate proxy DHCP** and confirm. After
+changing settings, save first and select **Reapply proxy DHCP**. The server
+tests the generated configuration before publishing it and attempts to
+restore the previous file and service state if activation fails. Select
+**Stop proxy DHCP** before switching back to ISC. The packaged proxy unit,
+dnsmasq and permission to manage systemd and write `/etc` are required.
+
+For CLI configuration, use the same configuration path as above.
+
+```sh
+diskless-manager proxy-dhcp "$config" > proxy.conf &&
+  dnsmasq --test --conf-file=proxy.conf &&
+  sudo install -m 0644 proxy.conf /etc/diskless-proxy-dhcp.conf &&
+  sudo systemctl enable --now diskless-proxy-dhcp.service
+```
+
+The optional unit only supplies boot information. Setup checks that it is
+running, ISC DHCP is stopped and the installed file matches saved settings.
+Regenerate, validate, reinstall and restart the proxy after changing network
+or loader settings. Disable and stop the proxy before returning to ISC DHCP.
+
+### Windows preparation evidence
+
+In **Image Management → Prepare Windows Network-Boot Image**, check the
+worker and choose **WIM file on worker**. Select **Add update package**,
+enter the worker-local update directory and supply the filenames and trusted
+SHA-256 hashes in prerequisite order. Select drivers, run **Dry Run**, and
+check the result before **Prepare and Commit**. Use a backed-up WIM. The
+worker needs the updated helper and locally staged CAB/MSU packages. The
+browser sends only the package list, directory and hashes. No JSON manifest
+is needed for this workflow. Managed client volumes do not accept these updates.
+
+After preparing an image, use **Download preparation report** in the Windows
+servicing dialog. The JSON summarizes drivers, registry changes, warnings,
+staging cleanup and matching revision boot tests. Offline preparation never
+claims a cold boot. See the [Windows helper guide](tools/windows-servicer/README.md)
+for ordered, hash-verified updates on local WIM files.
+
 ## Configuration and application data
 
 On Linux, application data lives in the backend account's

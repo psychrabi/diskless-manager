@@ -356,9 +356,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
           setPreparingWindowsDrivers(false);
         }
       }
-      // A client assigned a master image with no snapshot boots that image
-      // directly. Saving such an assignment starts the managed Super flow so a
-      // pre-super checkpoint protects the master before it is written to.
+      // Start managed maintenance for a new assignment without a release snapshot.
       const masterOnlyAssignment =
         Boolean(request.master) &&
         request.master !== "pending" &&
@@ -372,7 +370,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
       if (masterOnlyAssignment && masterOnlyAssignmentChanged) {
         startSuper = await confirm({
           title: "Boot in Super Session Mode",
-          description: `${data.name} is assigned a master image with no snapshot, so it will boot directly from the master in Super session mode. A pre-super checkpoint is created before the session starts, and saving publishes a new snapshot.`,
+          description: `${data.name} is assigned a master image with no snapshot, so Super mode will boot a private working disk. Saving publishes a release snapshot on the assigned image.`,
           confirmText: "Save and Start Super",
           cancelText: "Cancel",
           confirmVariant: "primary",
@@ -440,7 +438,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
       if (startSuper && savedClientId) {
         try {
           await enterSuper(savedClientId, { verification_only: false, confirmed: true });
-          success("Client Management", "Super session started; a pre-super checkpoint protects the master image.");
+          success("Client Management", "Super session started with a private working disk.");
         } catch (superError) {
           // The assignment is already saved. Report the failed session without
           // pretending the save itself failed or rolling the assignment back.

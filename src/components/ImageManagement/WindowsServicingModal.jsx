@@ -1,3 +1,6 @@
+import WindowsUpdates from "./WindowsUpdates";
+import { windowsUpdates } from "@/schema/windowsUpdates";
+import { downloadWindowsReport } from "./windowsBuildReport";
 import {
   getDriverReadiness,
   listMasters,
@@ -170,6 +173,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
   );
   const [remember, setRemember] = useState(Boolean(saved));
   const [form, setForm] = useState(saved?.form ?? DEFAULTS);
+  const [updatePlan, setUpdatePlan] = useState(null);
   const [worker, setWorker] = useState(null);
   const [result, setResult] = useState(null);
   const [checking, setChecking] = useState(false);
@@ -304,6 +308,12 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
     return imageMode === "managed" && form.newName.trim() && !computerNameError && !preparing;
   }, [imageMode, form.newName, computerNameError, preparing]);
 
+  const updates = imageMode === "wim" ? updatePlan : null;
+  const validation = updates && windowsUpdates.safeParse({ image: form.imagePath.trim(), ...updates });
+  const updateProblem = updates && (!worker?.wim_updates
+    ? "The selected worker must support WIM updates."
+    : validation.error?.issues[0]?.message);
+
   const canRun = useMemo(() => {
     const driverReady =
       driverSource === "catalog"
@@ -324,12 +334,14 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
             form.portal.trim()
           : form.imagePath.trim() && Number(form.imageIndex) > 0) &&
         !computerNameError &&
+        !updateProblem &&
         driverReady
     );
   }, [
     worker,
     form,
     driverSource,
+    updateProblem,
     selectedDriverIds,
     imageMode,
     personalizationPlan,
@@ -338,6 +350,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
 
   const update = (field, value) => {
     setForm((current) => ({ ...current, [field]: value }));
+    if (["host", "username", "executablePath", "imagePath"].includes(field)) setUpdatePlan(null);
     if (["host", "username", "password", "executablePath"].includes(field)) {
       setWorker(null);
     }
@@ -361,6 +374,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
   });
 
   const manualPreparation = (commit) => ({
+    ...(updates && { updates }),
     image_path: form.imagePath.trim(),
     driver_root: form.driverRoot.trim(),
     image_index: Number(form.imageIndex),
@@ -457,6 +471,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
         description:
           imageMode === "managed"
             ? "This will clone the selected snapshot, prepare its NIC drivers, and save a new image and snapshot after disconnecting the worker. The source image stays intact. Continue?"
+            : updates ? `This will apply ${updates.packages.length} update package(s), install drivers and commit the WIM. Continue?`
             : "This will install the selected driver package(s), arm the offline SYSTEM hive for network boot, and commit the WIM. Test with Dry Run first. Continue?",
         confirmText: "Prepare and Commit",
         cancelText: "Cancel",
@@ -483,6 +498,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
       } else if (driverSource === "catalog") {
         response = await prepareWindowsImageRemoteCatalog({
           ...remoteIdentity(),
+          ...(updates && { updates }),
           image_path: form.imagePath.trim(),
           image_index: Number(form.imageIndex),
           commit,
@@ -498,6 +514,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
 
       const preparation = response.preparation || response;
       setResult({
+        revision: response.revision,
         preparation,
         image: response.image,
         snapshot: response.snapshot,
@@ -528,6 +545,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
   const resetAndClose = () => {
     if (preparing || checking) return;
     setWorker(null);
+    setUpdatePlan(null);
     setResult(null);
     if (!remember) {
       setForm(DEFAULTS);
@@ -736,6 +754,7 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
                 onChange={(event) => update("imageIndex", Number(event.target.value))}
               />
             </div>
+            <WindowsUpdates value={updates} onChange={setUpdatePlan} supported={worker?.wim_updates} problem={updateProblem} />
           </div>
           )}
         </section>
@@ -974,6 +993,12 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
         )}
 
         </fieldset>
+        {preparing && updates && (
+          <div role="status" className="grid gap-2 text-sm">
+            Verifying {updates.packages.length} update package(s) and servicing the WIM…
+            <progress className="w-full" aria-label="Servicing WIM" />
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2 border-t pt-4">
           <Button
             variant="outline"
@@ -1019,6 +1044,9 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
                   {preparationResult.drivers_added} INF package(s) processed ·
                   index {preparationResult.image_index}
                 </p>
+                {preparationResult.update_packages?.length > 0 && (
+                  <p className="mt-1 text-sm">Updates {preparationResult.committed ? "committed" : "tested and discarded"} · {preparationResult.update_packages.map((item) => item.file).join(", ")}</p>
+                )}
                 {result.image && (
                   <p className="mt-1 text-sm">                  Saved {result.image.name}@{result.snapshot?.name}. Select this image and snapshot for the client’s boot test. {published ? `(published version ${published.name}@${published.version})` : ''}</p>
                 )}
@@ -1083,6 +1111,13 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
               >
                 {preparationResult.committed ? "Committed" : "Discarded"}
               </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <Button type="button" variant="outline" onClick={() => downloadWindowsReport(result)}>
+                Download preparation report
+              </Button>
+              <span className="text-xs text-muted-foreground">Offline servicing cannot confirm a cold boot.</span>
             </div>
 
             {result.staging && !result.staging.cleanupSucceeded && (

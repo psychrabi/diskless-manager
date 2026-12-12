@@ -23,6 +23,13 @@ fn init_logging() {
 #[tokio::main]
 async fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("proxy-dhcp" | "pxe-loaders" | "pxe-cache") => {
+            if let Err(error) = pxe_admin().await {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some("authorize") => {
             if std::env::args().len() != 2 {
                 eprintln!("Usage: diskless-manager authorize (run as the server account)");
@@ -77,4 +84,19 @@ async fn main() {
         error!("Application startup failed: {error:#}");
         std::process::exit(1);
     }
+}
+
+async fn pxe_admin() -> anyhow::Result<()> {
+    use app_lib::{core::config::Settings, infrastructure::pxe::assets};
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    anyhow::ensure!(args.len() == if args[0] == "pxe-cache" {3} else {2}, "usage: diskless-manager proxy-dhcp|pxe-loaders <config.toml> or pxe-cache <config.toml> <distribution-id>");
+    let path = std::path::Path::new(&args[1]);
+    anyhow::ensure!(path.is_file(), "expected an existing configuration file");
+    let settings = Settings::load(path)?;
+    match args[0].as_str() {
+        "proxy-dhcp" => print!("{}", app_lib::proxy_dhcp(&settings)?),
+        "pxe-loaders" => assets::install_loaders(settings.tftp.root_dir.into()).await?,
+        _ => assets::cache_distribution(settings.http.root_dir.into(), &args[2]).await?,
+    }
+    Ok(())
 }

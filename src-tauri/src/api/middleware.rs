@@ -294,7 +294,11 @@ fn user_request_is_allowed(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::DELETE)
         && !matches!(
             path,
-            "/api/services/install" | "/api/system/restart-manager"
+            "/api/services/install"
+                | "/api/system/restart-manager"
+                | "/api/system/initialize"
+                | "/api/system/cache/clear"
+                | "/api/system/network/apply"
         )
         && !(path.starts_with("/api/clients/") && path.ends_with("/chap/rotate"))
         && !(path == "/api/system/settings" && matches!(method, &Method::PUT | &Method::PATCH))
@@ -390,10 +394,6 @@ mod tests {
             &Method::POST,
             "/api/services/http/start"
         ));
-        assert!(user_request_is_allowed(
-            &Method::POST,
-            "/api/system/network/apply"
-        ));
         assert!(!user_request_is_allowed(&Method::DELETE, "/api/clients/id"));
         assert!(!user_request_is_allowed(
             &Method::PUT,
@@ -410,6 +410,17 @@ mod tests {
         let path = "/api/system/restart-manager";
         assert!(!is_public_endpoint(&Method::POST, path));
         assert!(!user_request_is_allowed(&Method::POST, path));
+    }
+
+    #[test]
+    fn operator_cannot_apply_host_network_or_maintenance_changes() {
+        for path in [
+            "/api/system/initialize",
+            "/api/system/cache/clear",
+            "/api/system/network/apply",
+        ] {
+            assert!(!user_request_is_allowed(&Method::POST, path));
+        }
     }
 
     #[test]

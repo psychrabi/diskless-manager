@@ -74,26 +74,21 @@ pub async fn get_server_status(
 pub async fn initialize_server(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let settings = state.settings.read().await;
-
-    // Create directories
-    if std::fs::create_dir_all(&settings.tftp.root_dir).is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    if std::fs::create_dir_all(&settings.iscsi.targets_dir).is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    if std::fs::create_dir_all(&settings.nfs.exports_dir).is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    if std::fs::create_dir_all(&settings.samba.share_path).is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    if std::fs::create_dir_all(&settings.storage.images_dir).is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    if std::fs::create_dir_all(&settings.storage.snapshots_dir).is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    let settings = state.settings.read().await.clone();
+    for directory in [
+        std::path::Path::new(&settings.tftp.root_dir),
+        std::path::Path::new(&settings.iscsi.targets_dir),
+        std::path::Path::new(&settings.nfs.exports_dir),
+        std::path::Path::new(&settings.samba.share_path),
+        std::path::Path::new(&settings.storage.images_dir),
+        std::path::Path::new(&settings.storage.snapshots_dir),
+    ] {
+        tokio::fs::create_dir_all(directory)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "Failed to initialize server directory");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
     }
 
     Ok(Json(
@@ -110,27 +105,38 @@ pub async fn check_dependencies(
 }
 
 pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
+    use tokio::{io::AsyncWriteExt, process::Command};
 
-    // Flush filesystem buffers
-    let _ = Command::new("sync").output();
+    let sync = Command::new("sync")
+        .status()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !sync.success() {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
-    // Write 3 to drop_caches via sudo tee (requires root)
     let mut child = Command::new("sudo")
         .args(["-n", "tee", "/proc/sys/vm/drop_caches"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"3\n");
-    }
-
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    stdin
+        .write_all(b"3\n")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(stdin);
     let status = child
         .wait()
+        .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     if status.success() {

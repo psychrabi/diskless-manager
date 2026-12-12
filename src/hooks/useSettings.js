@@ -59,7 +59,7 @@ export const useSettings = () => {
         config,
         toastTitle: "DHCP Settings",
         successMessage: "DHCP configuration saved successfully",
-        serviceName: "dhcp",
+        serviceName: config.enabled === false ? null : "dhcp",
         getErrorMessage: (err) =>
           `Failed to configure DHCP server: ${err?.message ?? err}`,
       }),

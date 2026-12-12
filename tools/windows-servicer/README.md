@@ -8,6 +8,39 @@ service host, and WinPE entry points) and `diskless-windows-servicer-gui.exe`
 no arguments. The `winpe` build provides a native operator window for NIC
 inventory and network diagnostics. It can also service an existing Windows image in a private PXE adaptation session. See the [WinPE diagnostics guide](client-report/BUILD-WINPE.md#interactive-winpe-gui) and the [WinPE image servicing guide](../../src-tauri/src/infrastructure/pxe/installer/BUILD-WINPE.md#service-an-existing-image-in-winpe).
 
+## Apply updates while preparing a WIM
+
+For browser operation, install the updated helper and check the worker in the
+Windows servicing dialog. Choose **WIM file on worker** and **Add update package**.
+Enter the folder and the ordered CAB/MSU filenames with trusted SHA-256 values.
+Use **Dry Run** before committing. The worker advertises `wim_updates` and
+accepts a dedicated `prepare-updated-wim` JSON command. An older helper cannot
+silently skip the requested updates.
+
+### Local CLI alternative
+
+On the Windows servicing host, place trusted CAB or MSU updates next to
+`updates.json`. Use an array in prerequisite order, with one object per
+package. Replace the placeholder with the expected SHA-256 from a trusted
+source. The manifest accepts up to 32 distinct filenames. Use only ASCII
+letters, digits, dots, underscores and hyphens.
+
+```json
+[{"file":"kb-example.msu","sha256":"<64 hexadecimal characters>"}]
+```
+
+```powershell
+.\diskless-windows-servicer.exe prepare C:\Images\install.wim C:\Drivers --index 1 --updates C:\Updates\updates.json
+```
+
+The helper checks all staged copies before mounting, runs DISM Add-Package
+in manifest order, then injects drivers and prepares the SYSTEM hive. A dry
+run discards the mount. For a reviewed backup copy, add `--commit` immediately
+before `--updates`. Keep the manifest option last. Inspect the JSON result for
+`update_packages`, `committed` and the boot plan. A package failure aborts
+the transaction. This local option is unavailable on iSCSI and client volumes.
+Use packages matching the Windows release, build and architecture.
+
 ## Prepare a reference PC
 
 1. Run `diskless-windows-servicer-gui.exe` (or `diskless-windows-servicer.exe`

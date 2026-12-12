@@ -24,7 +24,7 @@ usage: diskless-windows-servicer <command> [args]
 commands:
   capabilities                       print the capability JSON
   version                            print the helper version JSON
-  prepare | merge-nic-drivers        service an offline Windows image (JSON on stdin, or: merge-nic-drivers <image> <drivers.zip|dir> [--index N] [--commit])
+  prepare | merge-nic-drivers        service an offline Windows image (JSON on stdin, or: merge-nic-drivers <image> <drivers.zip|dir> [--index N] [--commit] [--updates manifest.json])
   prepare-volume | adapt-volume      service a job-owned volume (JSON on stdin)
   check-volume | check-volume-local  volume safety checks (JSON on stdin)
   list-boot-nics                     list local network adapters as JSON
@@ -104,7 +104,13 @@ pub fn run() -> i32 {
             println!("{USAGE}");
             0
         }
-        Some(command @ ("prepare" | "merge-nic-drivers" | "prepare-volume" | "adapt-volume")) => {
+        Some(
+            command @ ("prepare-updated-wim"
+            | "prepare"
+            | "merge-nic-drivers"
+            | "prepare-volume"
+            | "adapt-volume"),
+        ) => {
             let extra_args: Vec<String> = std::env::args().skip(2).collect();
             match run_prepare(command, &extra_args) {
                 Ok(result) => write_json(&WindowsServicerResponse {
@@ -516,6 +522,16 @@ fn run_prepare(
     command: &str,
     extra_args: &[String],
 ) -> anyhow::Result<WindowsImagePreparationResult> {
+    let (extra_args, manifest) = match extra_args {
+        [args @ .., flag, path] if flag == "--updates" => {
+            anyhow::ensure!(
+                matches!(command, "prepare" | "merge-nic-drivers") && !args.is_empty(),
+                "updates require a local offline WIM and driver directory"
+            );
+            (args, Some(std::path::Path::new(path)))
+        }
+        _ => (extra_args, None),
+    };
     let request = if !extra_args.is_empty() {
         parse_prepare_args(command, extra_args)?
     } else {
@@ -525,7 +541,22 @@ fn run_prepare(
         })?
     };
 
+    anyhow::ensure!(
+        (command == "prepare-updated-wim") == request.updates.is_some(),
+        "use the dedicated WIM update command with an update plan"
+    );
     let preparer = WindowsImagePreparer::new()?;
+    if manifest.is_some() {
+        anyhow::ensure!(
+            request.image_path.is_file()
+                && request
+                    .image_path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wim")),
+            "updates require an offline WIM file"
+        );
+        return preparer.prepare_with_updates(request, manifest);
+    }
     if matches!(command, "prepare-volume" | "adapt-volume") {
         preparer.prepare_volume(request, command == "adapt-volume")
     } else if command == "merge-nic-drivers" && request.image_path.is_dir() {
@@ -573,6 +604,7 @@ fn parse_prepare_args(
     let driver_root = driver_root
         .ok_or_else(|| anyhow::anyhow!("{command} requires <image-path> <driver-root>"))?;
     Ok(WindowsImagePreparationRequest {
+        updates: None,
         image_path,
         driver_root,
         mount_root: None,

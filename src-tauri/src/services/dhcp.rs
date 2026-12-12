@@ -146,7 +146,26 @@ impl DhcpService {
         Ok(())
     }
 
+    /// The proxy runs independently of the address allocator. Require both
+    /// a matching configuration and an active unit before accepting setup.
+    pub async fn proxy_ready(&self) -> anyhow::Result<bool> {
+        let expected = proxy_dhcp(&self.settings)?;
+        let installed = tokio::fs::read_to_string("/etc/diskless-proxy-dhcp.conf").await?;
+        Ok(installed == expected
+            && is_systemd_service_running("diskless-proxy-dhcp").await?
+            && !is_systemd_service_running(crate::platform::detect().dhcp_service()).await?)
+    }
+
+    pub(super) async fn ensure_proxy_stopped(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !is_systemd_service_running("diskless-proxy-dhcp").await?,
+            "stop diskless-proxy-dhcp before starting the ISC DHCP server"
+        );
+        Ok(())
+    }
+
     pub async fn start(&self) -> anyhow::Result<()> {
+        self.ensure_proxy_stopped().await?;
         // Ensure on-disk dhcpd.conf and clients.conf are current and valid
         // before attempting to start the daemon. This self-heals stale
         // configuration (e.g. missing subnet declarations).
@@ -165,6 +184,7 @@ impl DhcpService {
     }
 
     pub async fn reload(&self) -> anyhow::Result<()> {
+        self.ensure_proxy_stopped().await?;
         // Validate the on-disk configuration before restarting so a broken
         // dhcpd.conf does not leave the service dead.
         self.generate_config().await?;
@@ -177,6 +197,7 @@ impl DhcpService {
     /// Refresh reservations after a client edit. Installation validates both
     /// files and rolls back on failure before the daemon can be restarted.
     pub async fn reload_clients(&self) -> anyhow::Result<()> {
+        self.ensure_proxy_stopped().await?;
         validate_dhcp_config(&self.settings.dhcp)?;
         validate_server_consistency(&self.settings)?;
         if self.settings.server.interface.is_empty() {
@@ -317,7 +338,7 @@ fn render_architecture_branches(config: &DhcpConfig) -> String {
         filename "{}";
     }} elsif option client-architecture = 00:06 {{
         filename "{}";
-    }} elsif option client-architecture = 00:07 {{
+    }} elsif option client-architecture = 00:07 or option client-architecture = 00:09 {{
         filename "{}";
     }}"#,
         config.boot_file_legacy,
@@ -596,7 +617,97 @@ fn validate_interface_name(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Render a separate dnsmasq instance that provides PXE information only.
+/// The existing router retains address allocation. Never run both DHCP modes.
+pub fn proxy_dhcp(settings: &Settings) -> anyhow::Result<String> {
+    let d = &settings.dhcp;
+    anyhow::ensure!(
+        !d.enabled,
+        "disable managed ISC DHCP before using proxy DHCP"
+    );
+    validate_dhcp_config(d)?;
+    validate_server_consistency(settings)?;
+    anyhow::ensure!(
+        !settings.server.interface.is_empty(),
+        "select at least one LAN interface"
+    );
+    let mut out = String::from("port=0\nbind-dynamic\n");
+    for nic in &settings.server.interface {
+        validate_interface_name(nic)?;
+        out.push_str(&format!("interface={}\n", nic.trim()));
+    }
+    let host = parse_ipv4("next_server_ip", &d.next_server_ip)?;
+    out.push_str(&format!(
+        "dhcp-range={},proxy,{}\ndhcp-userclass=set:ipxe,iPXE\n",
+        d.subnet_ip.trim(),
+        d.subnet_mask.trim()
+    ));
+    let x64 = uefi_boot_filename(&d.boot_file_uefi64_shim, &d.boot_file_uefi64);
+    for (code, file) in [
+        (0, d.boot_file_legacy.as_str()),
+        (6, &d.boot_file_uefi32),
+        (7, x64),
+        (9, x64),
+        (
+            11,
+            uefi_boot_filename(&d.boot_file_uefi_arm64_shim, &d.boot_file_uefi_arm64),
+        ),
+    ] {
+        if !file.is_empty() {
+            anyhow::ensure!(
+                file.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)),
+                "invalid proxy DHCP boot filename"
+            );
+            out.push_str(&format!(
+                "pxe-service=tag:!ipxe,{code},Diskless Manager,{file},{host}\n"
+            ));
+        }
+    }
+    anyhow::ensure!(
+        d.boot_script
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        "invalid proxy DHCP script"
+    );
+    out.push_str(&format!(
+        "dhcp-boot=tag:ipxe,http://{host}/{},,{host}\n",
+        d.boot_script
+    ));
+    Ok(out)
+}
+
 fn validate_boot_filename(value: &str) -> anyhow::Result<()> {
+    let prefix = crate::infrastructure::pxe::assets::LOADER_DIR;
+    let value = if let Some(name) = value
+        .strip_prefix(prefix)
+        .and_then(|tail| tail.strip_prefix('/'))
+    {
+        anyhow::ensure!(
+            matches!(
+                name,
+                "undionly.kpxe"
+                    | "ipxe.efi"
+                    | "arm64-sb/snponly.efi"
+                    | "arm64-sb/snponly-shimaa64.efi"
+                    | "x86_64-sb/snponly.efi"
+                    | "x86_64-sb/snponly-shimx64.efi"
+            ),
+            "unknown managed bootloader"
+        );
+        name
+    } else {
+        value
+    };
+    if matches!(
+        value,
+        "arm64-sb/snponly.efi"
+            | "arm64-sb/snponly-shimaa64.efi"
+            | "x86_64-sb/snponly.efi"
+            | "x86_64-sb/snponly-shimx64.efi"
+    ) {
+        return Ok(());
+    }
     let value = value.trim();
     if value.is_empty()
         || value == "."
@@ -617,6 +728,24 @@ fn validate_boot_filename(value: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_preserves_router_leases_and_routes_each_firmware() {
+        let mut settings = Settings::default();
+        assert!(proxy_dhcp(&settings).is_err());
+        settings.dhcp.enabled = false;
+        settings.server.interface = vec!["eno1".into()];
+        settings.dhcp.boot_file_uefi_arm64 = "arm64-sb/snponly.efi".into();
+        settings.dhcp.boot_file_uefi_arm64_shim = "arm64-sb/snponly-shimaa64.efi".into();
+        let text = proxy_dhcp(&settings).unwrap();
+        assert!(text.contains("interface=eno1\n"));
+        assert!(text.contains(",proxy,"));
+        assert!(!text.contains(&settings.dhcp.start_ip));
+        assert!(text.contains("tag:!ipxe,11,Diskless Manager,arm64-sb/snponly-shimaa64.efi,"));
+        assert!(text.contains("dhcp-boot=tag:ipxe,http://192.168.1.250/autoexec.ipxe,"));
+        settings.dhcp.boot_file_legacy = "evil,option".into();
+        assert!(proxy_dhcp(&settings).is_err());
+    }
 
     #[test]
     fn default_dhcp_config_matches_production_network() {

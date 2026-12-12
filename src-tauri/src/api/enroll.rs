@@ -1289,6 +1289,7 @@ mod tests {
                 kernel: "http://mirror/ubuntu/vmlinuz".into(),
                 initrd: "http://mirror/ubuntu/initrd.img".into(),
                 cmdline: "ip=dhcp".into(),
+                ..Default::default()
             }];
         }
 

@@ -200,6 +200,8 @@ fn default_image_index() -> u32 {
 
 #[derive(Debug, Deserialize)]
 pub struct CatalogWindowsPreparationRequest {
+    #[serde(default)]
+    pub updates: Option<crate::infrastructure::pxe::windows_image_preparation::WindowsUpdatePlan>,
     pub host: String,
     pub username: String,
     #[serde(default)]
@@ -311,6 +313,11 @@ pub async fn prepare_image_remote_catalog(
 {
     require_admin(&claims)?;
 
+    if let Some(updates) = &request.updates {
+        updates
+            .validate(&request.image_path)
+            .map_err(operation_error)?;
+    }
     if request.driver_ids.is_empty() {
         return Err(operation_error(anyhow::anyhow!(
             "select at least one imported network driver package"
@@ -346,6 +353,7 @@ pub async fn prepare_image_remote_catalog(
         .map_err(operation_error)?;
 
     let preparation = WindowsImagePreparationRequest {
+        updates: request.updates,
         image_path: request.image_path,
         driver_root: PathBuf::new(),
         mount_root: None,

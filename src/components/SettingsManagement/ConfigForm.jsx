@@ -69,6 +69,7 @@ const ConfigForm = ({ schema, section, title, FormComponent }) => {
 
   const {
     register,
+    setValue,
     control,
     handleSubmit,
     formState: { errors, isSubmitting },
@@ -108,7 +109,7 @@ const ConfigForm = ({ schema, section, title, FormComponent }) => {
     >
       <form onSubmit={handleSubmit(onSubmit)} className="flex h-full flex-col">
         <FormComponent
-          control={control}
+          setValue={setValue} control={control}
           register={register}
           errors={errors}
           config={config?.settings?.[section]}

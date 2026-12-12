@@ -248,12 +248,6 @@ pub async fn update_image(
     {
         return Err(StatusCode::CONFLICT);
     }
-    log::info!(
-        "Received update request for image id '{}', request: {:?}",
-        id,
-        request
-    );
-
     let service = image_service(&state);
 
     let image = service.update(&id, request).await.map_err(|error| {
@@ -337,7 +331,7 @@ pub async fn delete_image(
             }
 
             if message.contains("cannot delete the default image")
-                || message.contains("required by driver revisions or super sessions")
+                || message.contains("cannot delete image:")
             {
                 return Err(image_api_error(StatusCode::CONFLICT, message));
             }
@@ -618,7 +612,7 @@ pub async fn delete_snapshot(
 
         let status = if message.contains("dependent clones")
             || message.contains("has clones")
-            || message.contains("required by driver revisions or super sessions")
+            || message.contains("cannot delete image:")
         {
             StatusCode::CONFLICT
         } else {
