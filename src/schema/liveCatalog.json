@@ -1,0 +1,74 @@
+[
+  {
+    "id": "alpine-x86_64",
+    "label": "Alpine Linux live",
+    "architecture": "x86_64",
+    "kernel": "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/netboot/vmlinuz-lts",
+    "initrd": "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/netboot/initramfs-lts",
+    "cmdline": "ip=dhcp modules=loop,squashfs modloop=https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/netboot/modloop-lts alpine_repo=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main"
+  },
+  {
+    "id": "debian-x86_64",
+    "label": "Debian stable installer",
+    "architecture": "x86_64",
+    "kernel": "https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux",
+    "initrd": "https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/netboot/debian-installer/amd64/initrd.gz",
+    "cmdline": "ip=dhcp"
+  },
+  {
+    "id": "rocky9-x86_64",
+    "label": "Rocky Linux 9 installer",
+    "architecture": "x86_64",
+    "kernel": "https://download.rockylinux.org/pub/rocky/9/BaseOS/x86_64/os/images/pxeboot/vmlinuz",
+    "initrd": "https://download.rockylinux.org/pub/rocky/9/BaseOS/x86_64/os/images/pxeboot/initrd.img",
+    "cmdline": "ip=dhcp inst.repo=https://download.rockylinux.org/pub/rocky/9/BaseOS/x86_64/os"
+  },
+  {
+    "id": "fedora44-x86_64",
+    "label": "Fedora 44 installer",
+    "architecture": "x86_64",
+    "kernel": "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Everything/x86_64/os/images/pxeboot/vmlinuz",
+    "initrd": "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Everything/x86_64/os/images/pxeboot/initrd.img",
+    "cmdline": "ip=dhcp inst.repo=https://download.fedoraproject.org/pub/fedora/linux/releases/44/Everything/x86_64/os"
+  },
+  {
+    "id": "ubuntu2404-x86_64",
+    "label": "Ubuntu Server 24.04.5 installer",
+    "architecture": "x86_64",
+    "kernel": "https://releases.ubuntu.com/24.04/netboot/amd64/linux",
+    "initrd": "https://releases.ubuntu.com/24.04/netboot/amd64/initrd",
+    "cmdline": "root=/dev/ram0 ramdisk_size=1500000 ip=dhcp iso-url=https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-live-server-amd64.iso ---"
+  },
+  {
+    "id": "alpine-arm64",
+    "label": "Alpine Linux live",
+    "architecture": "arm64",
+    "kernel": "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/vmlinuz-lts",
+    "initrd": "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/initramfs-lts",
+    "cmdline": "ip=dhcp modules=loop,squashfs modloop=https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/modloop-lts alpine_repo=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main"
+  },
+  {
+    "id": "debian-arm64",
+    "label": "Debian stable installer",
+    "architecture": "arm64",
+    "kernel": "https://deb.debian.org/debian/dists/stable/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux",
+    "initrd": "https://deb.debian.org/debian/dists/stable/main/installer-arm64/current/images/netboot/debian-installer/arm64/initrd.gz",
+    "cmdline": "ip=dhcp"
+  },
+  {
+    "id": "rocky9-arm64",
+    "label": "Rocky Linux 9 installer",
+    "architecture": "arm64",
+    "kernel": "https://download.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os/images/pxeboot/vmlinuz",
+    "initrd": "https://download.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os/images/pxeboot/initrd.img",
+    "cmdline": "ip=dhcp inst.repo=https://download.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os"
+  },
+  {
+    "id": "fedora44-arm64",
+    "label": "Fedora 44 installer",
+    "architecture": "arm64",
+    "kernel": "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Everything/aarch64/os/images/pxeboot/vmlinuz",
+    "initrd": "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Everything/aarch64/os/images/pxeboot/initrd.img",
+    "cmdline": "ip=dhcp inst.repo=https://download.fedoraproject.org/pub/fedora/linux/releases/44/Everything/aarch64/os"
+  }
+]
