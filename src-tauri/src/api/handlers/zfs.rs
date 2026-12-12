@@ -2,7 +2,7 @@ use crate::persistence::repositories::client;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    Json,
+    Extension, Json,
 };
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -189,8 +189,14 @@ fn should_include_managed_disk(name: &str, origin: &str) -> bool {
 }
 
 pub async fn create_dataset(
+    Extension(claims): Extension<crate::types::Claims>,
     Json(request): Json<CreateDatasetRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    // Creating datasets runs as root under the server account.
+    if !claims.is_admin() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    crate::validation::validate_pool_name(&request.zpool).map_err(|_| StatusCode::BAD_REQUEST)?;
     let is_game_disk = request.usage_type == "game" || request.usage_type == "game_disk";
     // Strip a pre-existing `-games` suffix so retries and explicit names
     // never double it (`steam-games` stays `steam-games`).
@@ -205,6 +211,7 @@ pub async fn create_dataset(
     } else {
         format!("{}/{}", request.zpool, base_name)
     };
+    crate::validation::validate_dataset_name(&dataset_name).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     // Validate before creating anything so a 400 leaves no parent dataset
     // behind as a side effect.
@@ -299,6 +306,20 @@ pub async fn delete_dataset(
     Path(dataset): Path<String>,
     Json(request): Json<DeleteDatasetRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    // Only datasets this server manages may be destroyed. The pool root, the
+    // OS datasets and anything outside the configured pool are refused.
+    let pool_name = crate::config::get_zpool_name(&state.config);
+    if crate::validation::validate_managed_dataset(&dataset, &pool_name).is_err() {
+        tracing::error!(dataset = %dataset, pool = %pool_name, "refused to destroy an unmanaged dataset");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "success": false,
+                "dataset": dataset,
+                "message": format!("Dataset {} is not managed by this server", dataset),
+            })),
+        );
+    }
     // Game masters must not be destroyed while clients depend on them:
     // per-client clones would be left pointing at a dead zvol, breaking
     // every opted-in target until manual targetcli cleanup. This applies

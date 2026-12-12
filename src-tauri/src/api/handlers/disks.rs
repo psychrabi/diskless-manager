@@ -2,7 +2,7 @@ use crate::persistence::repositories::configuration;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    Json,
+    Extension, Json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,10 +71,15 @@ pub async fn list_disks(State(_state): State<AppState>) -> Result<Json<Vec<Strin
 }
 
 pub async fn rename_disk(
+    Extension(claims): Extension<crate::types::Claims>,
     Path(name): Path<String>,
     State(state): State<AppState>,
     Json(request): Json<RenameDiskRequest>,
 ) -> Result<Json<DatasetOperationResponse>, StatusCode> {
+    // Renaming a dataset moves the storage every iSCSI target points at.
+    if !claims.is_admin() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     // Validate that the path parameter matches the request
     if name != request.old_name {
         return Err(StatusCode::BAD_REQUEST);
@@ -113,8 +118,11 @@ pub async fn rename_disk(
 /// on). Failures use the shared error contract and never include secrets.
 pub async fn create_pool(
     State(state): State<AppState>,
+    Extension(claims): Extension<crate::types::Claims>,
     Json(request): Json<CreatePoolRequest>,
 ) -> Result<Json<DatasetOperationResponse>, (StatusCode, Json<Value>)> {
+    // Creating a pool claims a whole block device as root.
+    crate::api::error::require_admin(&claims)?;
     validate_pool_request(&request)
         .map_err(|message| api_error(StatusCode::BAD_REQUEST, message, Value::Null))?;
     let _guard = state.client_mutations.lock().await;

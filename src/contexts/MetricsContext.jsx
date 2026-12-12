@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { MetricsContext, MetricsStatusContext } from "./metricsContext";
+import { MetricsContext, MetricsStatusContext } from "./metrics-context";
 
 export const MetricsProvider = ({ children }) => {
   const [metrics, setMetrics] = useState(null);

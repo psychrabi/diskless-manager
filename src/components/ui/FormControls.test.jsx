@@ -2,7 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useForm } from "react-hook-form";
 import { describe, expect, it, vi } from "vitest";
-import { Input } from "./Input";
+import { Input } from "./AppInput";
 import { Select } from "./Select";
 import { NativeSelectOption } from "./native-select";
 import SambaForm from "../SettingsManagement/Forms/SambaForm";

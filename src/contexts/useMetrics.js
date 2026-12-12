@@ -1,5 +1,5 @@
 import { useContext } from "react";
-import { MetricsContext, MetricsStatusContext } from "./metricsContext";
+import { MetricsContext, MetricsStatusContext } from "./metrics-context";
 
 export const useMetrics = () => {
   const context = useContext(MetricsContext);

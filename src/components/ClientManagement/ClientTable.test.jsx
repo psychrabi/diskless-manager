@@ -1,7 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { getClientIoMetrics } from "@/api/modules/dashboard";
-import { MetricsContext } from "@/contexts/metricsContext";
+import { MetricsContext } from "@/contexts/metrics-context";
 import { useAppStore } from "@/store/useAppStore";
 import ClientTable from "./ClientTable";
 

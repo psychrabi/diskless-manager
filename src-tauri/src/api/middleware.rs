@@ -299,8 +299,11 @@ fn user_request_is_allowed(method: &Method, path: &str) -> bool {
                 | "/api/system/initialize"
                 | "/api/system/cache/clear"
                 | "/api/system/network/apply"
+                | "/api/disks/pool"
+                | "/api/zfs/datasets"
         )
         && !(path.starts_with("/api/clients/") && path.ends_with("/chap/rotate"))
+        && !(path.starts_with("/api/disks/") && path.ends_with("/rename"))
         && !(path == "/api/system/settings" && matches!(method, &Method::PUT | &Method::PATCH))
 }
 
@@ -395,6 +398,9 @@ mod tests {
             "/api/services/http/start"
         ));
         assert!(!user_request_is_allowed(&Method::DELETE, "/api/clients/id"));
+        assert!(!user_request_is_allowed(&Method::POST, "/api/disks/pool"));
+        assert!(!user_request_is_allowed(&Method::PUT, "/api/disks/tank/rename"));
+        assert!(!user_request_is_allowed(&Method::POST, "/api/zfs/datasets"));
         assert!(!user_request_is_allowed(
             &Method::PUT,
             "/api/system/settings"
