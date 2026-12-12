@@ -124,7 +124,13 @@ TFTPD_ARGS="--listen --user tftp --address {ip}:{port} -s {root} {options}"
             &self.settings.dhcp.boot_file_legacy,
             &self.settings.dhcp.boot_file_uefi32,
             &self.settings.dhcp.boot_file_uefi64,
-        ] {
+            &self.settings.dhcp.boot_file_uefi64_shim,
+            &self.settings.dhcp.boot_file_uefi_arm64,
+            &self.settings.dhcp.boot_file_uefi_arm64_shim,
+        ]
+        .into_iter()
+        .filter(|boot_file| !boot_file.trim().is_empty())
+        {
             let path = root_dir.join(boot_file);
             if !path.exists() {
                 warn!(

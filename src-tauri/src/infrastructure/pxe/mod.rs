@@ -4,6 +4,7 @@ pub mod driver_selection;
 pub mod driver_validation;
 pub mod installation;
 mod ipxe;
+pub mod live_boot;
 pub mod nic_inventory;
 pub mod nvmeof;
 pub mod windows_boot_arming;

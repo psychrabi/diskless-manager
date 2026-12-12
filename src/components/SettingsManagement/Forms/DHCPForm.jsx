@@ -108,6 +108,24 @@ const DHCPForm = ({ register, control, errors }) => {
         error={errors.boot_file_uefi32?.message}
         placeholder="ipxe.efi"
       />
+      <Input
+        label="UEFI ARM64 Boot File (optional)"
+        register={register("boot_file_uefi_arm64")}
+        error={errors.boot_file_uefi_arm64?.message}
+        placeholder="snponly-arm64.efi"
+      />
+      <Input
+        label="UEFI x64 Secure Boot Shim (optional)"
+        register={register("boot_file_uefi64_shim")}
+        error={errors.boot_file_uefi64_shim?.message}
+        placeholder="shimx64.efi"
+      />
+      <Input
+        label="UEFI ARM64 Secure Boot Shim (optional)"
+        register={register("boot_file_uefi_arm64_shim")}
+        error={errors.boot_file_uefi_arm64_shim?.message}
+        placeholder="shimaa64.efi"
+      />
     </div>
   );
 };

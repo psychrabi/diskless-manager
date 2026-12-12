@@ -994,6 +994,7 @@ impl WindowsBootArmer {
                 for change in &plan.changes {
                     self.apply_change(&mount, change)?;
                 }
+                self.verify_dword_changes(&mount, &plan.changes)?;
             }
             Ok(plan)
         })();
@@ -1273,6 +1274,23 @@ impl WindowsBootArmer {
                 change.key,
                 change.name,
                 command_error(&output)
+            );
+        }
+        Ok(())
+    }
+
+    /// Re-read every DWORD the plan wrote and fail on a mismatch.
+    ///
+    /// `reg add` can exit zero without the value becoming visible under the key
+    /// the boot path reads (for example when a policy key is redirected or
+    /// merged). The plan is therefore not trusted merely because the write
+    /// command succeeded. Later changes win, matching the apply order.
+    fn verify_dword_changes(&self, mount: &str, changes: &[RegistryArmChange]) -> Result<()> {
+        for ((key, name), value) in final_dword_expectations(changes) {
+            let actual = self.query_dword(&format!("{mount}\\{key}"), &name)?;
+            anyhow::ensure!(
+                actual == Some(value),
+                "registry read-back mismatch for {key}\\{name}: expected {value}, found {actual:?}"
             );
         }
         Ok(())
@@ -1785,12 +1803,35 @@ pub fn build_plan(
         "clear a storage write-protect policy that makes the boot disk read-only",
     );
 
+    // Diskless clients boot from a network LUN. OfflineInternal brings the
+    // boot disk online while leaving unrelated disks offline, so Windows never
+    // parks its own system volume. Automatic BitLocker device encryption must
+    // never run against a shared, network-backed image: it would encrypt the
+    // client out of its own boot path.
+    push_dword(
+        &mut changes,
+        format!(
+            "{}\\Services\\partmgr\\Parameters",
+            inventory.active_control_set
+        ),
+        "SanPolicy",
+        4,
+        "bring the iSCSI boot disk online while leaving unrelated disks offline",
+    );
+    push_dword(
+        &mut changes,
+        format!("{}\\Control\\BitLocker", inventory.active_control_set),
+        "PreventDeviceEncryption",
+        1,
+        "prevent automatic BitLocker device encryption of a shared network-backed boot image",
+    );
+
     if config.increase_disk_timeout && existing.contains("disk") {
         push_dword(
             &mut changes,
             format!("{}\\Services\\disk", inventory.active_control_set),
             "TimeOutValue",
-            60,
+            120,
             "allow transient network-storage stalls without immediately losing the boot LUN",
         );
     }
@@ -2287,6 +2328,20 @@ fn enum_pci_device_key(line: &str) -> Option<String> {
     (!device.is_empty() && !device.starts_with("Value")).then(|| device.to_string())
 }
 
+/// Final DWORD value per registry location, used to verify an applied plan.
+///
+/// A plan may write the same value more than once; the last write is the one
+/// the hive ends up with, so it is the only one worth reading back.
+fn final_dword_expectations(changes: &[RegistryArmChange]) -> BTreeMap<(String, String), u32> {
+    let mut expected = BTreeMap::new();
+    for change in changes {
+        if let RegistryArmValue::Dword(value) = &change.value {
+            expected.insert((change.key.clone(), change.name.clone()), *value);
+        }
+    }
+    expected
+}
+
 fn push_dword(
     changes: &mut Vec<RegistryArmChange>,
     key: String,
@@ -2637,6 +2692,55 @@ mod tests {
                 && change.name == "WriteProtect"
                 && matches!(change.value, RegistryArmValue::Dword(0))
         }));
+    }
+
+    /// Network-backed boot volumes need the iSCSI disk policy, a generous disk
+    /// timeout, and no automatic encryption.
+    #[test]
+    fn plan_sets_network_boot_disk_policy() {
+        let plan = build_plan(&inventory(), &WindowsBootArmConfig::default()).unwrap();
+
+        assert!(plan.changes.iter().any(|change| {
+            change.key == "ControlSet001\\Services\\partmgr\\Parameters"
+                && change.name == "SanPolicy"
+                && matches!(change.value, RegistryArmValue::Dword(4))
+        }));
+        assert!(plan.changes.iter().any(|change| {
+            change.key == "ControlSet001\\Control\\BitLocker"
+                && change.name == "PreventDeviceEncryption"
+                && matches!(change.value, RegistryArmValue::Dword(1))
+        }));
+        assert!(plan.changes.iter().any(|change| {
+            change.key == "ControlSet001\\Services\\disk"
+                && change.name == "TimeOutValue"
+                && matches!(change.value, RegistryArmValue::Dword(120))
+        }));
+    }
+
+    /// Read-back verification keeps the final DWORD per registry location, so a
+    /// plan that rewrites the same value is checked against what the hive holds.
+    #[test]
+    fn read_back_expectations_keep_the_last_dword_per_value() {
+        let change = |name: &str, value: RegistryArmValue| RegistryArmChange {
+            key: "ControlSet001\\Services\\example".to_string(),
+            name: name.to_string(),
+            value,
+            reason: String::new(),
+        };
+        let changes = vec![
+            change("Start", RegistryArmValue::Dword(3)),
+            change("Start", RegistryArmValue::Dword(0)),
+            change("ImagePath", RegistryArmValue::String("x.sys".into())),
+        ];
+        let expected = final_dword_expectations(&changes);
+        assert_eq!(expected.len(), 1);
+        assert_eq!(
+            expected.get(&(
+                "ControlSet001\\Services\\example".to_string(),
+                "Start".to_string()
+            )),
+            Some(&0)
+        );
     }
 
     #[test]

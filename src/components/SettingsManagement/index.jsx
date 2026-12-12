@@ -11,9 +11,10 @@ import ISCSIForm from "./Forms/ISCSIForm";
 import BootProcessOverview from "./BootProcessOverview";
 import EnrollmentControl from "./EnrollmentControl";
 import NetworkConfig from "./NetworkConfig";
-import { clientFeaturesSchema, clientLifecycleSchema, storagePrewarmSchema, windowsServicingSchema } from "@/schema";
+import { clientFeaturesSchema, clientLifecycleSchema, liveBootSchema, storagePrewarmSchema, windowsServicingSchema } from "@/schema";
 import ClientLifecycleForm from "./Forms/ClientLifecycleForm";
 import ClientFeaturesForm from "./Forms/ClientFeaturesForm";
+import LiveBootForm from "./Forms/LiveBootForm";
 import StoragePrewarmForm from "./Forms/StoragePrewarmForm";
 import WindowsServicingForm from "./Forms/WindowsServicingForm";
 import IscsiBackendSetting from "./IscsiBackendSetting";
@@ -21,6 +22,7 @@ import IscsiBackendSetting from "./IscsiBackendSetting";
 const SECTIONS = [
   { section: "client_lifecycle", title: "Client Reset", schema: clientLifecycleSchema, Form: ClientLifecycleForm },
   { section: "client_features", title: "Client Features", schema: clientFeaturesSchema, Form: ClientFeaturesForm },
+  { section: "live_boot", title: "Live Boot", schema: liveBootSchema, Form: LiveBootForm },
   { section: "storage", title: "Storage", schema: storagePrewarmSchema, Form: StoragePrewarmForm },
   { section: "windows_servicing", title: "Windows Servicing", schema: windowsServicingSchema, Form: WindowsServicingForm },
   { section: "dhcp", title: "DHCP Server", schema: dhcpSchema, Form: DHCPForm },
@@ -35,6 +37,7 @@ const NAV = [
   { id: "iscsi-backend", label: "iSCSI backend" },
   { id: "client_lifecycle", label: "Client reset" },
   { id: "client_features", label: "Client features" },
+  { id: "live_boot", label: "Live boot" },
   { id: "storage", label: "Storage" },
   { id: "windows_servicing", label: "Windows servicing" },
   { id: "dhcp", label: "DHCP" },

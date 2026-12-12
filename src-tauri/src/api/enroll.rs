@@ -467,12 +467,23 @@ async fn enroll_client(
         Ok(None) => {
             // Unknown machines may only self-register inside an
             // admin-opened window. Outside it they cannot distinguish
-            // "closed" from "nonexistent" beyond the reboot loop.
-            let window_open = {
+            // "closed" from "nonexistent" beyond the reboot loop, unless an
+            // administrator published a live-boot menu for unregistered
+            // machines.
+            let (window_open, live_menu) = {
                 let settings = state.settings.read().await;
-                enrollment_window_open(
-                    settings.enrollment.open_until,
-                    chrono::Utc::now().timestamp(),
+                (
+                    enrollment_window_open(
+                        settings.enrollment.open_until,
+                        chrono::Utc::now().timestamp(),
+                    ),
+                    (settings.live_boot.enabled && !settings.live_boot.entries.is_empty()).then(
+                        || {
+                            crate::infrastructure::pxe::live_boot::render_live_boot_menu(
+                                &settings.live_boot.entries,
+                            )
+                        },
+                    ),
                 )
             };
             if !window_open {
@@ -480,7 +491,7 @@ async fn enroll_client(
                     mac = %parsed.as_str(),
                     "rejected enrollment outside the registration window"
                 );
-                crate::infrastructure::pxe::render_enrollment_closed()
+                live_menu.unwrap_or_else(crate::infrastructure::pxe::render_enrollment_closed)
             } else {
                 match register_pending_client(&state, parsed, remote.ip()).await {
                     Ok(_) => crate::infrastructure::pxe::render_inventory_boot(),
@@ -1261,6 +1272,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn unregistered_client_gets_the_live_boot_menu_when_enabled() {
+        let state = test_state().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('disabled', 'client-disabled', '02:00:00:00:00:0f', '192.0.2.15', 'pool/master', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        {
+            let mut settings = state.settings.write().await;
+            settings.live_boot.enabled = true;
+            settings.live_boot.entries = vec![crate::core::config::LiveBootEntry {
+                label: "Ubuntu Live".into(),
+                kernel: "http://mirror/ubuntu/vmlinuz".into(),
+                initrd: "http://mirror/ubuntu/initrd.img".into(),
+                cmdline: "ip=dhcp".into(),
+            }];
+        }
+
+        let (_, unknown) = get_enroll(&state, "02:00:00:00:00:10").await;
+        let (_, disabled) = get_enroll(&state, "02:00:00:00:00:0f").await;
+
+        assert!(unknown.contains("menu Diskless Manager - Live Boot"));
+        assert!(unknown.contains("kernel http://mirror/ubuntu/vmlinuz"));
+        assert!(!unknown.contains("enrollment closed"));
+        // A disabled record is a quarantine, not an unregistered machine.
+        assert!(disabled.contains("client disabled"));
     }
 
     #[tokio::test]

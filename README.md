@@ -14,6 +14,8 @@ built frontend; `src-tauri/` retains its historical directory name.
   remote power actions.
 - **Enrollment:** a time-limited registration window for unknown PXE clients.
   Newly enrolled clients remain disabled until configured and enabled.
+- **Live boot:** an optional iPXE menu of Linux live images (kernel, initrd,
+  command line) served to unregistered clients while enrollment is closed.
 - **Monitoring:** live client and server metrics, service status, ZFS statistics,
   and application logs.
 - **Server setup:** privileged access, dependency installation, storage, network,
@@ -103,6 +105,10 @@ to the backend at `127.0.0.1:8080`.
 6. Review and save the iPXE boot script. Place the configured bootloader binaries
    in the TFTP root (default `/srv/tftp`). The defaults are `undionly.kpxe`,
    `ipxe.efi`, and `snponly.efi`; saving the script does not install these files.
+   Optional ARM64 and Secure Boot entries can be configured in the DHCP settings:
+   an ARM64 iPXE binary (architecture 0x000B) and per-architecture shims. When a
+   shim is configured it becomes the DHCP boot file and loads the matching iPXE
+   binary from the same directory, so both files must be present.
 7. Refresh server readiness and confirm setup to open the dashboard.
 
 Management pages remain blocked until setup is confirmed and the readiness checks

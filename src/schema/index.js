@@ -12,6 +12,27 @@ export const clientFeaturesSchema = z.object({
   enable_experimental_nvme_target: z.boolean().default(false),
 });
 
+const httpUrl = (message) =>
+  z.string().refine((value) => /^https?:\/\/\S+$/.test(value), message);
+
+// Mirrors the server-side LiveBootEntry validation.
+export const liveBootEntrySchema = z.object({
+  label: z.string().trim().min(1, "Label is required").max(64, "Label is too long"),
+  kernel: httpUrl("Kernel must be an http(s) URL"),
+  initrd: z
+    .string()
+    .refine(
+      (value) => value === "" || /^https?:\/\/\S+$/.test(value),
+      "Initrd must be empty or an http(s) URL"
+    ),
+  cmdline: z.string().refine((value) => !value.includes("\n"), "Command line must be one line"),
+});
+
+export const liveBootSchema = z.object({
+  enabled: z.boolean().default(false),
+  entries: z.array(liveBootEntrySchema).max(32, "At most 32 entries"),
+});
+
 // Mirrors the server-side SparePrewarmConfig validation bounds.
 export const storagePrewarmSchema = z.object({
   spare_prewarm: z.object({
@@ -74,6 +95,9 @@ export const dhcpSchema = z.object({
   boot_file_legacy: z.string(),
   boot_file_uefi32: z.string(),
   boot_file_uefi64: z.string(),
+  boot_file_uefi_arm64: z.string(),
+  boot_file_uefi64_shim: z.string(),
+  boot_file_uefi_arm64_shim: z.string(),
 });
 
 export const tftpSchema = z.object({

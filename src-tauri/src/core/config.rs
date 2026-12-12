@@ -30,6 +30,8 @@ pub struct Settings {
     #[serde(default)]
     pub client_features: ClientFeaturesConfig,
     #[serde(default)]
+    pub live_boot: LiveBootConfig,
+    #[serde(default)]
     pub windows_servicing: WindowsServicingConfig,
 }
 
@@ -75,6 +77,67 @@ impl WindowsServicingConfig {
 pub struct ClientFeaturesConfig {
     pub enable_chap_authentication: bool,
     pub enable_experimental_nvme_target: bool,
+}
+
+/// One Linux live-boot entry offered to unregistered PXE clients.
+///
+/// The kernel and initrd are fetched by iPXE from the given URLs, so they can
+/// point at a LAN mirror or a public distribution mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LiveBootEntry {
+    pub label: String,
+    pub kernel: String,
+    pub initrd: String,
+    pub cmdline: String,
+}
+
+impl LiveBootEntry {
+    pub const MAX_LABEL_CHARS: usize = 64;
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let label = self.label.trim();
+        anyhow::ensure!(!label.is_empty(), "live boot entry needs a label");
+        anyhow::ensure!(
+            label.chars().count() <= Self::MAX_LABEL_CHARS,
+            "live boot label is longer than {} characters",
+            Self::MAX_LABEL_CHARS
+        );
+        anyhow::ensure!(
+            !label.chars().any(char::is_control),
+            "live boot label contains control characters"
+        );
+        for (name, value) in [("kernel", &self.kernel), ("initrd", &self.initrd)] {
+            let value = value.trim();
+            if name == "initrd" && value.is_empty() {
+                continue;
+            }
+            anyhow::ensure!(
+                (value.starts_with("http://") || value.starts_with("https://"))
+                    && !value.chars().any(|character| character.is_whitespace()
+                        || character.is_control()
+                        || character == '"'),
+                "live boot {name} must be an http(s) URL without whitespace"
+            );
+        }
+        anyhow::ensure!(
+            !self.cmdline.contains(['\r', '\n', '\0']),
+            "live boot command line must be a single line"
+        );
+        Ok(())
+    }
+}
+
+/// Live Linux menu served to unregistered PXE clients when enrollment is closed.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LiveBootConfig {
+    pub enabled: bool,
+    pub entries: Vec<LiveBootEntry>,
+}
+
+impl LiveBootConfig {
+    pub const MAX_ENTRIES: usize = 32;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +308,14 @@ pub struct DhcpConfig {
     pub boot_file_legacy: String,
     pub boot_file_uefi32: String,
     pub boot_file_uefi64: String,
+    /// Optional UEFI ARM64 iPXE binary (architecture 0x000B). Empty leaves the
+    /// architecture unserved, as it was before this setting existed.
+    pub boot_file_uefi_arm64: String,
+    /// Optional Secure Boot shim for UEFI x64. When set it becomes the DHCP
+    /// `filename`; the shim then loads `boot_file_uefi64` from the same directory.
+    pub boot_file_uefi64_shim: String,
+    /// Optional Secure Boot shim for UEFI ARM64, loading `boot_file_uefi_arm64`.
+    pub boot_file_uefi_arm64_shim: String,
 }
 
 impl Default for DhcpConfig {
@@ -265,6 +336,9 @@ impl Default for DhcpConfig {
             boot_file_legacy: "undionly.kpxe".to_string(),
             boot_file_uefi32: "ipxe.efi".to_string(),
             boot_file_uefi64: "snponly.efi".to_string(),
+            boot_file_uefi_arm64: String::new(),
+            boot_file_uefi64_shim: String::new(),
+            boot_file_uefi_arm64_shim: String::new(),
         }
     }
 }
@@ -647,6 +721,22 @@ impl Settings {
             ClientLifecycleConfig::MIN_BOOT_HANDOFF_SECONDS,
             ClientLifecycleConfig::MAX_BOOT_HANDOFF_SECONDS
         );
+        if self.live_boot.enabled {
+            anyhow::ensure!(
+                !self.live_boot.entries.is_empty(),
+                "live boot needs at least one entry when enabled"
+            );
+            anyhow::ensure!(
+                self.live_boot.entries.len() <= LiveBootConfig::MAX_ENTRIES,
+                "live boot supports at most {} entries",
+                LiveBootConfig::MAX_ENTRIES
+            );
+            for (index, entry) in self.live_boot.entries.iter().enumerate() {
+                entry
+                    .validate()
+                    .map_err(|error| anyhow::anyhow!("live boot entry {}: {error}", index + 1))?;
+            }
+        }
         crate::validation::validate_boot_root(&self.http.root_dir)?;
         crate::validation::validate_boot_root(&self.tftp.root_dir)?;
         if self.http.tls_enabled {
@@ -734,6 +824,49 @@ mod compatibility_tests {
                 "limit={limit} ttl={ttl} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn live_boot_is_disabled_by_default_and_validates_enabled_entries() {
+        use super::{LiveBootConfig, LiveBootEntry};
+
+        let mut settings = Settings::default();
+        assert!(!settings.live_boot.enabled);
+        assert!(settings.live_boot.entries.is_empty());
+
+        settings.live_boot.enabled = true;
+        assert!(
+            settings.validate().is_err(),
+            "enabled live boot needs at least one entry"
+        );
+
+        settings.live_boot.entries.push(LiveBootEntry {
+            label: "Ubuntu Live".into(),
+            kernel: "http://mirror/ubuntu/vmlinuz".into(),
+            initrd: "http://mirror/ubuntu/initrd.img".into(),
+            cmdline: "ip=dhcp".into(),
+        });
+        assert!(settings.validate().is_ok());
+
+        settings.live_boot.entries[0].kernel = "file:///vmlinuz".into();
+        assert!(
+            settings.validate().is_err(),
+            "only http(s) kernel URLs are bootable"
+        );
+
+        settings.live_boot.entries[0].kernel = "http://mirror/ubuntu/vmlinuz".into();
+        settings.live_boot.entries = vec![];
+        for _ in 0..=LiveBootConfig::MAX_ENTRIES {
+            settings.live_boot.entries.push(LiveBootEntry {
+                label: "x".into(),
+                kernel: "http://mirror/k".into(),
+                ..LiveBootEntry::default()
+            });
+        }
+        assert!(
+            settings.validate().is_err(),
+            "an unbounded menu is rejected"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ import { getServiceIcon } from "@/constants/serviceIcons";
 const UPDATE_MAP = {
   client_lifecycle: "updateClientLifecycle",
   client_features: "updateClientFeatures",
+  live_boot: "updateLiveBoot",
   storage: "updateStoragePrewarm",
   windows_servicing: "updateWindowsServicing",
   dhcp: "updateDhcp",
@@ -24,6 +25,10 @@ const DEFAULT_VALUES = {
   client_features: {
     enable_chap_authentication: false,
     enable_experimental_nvme_target: false,
+  },
+  live_boot: {
+    enabled: false,
+    entries: [],
   },
   storage: {
     spare_prewarm: {
@@ -89,6 +94,7 @@ const ConfigForm = ({ schema, section, title, FormComponent }) => {
   const sectionKey = {
     client_lifecycle: "Client Reset",
     client_features: "Client Features",
+    live_boot: "Live Boot",
     storage: "Storage",
     windows_servicing: "Windows Servicing",
   }[section] || section.charAt(0).toUpperCase() + section.slice(1);

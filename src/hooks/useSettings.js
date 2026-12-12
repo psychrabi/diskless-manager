@@ -198,6 +198,10 @@ export const useSettings = () => {
       section: "client_features", config, toastTitle: "Client Features",
       successMessage: "Client feature settings saved",
     }),
+    updateLiveBoot: (config) => updateSettingsSection({
+      section: "live_boot", config, toastTitle: "Live Boot",
+      successMessage: "Live boot menu saved",
+    }),
     updateClientLifecycle: (config) => updateSettingsSection({
       section: "client_lifecycle", config, toastTitle: "Client Storage Lifecycle",
       successMessage: "Offline deletion delay saved",

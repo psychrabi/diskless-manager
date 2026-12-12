@@ -142,15 +142,21 @@ fn boot_ready(settings: &crate::core::config::Settings) -> bool {
         &settings.dhcp.boot_file_legacy,
         &settings.dhcp.boot_file_uefi32,
         &settings.dhcp.boot_file_uefi64,
+        &settings.dhcp.boot_file_uefi_arm64,
+        &settings.dhcp.boot_file_uefi64_shim,
+        &settings.dhcp.boot_file_uefi_arm64_shim,
         &settings.dhcp.boot_script,
     ];
-    if files.iter().any(|file| {
-        file.is_empty()
-            || Path::new(file)
+    if files
+        .iter()
+        .filter(|file| !file.trim().is_empty())
+        .any(|file| {
+            Path::new(file)
                 .components()
                 .any(|part| !matches!(part, std::path::Component::Normal(_)))
-            || !nonempty_file(&root.join(file))
-    }) {
+                || !nonempty_file(&root.join(file))
+        })
+    {
         return false;
     }
     std::fs::read_to_string(root.join(&settings.dhcp.boot_script)).is_ok_and(|script| {
@@ -258,9 +264,13 @@ async fn read_setup_status(state: &AppState) -> Result<SetupStatus, StatusCode> 
         &settings.dhcp.boot_file_legacy,
         &settings.dhcp.boot_file_uefi32,
         &settings.dhcp.boot_file_uefi64,
+        &settings.dhcp.boot_file_uefi_arm64,
+        &settings.dhcp.boot_file_uefi64_shim,
+        &settings.dhcp.boot_file_uefi_arm64_shim,
         &settings.dhcp.boot_script,
     ]
-    .iter()
+    .into_iter()
+    .filter(|name| !name.trim().is_empty())
     .map(|name| Path::new(&settings.tftp.root_dir).join(name))
     .filter(|path| !nonempty_file(path))
     .map(|path| path.display().to_string())

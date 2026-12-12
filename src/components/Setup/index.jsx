@@ -177,7 +177,7 @@ const Setup = () => {
           <div className="flex flex-col gap-4">
             <BootScriptStep onSubmit={handleBootScriptSubmit} />
             {setupStatus?.missing_files?.length > 0 && <div role="alert"><p>Missing or empty boot files:</p><ul className="list-disc pl-6">{setupStatus.missing_files.map(path => <li key={path}><code>{path}</code></li>)}</ul></div>}
-            <p className="text-sm text-muted-foreground">Place the configured PXE bootloader binaries ({[appConfig?.settings?.dhcp?.boot_file_legacy, appConfig?.settings?.dhcp?.boot_file_uefi32, appConfig?.settings?.dhcp?.boot_file_uefi64].filter(Boolean).join(", ") || "undionly.kpxe, ipxe.efi, snponly.efi"}) in {appConfig?.settings?.tftp?.root_dir || "/srv/tftp"}. Saving the boot script does not install these binaries.</p>
+            <p className="text-sm text-muted-foreground">Place the configured PXE bootloader binaries ({[appConfig?.settings?.dhcp?.boot_file_legacy, appConfig?.settings?.dhcp?.boot_file_uefi32, appConfig?.settings?.dhcp?.boot_file_uefi64, appConfig?.settings?.dhcp?.boot_file_uefi_arm64, appConfig?.settings?.dhcp?.boot_file_uefi64_shim, appConfig?.settings?.dhcp?.boot_file_uefi_arm64_shim].filter(Boolean).join(", ") || "undionly.kpxe, ipxe.efi, snponly.efi"}) in {appConfig?.settings?.tftp?.root_dir || "/srv/tftp"}. Saving the boot script does not install these binaries.</p>
             <Button onClick={checkAll} disabled={checking}>Refresh server readiness</Button>
           </div>
         )}
