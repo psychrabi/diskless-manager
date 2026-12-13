@@ -205,6 +205,35 @@ fn service_matches_install(section: &InfSection, installs: &BTreeSet<String>) ->
     })
 }
 
+/// A PCI model may omit subsystem or revision. Every qualifier the INF does
+/// specify must agree with the adapter, including revision-only models.
+pub(crate) fn pci_matches(model: &str, hardware: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let hardware = hardware.to_ascii_lowercase();
+    let mut parts = model.split('&');
+    let Some(vendor) = parts.next().filter(|v| v.starts_with("pci\\ven_")) else {
+        return false;
+    };
+    let Some(device) = parts.next().filter(|v| v.starts_with("dev_")) else {
+        return false;
+    };
+    let mut actual = hardware.split('&');
+    actual.next() == Some(vendor)
+        && actual.next() == Some(device)
+        && parts.all(|part| actual.clone().any(|value| value == part))
+}
+
+/// Prefer a primary model over a compatible ID, then the most specific board.
+pub(crate) fn model_rank(primary: bool, id: &str) -> (bool, bool, bool, usize) {
+    let id = id.to_ascii_uppercase();
+    (
+        primary,
+        id.contains("&SUBSYS_"),
+        id.contains("&REV_"),
+        id.matches('&').count(),
+    )
+}
+
 fn matching_model_installs(
     sections: &BTreeMap<String, InfSection>,
     strings: &BTreeMap<String, String>,
@@ -248,6 +277,7 @@ fn matching_model_installs(
                 if !looks_like_device_id(model_id)
                     || !ids.iter().any(|id| {
                         id == model_id
+                            || pci_matches(model_id, id)
                             || id
                                 .strip_prefix(model_id)
                                 .is_some_and(|tail| tail.starts_with('&'))
@@ -255,7 +285,7 @@ fn matching_model_installs(
                 {
                     continue;
                 }
-                let rank = (index == 0, model_id.matches('&').count());
+                let rank = model_rank(index == 0, model_id);
                 if Some(rank) > best {
                     matches.clear();
                     best = Some(rank);

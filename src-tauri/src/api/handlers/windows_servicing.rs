@@ -680,6 +680,7 @@ pub async fn prepare_windows_assignment(
                         password_hash: None,
                         shared_driver_revision_id: Some(revision.id.clone()),
                         shared_boot_nic_groups: Some(shared_boot_nic_groups),
+                        expected_boot_nic_instance: boot_arm.expected_boot_nic_instances.first().cloned(),
                         shared_boot_driver_ids: Some(package_ids.clone()),
                     },
                 )
@@ -1177,6 +1178,46 @@ mod automatic_assignment_tests {
             .filter(|change| change.key.contains("\\Enum\\PCI\\"))
             .map(|change| change.key.to_ascii_lowercase())
             .collect()
+    }
+
+    #[test]
+    fn boot_binding_prefers_the_matching_board_and_revision_over_a_generic_package() {
+        let mut generic = realtek_package();
+        generic.id = "a-generic".into();
+        let mut board = realtek_package();
+        board.id = "z-board".into();
+        board.hardware_ids = vec![format!("{REALTEK_IDS}&SUBSYS_B0021F4C&REV_05")];
+        board.compatible_ids.clear();
+        board.service_name = Some("boardnic".into());
+        let packages = [generic, board];
+        let mut inventory = client_inventory(REALTEK_INSTANCE_A);
+        inventory.boot_nic_ids = vec![
+            packages[1].hardware_ids[0].clone(),
+            format!("{REALTEK_IDS}&SUBSYS_B0021F4C"),
+        ];
+        let scope = assignment_preparation_scope(
+            &packages,
+            &inventory,
+            WindowsDriverInstallStrategy::NexbootBootTime,
+        )
+        .unwrap();
+        assert_eq!(
+            scope.boot_arm.critical_device_boot_nics[0].service,
+            "boardnic"
+        );
+        inventory.boot_nic_ids[0] = inventory.boot_nic_ids[0].replace("REV_05", "REV_06");
+        inventory.boot_nic_instance_ids[0] = REALTEK_INSTANCE_A.replace("REV_05", "REV_06");
+        let fallback = assignment_preparation_scope(
+            &packages,
+            &inventory,
+            WindowsDriverInstallStrategy::NexbootBootTime,
+        )
+        .unwrap();
+        assert_eq!(fallback.package_ids, ["a-generic"]);
+        assert_eq!(
+            fallback.boot_arm.critical_device_boot_nics[0].service,
+            "rt640x64"
+        );
     }
 
     #[test]

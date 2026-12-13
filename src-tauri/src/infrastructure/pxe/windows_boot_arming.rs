@@ -89,40 +89,28 @@ pub fn critical_device_for_boot_nic(
     if hardware_ids.is_empty() {
         return None;
     }
-    let selected = selected_ids
+    // Selection order can be a sorted set of package UUIDs. Rank the INF
+    // models themselves so a generic NIC cannot displace a board-specific one.
+    let package = selected_ids
         .iter()
-        .filter_map(|id| catalog.iter().find(|package| &package.id == id));
-    let package = selected
-        .clone()
-        .find(|package| {
-            package.hardware_ids.iter().any(|candidate| {
-                hardware_ids
-                    .iter()
-                    .any(|id| super::pnp_id_matches(candidate, id))
-            })
-        })
-        .or_else(|| {
-            selected.clone().find(|package| {
-                package.hardware_ids.iter().any(|candidate| {
+        .filter_map(|id| catalog.iter().find(|package| &package.id == id))
+        .filter_map(|package| {
+            let rank = package
+                .hardware_ids
+                .iter()
+                .map(|id| (true, id))
+                .chain(package.compatible_ids.iter().map(|id| (false, id)))
+                .filter(|(_, id)| {
                     hardware_ids
                         .iter()
-                        .any(|id| boot_package_id_matches(candidate, id))
+                        .any(|observed| super::pnp_id_matches(id, observed))
                 })
-            })
+                .map(|(primary, id)| super::windows_inf::model_rank(primary, id))
+                .max()?;
+            Some((rank, package))
         })
-        .or_else(|| {
-            selected.into_iter().find(|package| {
-                package
-                    .hardware_ids
-                    .iter()
-                    .chain(package.compatible_ids.iter())
-                    .any(|candidate| {
-                        hardware_ids
-                            .iter()
-                            .any(|id| boot_package_id_matches(candidate, id))
-                    })
-            })
-        })?;
+        .max_by(|(a, left), (b, right)| a.cmp(b).then_with(|| right.id.cmp(&left.id)))?
+        .1;
     let mut associated_services = package
         .associated_service_names
         .iter()
@@ -156,7 +144,7 @@ pub fn critical_device_for_boot_nic(
             id.split('&').count() == 2
                 && subsystem_ids
                     .iter()
-                    .any(|specific| boot_package_id_matches(id, specific))
+                    .any(|specific| super::pnp_id_matches(id, specific))
                 && package
                     .hardware_ids
                     .iter()
@@ -169,18 +157,6 @@ pub fn critical_device_for_boot_nic(
         class_guid: Some(NETWORK_ADAPTER_CLASS_GUID.to_string()),
         hardware_ids,
     })
-}
-
-#[cfg(not(feature = "windows-servicer"))]
-fn boot_package_id_matches(package_id: &str, hardware_id: &str) -> bool {
-    if super::pnp_id_matches(package_id, hardware_id) {
-        return true;
-    }
-    let package_id = package_id.trim().to_ascii_lowercase().replace('/', "\\");
-    let hardware_id = hardware_id.trim().to_ascii_lowercase().replace('/', "\\");
-    hardware_id
-        .strip_prefix(&package_id)
-        .is_some_and(|suffix| suffix.starts_with('&'))
 }
 
 /// Build the same strict boot contract for a single WinPE-adapted client or a
@@ -530,7 +506,7 @@ pub fn boot_arm_policy_digest(config: &WindowsBootArmConfig) -> String {
         .collect::<Vec<_>>();
     nic_instances.sort();
     format!(
-        "disk_timeout={};task_offload={};crash_dump={};paging_files={};wfp_lwf={};cddb={};nic_groups={};nic_instances={};nic_stability={}",
+        "disk_timeout={};task_offload={};crash_dump={};paging_files={};wfp_lwf={};cddb={};nic_groups={};nic_instances={};nic_stability={};nic_identity_policy=2",
         flag(config.increase_disk_timeout),
         flag(config.disable_task_offload),
         flag(config.disable_crash_dump),
@@ -1982,13 +1958,15 @@ fn stage_boot_nic_identity_changes(
                 entry.service
             );
         }
+        let target_model = instance_hardware_portion(&instance);
         let donor = inventory
             .enum_pci_services
             .iter()
-            .filter(|(_, services)| {
-                services
-                    .iter()
-                    .any(|service| service.eq_ignore_ascii_case(&entry.service))
+            .filter(|(device, services)| {
+                super::windows_inf::pci_matches(target_model, &format!("PCI\\{device}"))
+                    && services
+                        .iter()
+                        .any(|service| service.eq_ignore_ascii_case(&entry.service))
             })
             .find_map(|(device, _)| {
                 inventory
@@ -1998,7 +1976,7 @@ fn stage_boot_nic_identity_changes(
             });
         let Some((donor_device, donor_class)) = donor else {
             let message = format!(
-                "the image has no installed {} adapter to stage Boot NIC instance '{instance}' from; prepare this client with the WinPE adaptation strategy, which writes the identity from the live adapter",
+                "the image has no installed {} adapter matching the PCI model to stage Boot NIC instance '{instance}' from; prepare this client with the WinPE adaptation strategy, which writes the identity from the live adapter",
                 entry.service
             );
             if config.require_boot_nic_identity {
@@ -2007,11 +1985,12 @@ fn stage_boot_nic_identity_changes(
             warnings.push(message);
             continue;
         };
-        if donor_class.len() > 200
-            || !donor_class
-                .to_ascii_lowercase()
-                .starts_with(&NET_CLASS_GUID.to_ascii_lowercase())
-        {
+        let valid_class_slot = donor_class.split_once('\\').is_some_and(|(guid, slot)| {
+            guid.eq_ignore_ascii_case(NET_CLASS_GUID)
+                && slot.len() == 4
+                && slot.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if !valid_class_slot {
             bail!("donor adapter '{donor_device}' has no network-class driver key");
         }
         // `instance` already starts with `PCI\`; the registry hierarchy adds
@@ -2541,6 +2520,14 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn offline_identity_rejects_a_different_board_using_the_same_service() {
+        let inventory = identity_inventory();
+        let instance = r"PCI\VEN_8086&DEV_15F3&SUBSYS_DEAD8086&REV_11\3&11583659&0&FE";
+        let error = build_plan(&inventory, &identity_config(instance)).unwrap_err();
+        assert!(error.to_string().contains("matching the PCI model"));
     }
 
     #[test]

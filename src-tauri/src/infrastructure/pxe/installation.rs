@@ -620,7 +620,12 @@ mod tests {
         ));
         assert!(identity.contains(r#"MatchingDeviceId -notmatch '^(PCI|VMBUS|USB)\\') "#));
         assert!(identity.contains("if ($Inherited -contains $CandidateGuid) { continue }"));
-        assert!(identity.contains("if ($Routed.Count -eq 1) {"));
+        let model_match = identity
+            .find("$_.Hardware -ieq $Driver.MatchingDeviceId")
+            .unwrap();
+        let route_fallback = identity.find("if ($Routed.Count -eq 1) {").unwrap();
+        assert!(model_match < route_fallback);
+        assert!(identity.contains("$MatchingInfs.Name -contains $_.Inf"));
         assert!(identity.contains("$First = @($Candidates | Sort-Object Slot)[0]"));
         assert!(identity.contains("the first installed adapter slot"));
         assert!(identity.contains("if ($InheritedIndex -gt 0)"));

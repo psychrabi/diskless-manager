@@ -3,6 +3,7 @@
 //! Exact hardware-ID matches are preferred over compatible IDs. Architecture is
 //! a hard compatibility filter when both the client and package declare it.
 
+use super::windows_inf::pci_matches;
 use super::NetworkDriverPackage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -295,10 +296,38 @@ fn normalize_pnp(value: &str) -> String {
 pub fn pnp_id_matches(package_id: &str, observed_id: &str) -> bool {
     let package_id = normalize_pnp(package_id);
     let observed_id = normalize_pnp(observed_id);
-    package_id == observed_id
-        || observed_id
-            .rsplit_once('\\')
-            .is_some_and(|(hardware_id, _)| package_id == hardware_id)
+    let hardware = observed_id
+        .rsplit_once('\\')
+        .filter(|(prefix, _)| prefix.contains('\\'))
+        .map_or(observed_id.as_str(), |(prefix, _)| prefix);
+    package_id == observed_id || package_id == hardware || pci_matches(&package_id, hardware)
+}
+
+/// Cross-check the running adapter independently of any other NICs in a shared scope.
+pub(crate) fn validate_boot_pci_instance(instance: &str, ids: &[String]) -> anyhow::Result<()> {
+    let instance = normalize_pnp(instance);
+    let (hardware, _) = instance
+        .rsplit_once('\\')
+        .ok_or_else(|| anyhow::anyhow!("missing PCI instance suffix"))?;
+    let mut matched = false;
+    for id in ids {
+        let id = normalize_pnp(id);
+        if !id.starts_with("pci\\ven_") || !id.contains("&dev_") {
+            continue;
+        }
+        // Compatible IDs can include class codes absent from the instance path.
+        let model = id.split("&cc_").next().unwrap_or_default();
+        anyhow::ensure!(
+            pci_matches(model, hardware),
+            "reported Boot NIC IDs disagree with the PCI instance"
+        );
+        matched = true;
+    }
+    anyhow::ensure!(
+        matched,
+        "missing PCI vendor and device IDs for the Boot NIC"
+    );
+    Ok(())
 }
 
 pub(crate) fn normalize_architecture(value: &str) -> String {

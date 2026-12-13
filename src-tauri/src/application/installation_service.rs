@@ -37,6 +37,8 @@ pub struct CreateInstallation {
     #[serde(skip)]
     pub shared_boot_nic_groups: Option<Vec<Vec<String>>>,
     #[serde(skip)]
+    pub expected_boot_nic_instance: Option<String>,
+    #[serde(skip)]
     pub shared_boot_driver_ids: Option<Vec<String>>,
     #[serde(skip)]
     pub shared_driver_revision_id: Option<String>,
@@ -55,12 +57,16 @@ pub struct AdaptationInventory {
     pub boot_nic_ids: Vec<String>,
     #[serde(default)]
     pub boot_nic_mac: Option<String>,
+    #[serde(default)]
+    pub boot_nic_instance_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 struct AdaptationBootScope {
     #[serde(default)]
     shared_boot_nic_groups: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    expected_boot_nic_instance: Option<String>,
     #[serde(default)]
     shared_boot_driver_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -70,14 +76,34 @@ struct AdaptationBootScope {
 struct ResolvedAdaptationBootScope {
     boot_nic_groups: Vec<Vec<String>>,
     shared_driver_ids: Option<Vec<String>>,
+    boot_nic_instances: Vec<String>,
 }
 
 fn adaptation_boot_scope(
     session_config: &str,
     current_boot_nic_ids: &[String],
+    reported_instance: Option<&str>,
 ) -> Result<ResolvedAdaptationBootScope> {
     let scope: AdaptationBootScope =
         serde_json::from_str(session_config).context("installation adaptation scope is invalid")?;
+    // A managed revision is cached for one PCI location. Never publish a
+    // different adapter under the inventory used to compute that revision.
+    let instance = crate::infrastructure::pxe::nic_inventory::validate_boot_nic_instance_id(
+        reported_instance,
+    )?;
+    if let Some(expected) = scope.expected_boot_nic_instance {
+        ensure!(
+            instance.is_some_and(|id| id.eq_ignore_ascii_case(&expected)),
+            "iSCSI Boot NIC instance changed since preparation; refresh the client's WinPE inventory"
+        );
+    }
+    let boot_nic_instances = instance.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    if let Some(instance) = instance {
+        crate::infrastructure::pxe::driver_selection::validate_boot_pci_instance(
+            instance,
+            current_boot_nic_ids,
+        )?;
+    }
     match (scope.shared_boot_nic_groups, scope.shared_boot_driver_ids) {
         (Some(groups), Some(driver_ids)) => {
             ensure!(!groups.is_empty(), "shared Windows Boot NIC scope is empty");
@@ -100,11 +126,13 @@ fn adaptation_boot_scope(
             Ok(ResolvedAdaptationBootScope {
                 boot_nic_groups: groups,
                 shared_driver_ids: Some(driver_ids),
+                boot_nic_instances,
             })
         }
         (None, None) => Ok(ResolvedAdaptationBootScope {
             boot_nic_groups: vec![current_boot_nic_ids.to_vec()],
             shared_driver_ids: None,
+            boot_nic_instances,
         }),
         _ => anyhow::bail!("shared Windows adaptation scope is incomplete"),
     }
@@ -599,6 +627,7 @@ impl InstallationService {
                 "adapt_existing":source.is_some(), "source_image_id":source.as_ref().map(|image| &image.id),
                 "source_image_name":source.as_ref().map(|image| &image.name), "source_snapshot":request.source_snapshot,
                 "shared_boot_nic_groups":request.shared_boot_nic_groups,
+                "expected_boot_nic_instance":request.expected_boot_nic_instance,
                 "shared_boot_driver_ids":request.shared_boot_driver_ids,
                 "shared_driver_revision_id":request.shared_driver_revision_id})
                 .to_string(),
@@ -1605,7 +1634,12 @@ impl InstallationService {
         let ResolvedAdaptationBootScope {
             boot_nic_groups,
             shared_driver_ids,
-        } = adaptation_boot_scope(&session.config_json, &boot_nic_ids)?;
+            boot_nic_instances,
+        } = adaptation_boot_scope(
+            &session.config_json,
+            &boot_nic_ids,
+            request.boot_nic_instance_id.as_deref(),
+        )?;
         let root = self.state.settings.read().await.http.root_dir.clone();
         let bundle_root = self.driver_bundle_root();
         let session_id = session.id.clone();
@@ -1645,16 +1679,17 @@ impl InstallationService {
                     .map(|selected| selected.driver_id)
                     .collect::<Vec<_>>()
             };
+            let boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
+                &catalog,
+                &package_ids,
+                &boot_nic_groups,
+                &boot_nic_instances,
+            )?;
             let bundle = if package_ids.is_empty() {
                 None
             } else {
                 Some(plugin.build_session_bundle(&session_id, &package_ids)?)
             };
-            let boot_arm = crate::infrastructure::pxe::boot_arm_config_for_nics(
-                &catalog,
-                &package_ids,
-                &boot_nic_groups,
-            )?;
             Ok::<_, anyhow::Error>((package_ids, bundle, boot_arm))
         })
         .await??;
@@ -1975,6 +2010,20 @@ mod tests {
     }
 
     #[test]
+    fn revision_requires_the_inventory_pci_location_even_for_identical_nics() {
+        let ids = vec![r"PCI\VEN_8086&DEV_15F3".to_owned()];
+        let instance = r"PCI\VEN_8086&DEV_15F3\4&1234&0&10";
+        let config = json!({"expected_boot_nic_instance":instance}).to_string();
+        assert!(adaptation_boot_scope(&config, &ids, None).is_err());
+        assert!(
+            adaptation_boot_scope(&config, &ids, Some(r"PCI\VEN_8086&DEV_15F3\4&1234&0&11"))
+                .is_err()
+        );
+        assert!(adaptation_boot_scope(&config, &ids, Some(&instance.to_lowercase())).is_ok());
+        assert!(adaptation_boot_scope("{}", &ids, None).is_ok());
+    }
+
+    #[test]
     fn nexboot_adaptation_keeps_the_shared_nic_and_driver_scope() {
         let current = vec!["PCI\\VEN_1234&DEV_0001".to_string()];
         let config = serde_json::json!({
@@ -1984,7 +2033,7 @@ mod tests {
             ],
             "shared_boot_driver_ids": ["driver-a", "driver-b"]
         });
-        let scope = adaptation_boot_scope(&config.to_string(), &current).unwrap();
+        let scope = adaptation_boot_scope(&config.to_string(), &current, None).unwrap();
         assert_eq!(scope.boot_nic_groups.len(), 3);
         assert_eq!(scope.boot_nic_groups[1], ["PCI\\VEN_5678&DEV_0002"]);
         assert_eq!(scope.boot_nic_groups[2], current);
@@ -1992,7 +2041,8 @@ mod tests {
 
         assert!(adaptation_boot_scope(
             r#"{"shared_boot_nic_groups":[["PCI\\VEN_1234&DEV_0001"]]}"#,
-            &current
+            &current,
+            None
         )
         .is_err());
     }
@@ -2089,6 +2139,7 @@ mod tests {
             username: Some("operator".into()),
             password_hash: Some(format!("$6$salt${}", "a".repeat(86))),
             shared_boot_nic_groups: None,
+            expected_boot_nic_instance: None,
             shared_boot_driver_ids: None,
             shared_driver_revision_id: None,
         };

@@ -1425,18 +1425,41 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
     .expect("catalog");
 
     let base = format!("/api/installer/windows-adapt/{token}");
+    let instance = r"PCI\VEN_8086&DEV_15F3&SUBSYS_00018086&REV_01\4&1234&0&10";
+    for invalid in [
+        r"PCI\VEN_10EC&DEV_8125\4&1234&0&10",
+        r"PCI\VEN_8086&DEV_15F3\",
+    ] {
+        let (status, _) = fixture
+            .scoped(
+                &format!("{base}/adaptation"),
+                CLIENT_IP,
+                Some(json!({
+                    "boot_nic_ids": [r"PCI\VEN_8086&DEV_15F3"],
+                    "boot_nic_instance_id": invalid,
+                    "boot_nic_mac": "02:00:00:00:00:01"
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
     let (status, body) = fixture
         .scoped(
             &format!("{base}/adaptation"),
             CLIENT_IP,
             Some(json!({
                 "boot_nic_ids": ["PCI\\VEN_8086&DEV_15F3"],
+                "boot_nic_instance_id": instance,
                 "boot_nic_mac": "02:00:00:00:00:01"
             })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let manifest: Value = serde_json::from_str(&body).expect("manifest json");
+    assert_eq!(
+        manifest["boot_arm"]["expected_boot_nic_instances"],
+        json!([instance])
+    );
     assert_eq!(manifest["driver_packages"], json!([package_id]));
     assert_eq!(manifest["reporter"]["installation_verification"], true);
     assert!(manifest["reporter"].get("client_id").is_none());

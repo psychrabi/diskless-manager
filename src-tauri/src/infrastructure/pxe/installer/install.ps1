@@ -243,6 +243,20 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         # unknowable: take the one the image ran with.
         $Choice = 'the only bound adapter'
         if ($Inherited.Count -gt 1) {
+            $ExistingBinding = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Device" -Name Driver -ErrorAction SilentlyContinue
+            $ExactSlot = @($Candidates | Where-Object {
+                $ExistingBinding.Driver -ieq ('{0}\{1:d4}' -f $ClassGuid, $_.Slot)
+            })
+            $SameModel = @($Candidates | Where-Object {
+                $_.Hardware -ieq $Driver.MatchingDeviceId -and $MatchingInfs.Name -contains $_.Inf
+            })
+            if ($ExactSlot.Count -eq 1 -or $SameModel.Count -eq 1) {
+                $Preferred = if ($ExactSlot.Count -eq 1) { $ExactSlot[0] } else { $SameModel[0] }
+                $Inherited = @($Preferred.Guid)
+                $Choice = 'the matching PCI adapter'
+            }
+        }
+        if ($Inherited.Count -gt 1) {
             $Routed = @($Candidates | Where-Object { $_.Routed })
             $Leased = @($Candidates | Where-Object { $_.Lease })
             if ($Routed.Count -eq 1) {
@@ -779,7 +793,11 @@ try {
     Run 'bcdboot.exe' @("${WindowsRoot}Windows",'/s',"${EspDrive}:",'/f','UEFI')
     }
     Report 'adapting' 78 'Arming the installed Windows volume for firmware iBFT boot and normal-boot verification'
-    $Manifest = Invoke-RestMethod -Uri "$Base/adaptation" -Method Post -ContentType 'application/json' -Body (@{ boot_nic_ids = $NicIds; boot_nic_mac = $NicMac } | ConvertTo-Json -Compress)
+    $NicInventory = @{ boot_nic_ids = $NicIds; boot_nic_mac = $NicMac }
+    if ($BootDevices[0].PNPDeviceID -like 'PCI\*') {
+        $NicInventory.boot_nic_instance_id = $BootDevices[0].PNPDeviceID
+    }
+    $Manifest = Invoke-RestMethod -Uri "$Base/adaptation" -Method Post -ContentType 'application/json' -Body ($NicInventory | ConvertTo-Json -Compress)
     # The server is the source of truth for the servicing helper so a WinPE image
     # with an older baked copy cannot silently service a clone with stale code.
     if ($Manifest.servicer_url) {
