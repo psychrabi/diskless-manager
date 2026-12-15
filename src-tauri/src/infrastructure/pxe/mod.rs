@@ -8,6 +8,7 @@ pub mod live_boot;
 pub mod nic_inventory;
 pub mod nvmeof;
 pub mod proxy;
+pub mod ultravnc;
 pub mod windows_boot_arming;
 pub mod windows_driver_injection;
 pub mod windows_image_preparation;

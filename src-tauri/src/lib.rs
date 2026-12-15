@@ -78,6 +78,21 @@ pub async fn run() -> anyhow::Result<()> {
         background_shutdown_rx.clone(),
     ));
 
+    // Fetch the pinned UltraVNC release once so WinPE and client consoles can
+    // use it. Failure leaves the consoles unavailable; boots are unaffected.
+    let root_dir = std::path::PathBuf::from(&state.settings.read().await.http.root_dir);
+    tokio::spawn(async move {
+        match crate::infrastructure::pxe::ultravnc::ensure(root_dir).await {
+            Ok(manifest) => info!(
+                "UltraVNC {} is available for remote consoles",
+                manifest.version
+            ),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "UltraVNC is unavailable; remote consoles are disabled")
+            }
+        }
+    });
+
     // Dedicated PXE client enrollment listener. Bound to the LAN on its own
     // port (default 4237) so iPXE clients can register an unprovisioned
     // machine without exposing the management API on the network.

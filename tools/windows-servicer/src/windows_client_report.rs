@@ -261,8 +261,13 @@ pub struct NetAdapter {
     pub target_iqn: String,
 }
 
-fn run_bounded(program: &str, args: &[&str]) -> Result<String> {
+pub(crate) fn run_bounded(program: &str, args: &[&str]) -> Result<String> {
     run_with_timeout(program, args, COMMAND_TIMEOUT)
+}
+
+/// Run a bounded command that may also exit with one of `accepted` codes.
+pub(crate) fn run_accepting(program: &str, args: &[&str], accepted: &[i32]) -> Result<()> {
+    run_with_timeout_accepting(program, args, COMMAND_TIMEOUT, accepted).map(drop)
 }
 
 fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<String> {
@@ -587,6 +592,16 @@ fn report_flow(config: ReporterConfig, log: &ClientLog, boot_nic_check: bool) ->
         let mut config = config;
         config.installation_verification = false;
         return report_flow(config, log, false);
+    }
+
+    // The console is optional: a failure is logged and never blocks the report.
+    if let Err(error) = crate::windows_remote_console::ensure(
+        &config.server_url,
+        config.client_id.as_deref(),
+        &boot.target_iqn,
+        &|message| log.write(message),
+    ) {
+        log.write(&format!("remote console unavailable: {error:#}"));
     }
 
     let exported = if config.export_package {

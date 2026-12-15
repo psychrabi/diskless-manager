@@ -390,9 +390,21 @@ function Get-ClonePartitionLetter($DiskNumber, $Partition) {
     if ($Volumes.Count -eq 1 -and $Volumes[0].DeviceID -match '^([A-WYZ]):$') { return $Matches[1] }
 }
 function Start-WinPeConsole {
-    $Directory = Join-Path $env:SystemRoot 'System32\diskless-ultravnc'
+    $System32 = Join-Path $env:SystemRoot 'System32'
+    $Directory = Join-Path $System32 'diskless-ultravnc'
     $Executable = Join-Path $Directory 'winvnc.exe'
-    if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { return }
+    # The server injects its pinned UltraVNC release through wimboot, which can
+    # only place files directly in System32. A WIM built with its own copy in
+    # the console directory keeps using that copy.
+    if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
+        $Injected = @(Get-ChildItem -LiteralPath $System32 -Filter 'diskless-uvnc-*' -File -ErrorAction SilentlyContinue)
+        if ($Injected.Count -eq 0) { return }
+        New-Item -ItemType Directory -Path $Directory -Force -ErrorAction Stop | Out-Null
+        foreach ($File in $Injected) {
+            Move-Item -LiteralPath $File.FullName -Destination (Join-Path $Directory $File.Name.Substring('diskless-uvnc-'.Length)) -Force -ErrorAction Stop
+        }
+        if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { return }
+    }
     if ($Portal -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
         Write-Warning 'WinPE console requires an IPv4 boot server'
         return
@@ -406,12 +418,18 @@ function Start-WinPeConsole {
         $Encryptor = $Des.CreateEncryptor()
         try {
             $Password = [Text.Encoding]::ASCII.GetBytes('@@VNC_PASSWORD@@')
-            $Encoded = [BitConverter]::ToString($Encryptor.TransformFinalBlock($Password, 0, 8)).Replace('-', '')
+            $Cipher = $Encryptor.TransformFinalBlock($Password, 0, 8)
+            # UltraVNC reads passwd with GetPrivateProfileStruct, which
+            # requires a trailing checksum byte: the low byte of the data sum.
+            # A wrong checksum reads as no password and refuses every viewer.
+            $Checksum = 0
+            foreach ($Byte in $Cipher) { $Checksum = ($Checksum + $Byte) -band 0xFF }
+            $Encoded = [BitConverter]::ToString([byte[]]($Cipher + [byte]$Checksum)).Replace('-', '')
         } finally { $Encryptor.Dispose() }
     } finally { $Des.Dispose() }
     @"
 [ultravnc]
-passwd=${Encoded}00
+passwd=$Encoded
 [admin]
 UseRegistry=0
 AuthRequired=1
@@ -430,6 +448,10 @@ PollFullScreen=1
 EnableDriver=0
 "@ | Set-Content -LiteralPath (Join-Path $Directory 'ultravnc.ini') -Encoding Ascii -ErrorAction Stop
     New-Item -ItemType File -Path (Join-Path $Directory 'ultravnc.portable') -Force -ErrorAction Stop | Out-Null
+    # The WinPE firewall drops inbound connections. Admit the console port from
+    # the boot server only; UltraVNC enforces the same source in AuthHosts.
+    & netsh.exe advfirewall firewall add rule name=DisklessWinPEConsole dir=in action=allow protocol=TCP localport=5900 remoteip=$Portal | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not open TCP 5900 in the WinPE firewall; the console may be unreachable' }
     Start-Process -FilePath $Executable -ArgumentList '-run' -WorkingDirectory $Directory -PassThru -ErrorAction Stop
 }
 $WinPeConsole = $null

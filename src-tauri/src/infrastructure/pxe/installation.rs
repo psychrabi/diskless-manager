@@ -174,14 +174,22 @@ impl RenderContext<'_> {
         )
     }
     pub fn boot(&self) -> String {
-        self.boot_with_wim("boot.wim")
+        self.boot_with_wim("boot.wim", None)
     }
 
     /// Render the boot script using the WIM filename present in the boot root.
     /// `boot.wim` is the current name; `boot-installer.wim` is the legacy name
     /// that existing deployments still have on disk. The initrd is always
     /// presented to wimboot as `boot.wim` because the BCD names that path.
-    pub(crate) fn boot_with_wim(&self, boot_wim: &str) -> String {
+    ///
+    /// When the server holds the UltraVNC release, wimboot also injects its
+    /// files into `X:\Windows\System32` under a `diskless-uvnc-` prefix; the
+    /// installer moves them into its console directory at startup.
+    pub(crate) fn boot_with_wim(
+        &self,
+        boot_wim: &str,
+        console: Option<&super::ultravnc::UltraVncManifest>,
+    ) -> String {
         let s = self.session;
         let url = self.url();
         let chap = if self.client.chap_enabled {
@@ -213,7 +221,20 @@ impl RenderContext<'_> {
             // session's target without a firmware SAN hook.
             "windows"=> {
                 let script = if self.adapts_existing_windows() { "service-image.ps1" } else { "install.ps1" };
-                format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/{boot_wim} boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd --name {script} {url}/install.ps1 {script} || goto failed\nboot || goto failed\n",self.base,self.base,self.base,self.base)
+                let console = console
+                    .map(|manifest| {
+                        let dir = super::ultravnc::relative_dir();
+                        manifest
+                            .files
+                            .iter()
+                            .map(|file| {
+                                let name = &file.name;
+                                format!("initrd --name diskless-uvnc-{name} {}/{dir}/{name} diskless-uvnc-{name} || goto failed\n", self.base)
+                            })
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/{boot_wim} boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd --name {script} {url}/install.ps1 {script} || goto failed\n{console}boot || goto failed\n",self.base,self.base,self.base,self.base)
             }
             "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             "rhel"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
@@ -476,6 +497,45 @@ mod tests {
         assert!(script.contains("initrd http://boot/boot/winpe/BCD BCD"));
         assert!(script.contains("initrd http://boot/boot/winpe/boot.sdi boot.sdi"));
         assert!(script.contains("initrd http://installer/api/installer/"));
+    }
+
+    #[test]
+    fn winpe_boot_injects_the_console_files_before_booting() {
+        let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        let session = InstallationSession {
+            recipe: "windows".into(),
+            target_iqn: "iqn.test:clone".into(),
+            ..Default::default()
+        };
+        let context = RenderContext {
+            session: &session,
+            base: "http://boot",
+            api: "http://installer",
+            server: "192.0.2.1",
+            client: &client,
+            username: "",
+            password_hash: "",
+        };
+        let manifest = crate::infrastructure::pxe::ultravnc::UltraVncManifest {
+            version: crate::infrastructure::pxe::ultravnc::ULTRAVNC_VERSION.into(),
+            files: vec![crate::infrastructure::pxe::ultravnc::UltraVncFile {
+                name: "winvnc.exe".into(),
+                sha256: String::new(),
+                size: 1,
+            }],
+        };
+        let script = context.boot_with_wim("boot.wim", Some(&manifest));
+        let inject = format!(
+            "initrd --name diskless-uvnc-winvnc.exe http://boot/tools/ultravnc/{}/winvnc.exe diskless-uvnc-winvnc.exe || goto failed",
+            crate::infrastructure::pxe::ultravnc::ULTRAVNC_VERSION
+        );
+        assert!(
+            script.find(&inject).unwrap() < script.find("\nboot || goto failed").unwrap(),
+            "{script}"
+        );
+        assert!(!context.boot().contains("diskless-uvnc-"));
     }
 
     #[test]

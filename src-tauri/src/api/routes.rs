@@ -216,6 +216,20 @@ pub fn create_app(state: AppState) -> Router {
             "/api/pxe/network-drivers/reports",
             post(submit_network_driver_report),
         )
+        // Console registration is bound to the client's live iSCSI session in
+        // the handler, like driver reports. The UltraVNC files hold no secret.
+        .route(
+            "/api/pxe/remote-console/register",
+            post(crate::api::handlers::remote_console::register),
+        )
+        .route(
+            "/api/pxe/remote-console/ultravnc",
+            get(crate::api::handlers::remote_console::ultravnc_manifest),
+        )
+        .route(
+            "/api/pxe/remote-console/ultravnc/{name}",
+            get(crate::api::handlers::remote_console::ultravnc_file),
+        )
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state.clone());
 
@@ -224,6 +238,10 @@ pub fn create_app(state: AppState) -> Router {
         .route(
             "/ws/winpe-console/{id}",
             get(crate::api::handlers::installation::console_socket),
+        )
+        .route(
+            "/ws/client-console/{id}",
+            get(crate::api::handlers::remote_console::socket),
         )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
@@ -262,6 +280,10 @@ pub fn create_app(state: AppState) -> Router {
         .route(
             "/api/installation-sessions/{id}/console",
             get(crate::api::handlers::installation::console_credentials),
+        )
+        .route(
+            "/api/clients/{id}/console",
+            get(crate::api::handlers::remote_console::credentials),
         )
         .merge(client_routes())
         .merge(image_version_routes())

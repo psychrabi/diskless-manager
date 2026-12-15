@@ -18,6 +18,7 @@ pub mod linux_image_builder_service;
 pub mod maintenance_service;
 pub mod nvmeof_boot_service;
 pub mod provisioning_service;
+pub mod remote_console;
 pub mod retention_service;
 pub mod services;
 pub mod storage_service;

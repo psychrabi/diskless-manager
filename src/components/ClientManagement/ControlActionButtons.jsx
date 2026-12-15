@@ -1,16 +1,21 @@
 import { useState } from "react";
-import { ChevronDown, Play, Power, RefreshCw, ScreenShare } from "lucide-react";
+import { ChevronDown, Monitor, Play, Power, RefreshCw, ScreenShare } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { updateClient } from "@/api/modules/clients";
 import { useToastStore } from "@/store/useToastStore";
 import PowerActionModal from "./PowerActionModal";
 import RemoteDesktopModal from "./RemoteDesktopModal";
+import ClientConsoleDialog from "./ClientConsoleDialog";
+import { useAuth } from "@/contexts/auth";
 import { isOnlineStatus } from "@/lib/clientStatus";
 
 const ControlActionButtons = ({ client, onActionComplete }) => {
   const [powerAction, setPowerAction] = useState(null);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const [waking, setWaking] = useState(false);
   const { success, error } = useToastStore();
 
@@ -48,6 +53,13 @@ const ControlActionButtons = ({ client, onActionComplete }) => {
         <DropdownMenuContent align="end">
           {isOnline ? (
             <>
+              <DropdownMenuItem
+                disabled={!isAdmin}
+                title={isAdmin ? undefined : "Administrator access required"}
+                onClick={() => setConsoleOpen(true)}
+              >
+                <Monitor /> Console (UltraVNC){!isAdmin && <span className="sr-only"> (administrator access required)</span>}
+              </DropdownMenuItem>
               <DropdownMenuItem onClick={() => setRemoteModalOpen(true)}><ScreenShare /> Remote control</DropdownMenuItem>
               <DropdownMenuItem onClick={() => setPowerAction("reboot")}><RefreshCw /> Reboot</DropdownMenuItem>
               <DropdownMenuItem onClick={() => setPowerAction("shutdown")}><Power /> Shut down</DropdownMenuItem>
@@ -65,6 +77,12 @@ const ControlActionButtons = ({ client, onActionComplete }) => {
         isOpen={!!powerAction}
         onClose={() => setPowerAction(null)}
         onSuccess={handleActionComplete}
+      />
+
+      <ClientConsoleDialog
+        client={client}
+        isOpen={consoleOpen}
+        onClose={() => setConsoleOpen(false)}
       />
 
       <RemoteDesktopModal

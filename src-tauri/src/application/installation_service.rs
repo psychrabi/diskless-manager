@@ -1558,7 +1558,18 @@ impl InstallationService {
                 } else {
                     "boot.wim"
                 };
-                context.boot_with_wim(boot_wim)
+                // A missing or unreadable UltraVNC release only drops the
+                // optional console; the installer boots either way.
+                let root = PathBuf::from(&settings.http.root_dir);
+                let console = tokio::task::spawn_blocking(move || {
+                    crate::infrastructure::pxe::ultravnc::installed(&root)
+                })
+                .await?
+                .unwrap_or_else(|error| {
+                    tracing::warn!(error = %format!("{error:#}"), "UltraVNC release is unreadable; booting WinPE without a console");
+                    None
+                });
+                context.boot_with_wim(boot_wim, console.as_ref())
             }
             "startnet.cmd" if s.recipe == "windows" => context.windows_startnet(),
             "install.ps1" if s.recipe == "windows" => context.windows_script(),

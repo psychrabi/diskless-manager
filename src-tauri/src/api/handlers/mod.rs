@@ -33,6 +33,7 @@ pub mod network_drivers;
 pub mod nvmeof;
 pub mod pxe;
 pub mod reconciliation;
+pub mod remote_console;
 pub mod services;
 pub mod setup;
 pub mod ssh;
