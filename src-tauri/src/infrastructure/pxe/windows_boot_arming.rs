@@ -562,6 +562,10 @@ pub struct WindowsBootInventory {
     pub msiscsi_image_path: Option<String>,
     #[serde(default)]
     pub wfp_lwf_start: Option<u32>,
+    /// `Services\WFPLWFS\StartOverride` value `0`. PnP applies it in place
+    /// of `Start`, so a filter with `Start=4` can still boot-start.
+    #[serde(default)]
+    pub wfp_lwf_start_override: Option<u32>,
     #[serde(default)]
     pub enum_pci_devices: Vec<String>,
     /// Concrete PCI device instance paths (`<hardware ID>\<instance>`), without
@@ -1007,6 +1011,21 @@ impl WindowsBootArmer {
         if current == 0 || current > 999 {
             bail!("invalid Select\\Current value: {current}");
         }
+        // Offline, winload boots Select\Default; CurrentControlSet does not
+        // exist. Arming Current while Default names another set would leave
+        // the booted set unarmed, so refuse rather than guess.
+        let offline = mount != "HKLM\\SYSTEM";
+        if let Some(default) = offline
+            .then(|| self.query_dword(&format!("{mount}\\Select"), "Default"))
+            .transpose()?
+            .flatten()
+        {
+            if default != current {
+                bail!(
+                    "offline SYSTEM hive selects ControlSet{current:03} as Current but ControlSet{default:03} as Default; refusing to arm a control set Windows will not boot"
+                );
+            }
+        }
         let control_set = format!("ControlSet{current:03}");
 
         let class_key = format!("{mount}\\{control_set}\\Control\\Class\\{NET_CLASS_GUID}");
@@ -1074,6 +1093,13 @@ impl WindowsBootArmer {
             .query_dword(
                 &format!("{mount}\\{control_set}\\Services\\WFPLWFS"),
                 "Start",
+            )
+            .ok()
+            .flatten();
+        let wfp_lwf_start_override = self
+            .query_dword(
+                &format!("{mount}\\{control_set}\\Services\\WFPLWFS\\StartOverride"),
+                "0",
             )
             .ok()
             .flatten();
@@ -1180,6 +1206,7 @@ impl WindowsBootArmer {
             hive_dirty: dirty,
             msiscsi_image_path,
             wfp_lwf_start,
+            wfp_lwf_start_override,
             enum_pci_devices,
             enum_pci_instance_paths,
             enum_pci_services,
@@ -1749,7 +1776,10 @@ pub fn build_plan(
     }
     if config.disable_wfp_lwf {
         if let Some(start) = inventory.wfp_lwf_start {
-            if start != 4 {
+            let overridden = inventory
+                .wfp_lwf_start_override
+                .is_some_and(|value| value != 4);
+            if start != 4 || overridden {
                 push_dword(
                     &mut changes,
                     format!("{}\\Services\\WFPLWFS", inventory.active_control_set),
@@ -1757,12 +1787,17 @@ pub fn build_plan(
                     4,
                     "disable the WFP lightweight filter, which is not boot-start or paging-I/O compatible (KB976042)",
                 );
+                // PnP reads overrides from the StartOverride subkey, as the
+                // boot NIC writes above do; a value named StartOverride is ignored.
                 push_dword(
                     &mut changes,
-                    format!("{}\\Services\\WFPLWFS", inventory.active_control_set),
-                    "StartOverride",
+                    format!(
+                        "{}\\Services\\WFPLWFS\\StartOverride",
+                        inventory.active_control_set
+                    ),
+                    "0",
                     4,
-                    "disable the WFP lightweight filter, which is not boot-start or paging-I/O compatible (KB976042)",
+                    "keep a PnP StartOverride from re-enabling the WFP lightweight filter",
                 );
             }
         }
@@ -2495,6 +2530,7 @@ mod tests {
             hive_dirty: false,
             msiscsi_image_path: None,
             wfp_lwf_start: None,
+            wfp_lwf_start_override: None,
             enum_pci_devices: Vec::new(),
             enum_pci_instance_paths: Vec::new(),
             enum_pci_services: BTreeMap::new(),
@@ -2987,6 +3023,28 @@ mod tests {
             .any(|change| change.key.ends_with("Services\\WFPLWFS")
                 && change.name == "Start"
                 && matches!(change.value, RegistryArmValue::Dword(4))));
+        assert!(plan.changes.iter().any(|change| change
+            .key
+            .ends_with("Services\\WFPLWFS\\StartOverride")
+            && change.name == "0"
+            && matches!(change.value, RegistryArmValue::Dword(4))));
+        assert!(!plan
+            .changes
+            .iter()
+            .any(|change| change.name == "StartOverride"));
+    }
+
+    #[test]
+    fn disables_wfp_filter_reenabled_by_a_start_override() {
+        let mut state = inventory();
+        state.wfp_lwf_start = Some(4);
+        state.wfp_lwf_start_override = Some(0);
+        let plan = build_plan(&state, &WindowsBootArmConfig::default()).unwrap();
+        assert!(plan.changes.iter().any(|change| change
+            .key
+            .ends_with("Services\\WFPLWFS\\StartOverride")
+            && change.name == "0"
+            && matches!(change.value, RegistryArmValue::Dword(4))));
     }
 
     #[test]

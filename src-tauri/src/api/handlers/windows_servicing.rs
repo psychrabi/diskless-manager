@@ -1149,6 +1149,7 @@ mod automatic_assignment_tests {
             hive_dirty: false,
             msiscsi_image_path: None,
             wfp_lwf_start: None,
+            wfp_lwf_start_override: None,
             enum_pci_devices: vec![donor.into()],
             // The capture machine's PCI location, which is neither test
             // client's own instance.

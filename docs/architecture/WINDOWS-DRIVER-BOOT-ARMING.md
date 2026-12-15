@@ -65,7 +65,9 @@ The armer:
 - sets existing `Tcpip` and `ndis` to boot-start
 - leaves `MSiSCSI` unchanged apart from normalizing a malformed `ImagePath`
 - writes opt-in CriticalDeviceDatabase entries for each configured Boot NIC
-- raises `disk\TimeOutValue` to 60 seconds by default
+- raises `disk\TimeOutValue` to 120 seconds by default
+- disables `WFPLWFS` (`Start=4` and `StartOverride\0=4`) when it is not already disabled
+- refuses an offline hive whose `Select\Current` and `Select\Default` name different control sets
 
 The armer does not:
 
@@ -529,9 +531,8 @@ revision.
   installed adapter for that driver service. When it does not, preparation
   fails and the operator must use the WinPE adaptation strategy, which writes
   the identity from the live adapter.
-- The read-only `windows_driver_coverage` probe remains available for
-  diagnostics but is not consulted during assignment and does not influence
-  revision reuse.
+- Assignment never skips servicing because driver files are already present
+  in the image: published files do not prove boot-critical registry identity.
 - A successful assignment only proves that packages installed and planned
   registry values were written. Every new hardware family still needs a real
   SAN boot test on the target machine; the Windows 11 VM results above still

@@ -279,9 +279,12 @@ pub async fn expire_due(
                 observe_session(pool, &attempt.client_id, &attempt.attempt_id, now).await?
             }
             Ok(Some(false)) => {
-                sqlx::query(
+                // The probe ran outside any lock. A client re-armed or seen
+                // in the meantime no longer matches this attempt; recording a
+                // failure for it would blame a boot that is still in progress.
+                let updated = sqlx::query(
                     "UPDATE client_boot_handoffs SET phase = ?, updated_at = ?, expiry_reported = 1, last_error = ? \
-                     WHERE client_id = ? AND attempt_id = ?",
+                     WHERE client_id = ? AND attempt_id = ? AND expiry_reported = 0",
                 )
                 .bind(HandoffPhase::Expired.as_str())
                 .bind(now)
@@ -289,7 +292,11 @@ pub async fn expire_due(
                 .bind(&attempt.client_id)
                 .bind(&attempt.attempt_id)
                 .execute(pool)
-                .await?;
+                .await?
+                .rows_affected();
+                if updated == 0 {
+                    continue;
+                }
                 crate::application::client_boot::record_boot_failure_row(
                     pool,
                     &attempt.client_id,
@@ -428,6 +435,31 @@ mod tests {
         let next = arm(&pool, CLIENT, "fp", 300, 900).await.unwrap();
         assert_ne!(next, attempt, "a closed window starts a new attempt");
         assert!(active(&pool, CLIENT, 901).await.unwrap());
+    }
+
+    /// Re-arms the client while the expiry probe runs, as a PXE request
+    /// arriving between the due-attempt query and the expiry update would.
+    struct RearmDuringProbe(sqlx::SqlitePool);
+
+    impl SessionProbe for RearmDuringProbe {
+        fn connected(&self, _target_iqn: &str) -> Result<Option<bool>> {
+            tokio::runtime::Handle::current().block_on(arm(&self.0, CLIENT, "fp", 300, 350))?;
+            Ok(Some(false))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_attempt_armed_during_the_probe_is_not_reported_as_failed() {
+        let pool = pool().await;
+        let attempt = arm(&pool, CLIENT, "fp", 300, 0).await.unwrap();
+
+        let probe: Arc<dyn SessionProbe> = Arc::new(RearmDuringProbe(pool.clone()));
+        assert_eq!(expire_due(&pool, probe, 400).await.unwrap(), 0);
+
+        let handoff = load(&pool, CLIENT).await.unwrap().unwrap();
+        assert_ne!(handoff.attempt_id, attempt);
+        assert_eq!(handoff.phase, HandoffPhase::ScriptServed);
+        assert_eq!(failures(&pool).await, 0);
     }
 
     #[tokio::test]
