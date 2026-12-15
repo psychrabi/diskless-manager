@@ -80,6 +80,23 @@ jobs:
           cargo test --locked --manifest-path tools/windows-servicer/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo clippy --locked --manifest-path tools/windows-servicer/Cargo.toml --all-targets --all-features -- -D warnings
+      - name: Build Windows release binaries
+        run: cargo build --release --locked --manifest-path tools/windows-servicer/Cargo.toml
+      - name: Package Windows client and servicing helper
+        shell: pwsh
+        run: ./tools/windows-servicer/package.ps1
+      - name: Upload Windows client bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: diskless-windows-client
+          path: tools/windows-servicer/target/diskless-windows-client.zip
+          if-no-files-found: error
+      - name: Upload Windows servicing helper
+        uses: actions/upload-artifact@v4
+        with:
+          name: diskless-windows-servicer
+          path: tools/windows-servicer/target/servicer-artifact/*
+          if-no-files-found: error
       - name: Parse embedded PowerShell scripts
         shell: powershell
         run: |
@@ -150,18 +167,7 @@ jobs:
         run: |
           bun run build
           cargo build --release --locked --manifest-path src-tauri/Cargo.toml
-          mkdir -p release/diskless-manager
-          install -m 755 src-tauri/target/release/diskless-manager packaging/install.sh release/diskless-manager/
-          install -m 644 systemd/diskless-manager.service release/diskless-manager/
-          install -m 644 systemd/diskless-proxy-dhcp.service release/diskless-manager/
-          cp -r dist release/diskless-manager/
-          tar -C release -czf diskless-manager-linux-x86_64.tar.gz diskless-manager
-          tar -tzf diskless-manager-linux-x86_64.tar.gz > release/contents.txt
-          grep -qx diskless-manager/dist/index.html release/contents.txt
-          grep -qx diskless-manager/install.sh release/contents.txt
-          grep -qx diskless-manager/diskless-manager.service release/contents.txt
-          grep -qx diskless-manager/diskless-proxy-dhcp.service release/contents.txt
-          grep -qx diskless-manager/diskless-manager release/contents.txt
+          sh packaging/package-linux.sh
 
       - name: Upload server archive
         uses: actions/upload-artifact@v4
