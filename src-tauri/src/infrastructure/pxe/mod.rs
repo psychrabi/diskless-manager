@@ -2,7 +2,6 @@ pub mod assets;
 pub mod driver_injection;
 pub mod driver_manifest;
 pub mod driver_selection;
-pub mod driver_validation;
 pub mod installation;
 mod ipxe;
 pub mod live_boot;
@@ -28,7 +27,6 @@ pub use driver_selection::{
     select_managed_image_driver_ids, ImageDriverTarget, NetworkDriverSelectorInput,
     SelectedNetworkDriver,
 };
-pub use driver_validation::{validate_package, DriverInfInspection, DriverPackageValidation};
 pub use ipxe::*;
 pub use nic_inventory::{
     parse_inventory_payload, FirmwareInterface, NicInventoryPayload, ValidatedNicInventory,

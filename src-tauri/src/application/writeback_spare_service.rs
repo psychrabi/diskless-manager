@@ -662,11 +662,19 @@ async fn build_spare(
                     if spare_fingerprint(&state.db_pool, &current).await? != expected {
                         // The client's configuration changed while the clone was
                         // being personalized: it is no longer a valid spare.
-                        let _ = discard_spare(state, &spare, false).await;
+                        if let Err(error) = discard_spare(state, &spare, false).await {
+                            tracing::warn!(
+                                client_id,
+                                dataset = %spare.dataset,
+                                error = %format!("{error:#}"),
+                                "failed to discard a stale personalized spare"
+                            );
+                        }
                         return Ok(());
                     }
                     set_spare_status(&state.db_pool, &client_id, SpareStatus::Ready, 0, None)
                         .await?;
+                    record_personalization_outcome(&state.db_pool, &client_id, None).await;
                     tracing::info!(
                         client_id,
                         dataset = %spare.dataset,
@@ -675,12 +683,8 @@ async fn build_spare(
                 }
                 Err(error) => {
                     let message = format!("{error:#}");
-                    if let Err(record_error) =
-                        client_personalization::record_failure(&state.db_pool, &client_id, &message)
-                            .await
-                    {
-                        tracing::warn!(client_id, %record_error, "failed to record personalization failure");
-                    }
+                    record_personalization_outcome(&state.db_pool, &client_id, Some(&message))
+                        .await;
                     // Never leave an unpersonalized clone adoptable: destroy it
                     // and keep the row so the failure is visible and retried.
                     let cleanup = discard_spare(state, &spare, true).await;
@@ -715,6 +719,28 @@ async fn build_spare(
         }
     }
     Ok(())
+}
+
+/// Persist a personalization attempt's outcome for the client form.
+///
+/// Success stamps `last_applied_at` and clears any earlier error, so a
+/// failure is not reported forever after a later attempt succeeds. A
+/// recording failure is logged; it never changes the spare's outcome.
+async fn record_personalization_outcome(
+    pool: &sqlx::SqlitePool,
+    client_id: &str,
+    error: Option<&str>,
+) {
+    let recorded = match error {
+        None => {
+            client_personalization::record_applied(pool, client_id, chrono::Utc::now().timestamp())
+                .await
+        }
+        Some(message) => client_personalization::record_failure(pool, client_id, message).await,
+    };
+    if let Err(record_error) = recorded {
+        tracing::warn!(client_id, %record_error, "failed to record personalization outcome");
+    }
 }
 
 /// Personalize a freshly built spare through the configured Windows worker.
@@ -1033,6 +1059,34 @@ mod tests {
             .await
             .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn successful_personalization_clears_an_earlier_failure() {
+        let pool = pool().await;
+        let plan =
+            crate::infrastructure::pxe::windows_personalization::WindowsPersonalizationPlan {
+                computer_name: Some("pc-01".into()),
+                ..Default::default()
+            };
+        client_personalization::save(&pool, "client", &plan, 10)
+            .await
+            .unwrap();
+
+        record_personalization_outcome(&pool, "client", Some("worker unreachable")).await;
+        let failed = client_personalization::load(&pool, "client")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.last_error.as_deref(), Some("worker unreachable"));
+
+        record_personalization_outcome(&pool, "client", None).await;
+        let applied = client_personalization::load(&pool, "client")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.last_error, None);
+        assert!(applied.last_applied_at.is_some());
     }
 
     fn client() -> Client {

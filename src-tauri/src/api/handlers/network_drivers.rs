@@ -882,11 +882,14 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let revision = crate::application::windows_servicing::ensure_managed_revision(
+        let revision = crate::application::windows_servicing::ensure_managed_revision_with_scope(
             &pool,
             "img",
             "snap",
             &["pkg-a".to_string()],
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
         )
         .await
         .unwrap();

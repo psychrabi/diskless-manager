@@ -2529,8 +2529,14 @@ mod error_contract_tests {
 
     async fn ready_revision(pool: &sqlx::SqlitePool, packages: &[&str]) -> String {
         let owned: Vec<String> = packages.iter().map(|value| value.to_string()).collect();
-        let revision = crate::application::windows_servicing::ensure_managed_revision(
-            pool, "img-win", "snap", &owned,
+        let revision = crate::application::windows_servicing::ensure_managed_revision_with_scope(
+            pool,
+            "img-win",
+            "snap",
+            &owned,
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
         )
         .await
         .unwrap();

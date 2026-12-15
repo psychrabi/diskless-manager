@@ -383,40 +383,6 @@ async fn set_status(images: &ImageService, id: &str, status: &str) -> Result<()>
     Ok(())
 }
 
-/// Build the deterministic candidate revision for a compatible driver set.
-///
-/// Pure constructor: repeated requests for the same source snapshot and driver
-/// set resolve to one revision. The source image is never modified; the
-/// revision record starts in `preparing`.
-pub fn plan_driver_revision(
-    source_image_id: &str,
-    source_snapshot: &str,
-    package_ids: &[String],
-) -> ImageDriverRevision {
-    plan_driver_revision_with_strategy(
-        source_image_id,
-        source_snapshot,
-        package_ids,
-        WindowsDriverInstallStrategy::OfflineDism,
-    )
-}
-
-pub fn plan_driver_revision_with_strategy(
-    source_image_id: &str,
-    source_snapshot: &str,
-    package_ids: &[String],
-    strategy: WindowsDriverInstallStrategy,
-) -> ImageDriverRevision {
-    plan_driver_revision_with_scope(
-        source_image_id,
-        source_snapshot,
-        package_ids,
-        strategy,
-        &[],
-        "",
-    )
-}
-
 /// Build the deterministic candidate revision for one exact Boot NIC scope
 /// and boot-arm policy.
 pub fn plan_driver_revision_with_scope(
@@ -450,48 +416,6 @@ pub fn plan_driver_revision_with_scope(
         created_at: now,
         updated_at: now,
     }
-}
-
-/// Return the existing revision for this source snapshot and driver set or
-/// persist a new `preparing` record. Failed attempts never match, so a retry
-/// starts a fresh record, while a concurrent insert is returned instead.
-///
-/// Note: driver installation runs through DISM signature verification without
-/// any unsigned-driver override (no `/ForceUnsigned` is ever passed), so DISM
-/// rejects unsigned packages and the revision never publishes on failure.
-pub async fn ensure_managed_revision(
-    pool: &sqlx::SqlitePool,
-    source_image_id: &str,
-    source_snapshot: &str,
-    package_ids: &[String],
-) -> Result<ImageDriverRevision> {
-    ensure_managed_revision_with_strategy(
-        pool,
-        source_image_id,
-        source_snapshot,
-        package_ids,
-        WindowsDriverInstallStrategy::OfflineDism,
-    )
-    .await
-}
-
-pub async fn ensure_managed_revision_with_strategy(
-    pool: &sqlx::SqlitePool,
-    source_image_id: &str,
-    source_snapshot: &str,
-    package_ids: &[String],
-    strategy: WindowsDriverInstallStrategy,
-) -> Result<ImageDriverRevision> {
-    ensure_managed_revision_with_scope(
-        pool,
-        source_image_id,
-        source_snapshot,
-        package_ids,
-        strategy,
-        &[],
-        "",
-    )
-    .await
 }
 
 pub async fn ensure_managed_revision_with_scope(
@@ -1025,15 +949,31 @@ mod tests {
     }
     #[test]
     fn revision_plan_is_deterministic_and_dedupes_packages() {
-        let a = plan_driver_revision("img", "snap", &["b".into(), "a".into(), "a".into()]);
-        let b = plan_driver_revision("img", "snap", &["a".into(), "b".into()]);
+        let a = plan_driver_revision_with_scope(
+            "img",
+            "snap",
+            &["b".into(), "a".into(), "a".into()],
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        );
+        let b = plan_driver_revision_with_scope(
+            "img",
+            "snap",
+            &["a".into(), "b".into()],
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        );
         assert_eq!(a.driver_package_ids, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(a.driver_set_hash, b.driver_set_hash);
-        let nexboot = plan_driver_revision_with_strategy(
+        let nexboot = plan_driver_revision_with_scope(
             "img",
             "snap",
             &["a".into(), "b".into()],
             WindowsDriverInstallStrategy::NexbootBootTime,
+            &[],
+            "",
         );
         assert_ne!(a.driver_set_hash, nexboot.driver_set_hash);
         assert_eq!(a.status, DriverRevisionStatus::Preparing);
@@ -1071,16 +1011,40 @@ mod tests {
         .await
         .unwrap();
         let ids = vec!["pkg-a".to_string()];
-        let first = ensure_managed_revision(&pool, "img", "snap", &ids)
-            .await
-            .unwrap();
-        let second = ensure_managed_revision(&pool, "img", "snap", &ids)
-            .await
-            .unwrap();
+        let first = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "snap",
+            &ids,
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
+        let second = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "snap",
+            &ids,
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
         assert_eq!(first.id, second.id);
-        let newer_source = ensure_managed_revision(&pool, "img", "newer-snap", &ids)
-            .await
-            .unwrap();
+        let newer_source = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "newer-snap",
+            &ids,
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
         assert_ne!(first.id, newer_source.id);
         assert_eq!(newer_source.source_snapshot, "newer-snap");
         let awaiting = mark_revision_awaiting_test(&pool, &first.id, "rev-image")
@@ -1127,9 +1091,17 @@ mod tests {
         .await
         .unwrap();
         let ids = vec!["pkg-a".to_string()];
-        let attempt = ensure_managed_revision(&pool, "img", "snap", &ids)
-            .await
-            .unwrap();
+        let attempt = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "snap",
+            &ids,
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
         let failed = fail_managed_revision(&pool, &attempt.id).await.unwrap();
         assert_eq!(failed.status, DriverRevisionStatus::Failed);
         // A failed attempt is invisible to the idempotency lookup...
@@ -1139,9 +1111,17 @@ mod tests {
             .unwrap()
             .is_none());
         // ...so a retry starts a fresh record instead of reusing stale state.
-        let retry = ensure_managed_revision(&pool, "img", "snap", &ids)
-            .await
-            .unwrap();
+        let retry = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "snap",
+            &ids,
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
         assert_ne!(retry.id, attempt.id);
         assert_eq!(retry.status, DriverRevisionStatus::Preparing);
         // And a failed record can never become a candidate again.
@@ -1187,12 +1167,28 @@ mod tests {
         let ids = vec!["pkg-a".to_string()];
         // A build that died between recording its revision and finishing leaves
         // a `preparing` record behind; a live candidate must survive recovery.
-        let interrupted = ensure_managed_revision(&pool, "img", "snap", &ids)
-            .await
-            .unwrap();
-        let candidate = ensure_managed_revision(&pool, "img", "other-snap", &["pkg-b".into()])
-            .await
-            .unwrap();
+        let interrupted = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "snap",
+            &ids,
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
+        let candidate = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "other-snap",
+            &["pkg-b".into()],
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
         let candidate = mark_revision_awaiting_test(&pool, &candidate.id, "rev-image")
             .await
             .unwrap();
@@ -1216,9 +1212,17 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        let retry = ensure_managed_revision(&pool, "img", "snap", &ids)
-            .await
-            .unwrap();
+        let retry = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "snap",
+            &ids,
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
         assert_ne!(retry.id, interrupted.id);
         assert_eq!(retry.status, DriverRevisionStatus::Preparing);
     }
@@ -1245,9 +1249,17 @@ mod tests {
     }
 
     async fn awaiting_revision(pool: &sqlx::SqlitePool) -> ImageDriverRevision {
-        let revision = ensure_managed_revision(pool, "img", "snap", &["pkg-a".to_string()])
-            .await
-            .unwrap();
+        let revision = ensure_managed_revision_with_scope(
+            pool,
+            "img",
+            "snap",
+            &["pkg-a".to_string()],
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
         mark_revision_awaiting_test(pool, &revision.id, "rev-image")
             .await
             .unwrap()
@@ -1486,9 +1498,17 @@ mod tests {
                 .await
                 .is_err()
         );
-        let preparing = ensure_managed_revision(&pool, "img", "snap", &["pkg-b".to_string()])
-            .await
-            .unwrap();
+        let preparing = ensure_managed_revision_with_scope(
+            &pool,
+            "img",
+            "snap",
+            &["pkg-b".to_string()],
+            crate::infrastructure::pxe::WindowsDriverInstallStrategy::OfflineDism,
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
         assert!(
             start_boot_test(&pool, &preparing.id, "test-1", "PCI\\VEN_1&DEV_2")
                 .await

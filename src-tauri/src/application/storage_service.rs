@@ -59,22 +59,6 @@ pub struct GameMaster {
     pub size_bytes: Option<u64>,
 }
 
-/// A per-client writable game clone derived from a master.
-///
-/// Clones are independent ZVOLs: client writes never touch the master or
-/// any other client's clone.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GameDiskClone {
-    /// Master dataset this clone was derived from.
-    pub master_dataset: String,
-    /// Full clone dataset, e.g. `diskless/games/client-01-steam-games`.
-    pub client_clone_dataset: String,
-    /// Linux device path of the clone.
-    pub block_device: PathBuf,
-    /// Always true: clones are writable by design.
-    pub writable: bool,
-}
-
 /// A persisted per-client game clone discovered on the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameCloneRecord {
@@ -145,44 +129,6 @@ pub fn game_clone_dataset(client_id: &str, master: &str) -> String {
     }
 }
 
-/// Parse `zfs list -o name,org.diskless:type` output into game masters.
-///
-/// Only volumes tagged `game` or `game_disk` qualify. Per-client
-/// clones (`client_game`), untagged volumes, and every other type are
-/// excluded so clones are never discovered as masters.
-pub fn parse_game_master_datasets(zfs_list_output: &str) -> Vec<String> {
-    zfs_list_output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let dataset = fields.next()?.trim();
-            let disk_type = fields.next().map(str::trim).unwrap_or_default();
-            if !dataset.is_empty() && matches!(disk_type, "game" | "game_disk") {
-                Some(dataset.to_string())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Describe the per-client writable clones for every game master in a
-/// `zfs list` output. Pure metadata: creates nothing.
-pub fn game_disks_from_zfs_list(zfs_list_output: &str, client_id: &str) -> Vec<GameDiskClone> {
-    parse_game_master_datasets(zfs_list_output)
-        .into_iter()
-        .map(|master| {
-            let clone = game_clone_dataset(client_id, &master);
-            GameDiskClone {
-                block_device: PathBuf::from(format!("/dev/zvol/{clone}")),
-                master_dataset: master,
-                client_clone_dataset: clone,
-                writable: true,
-            }
-        })
-        .collect()
-}
-
 /// Resolve the effective game masters for a client.
 ///
 /// An explicit non-empty stored selection wins (intersected with
@@ -210,6 +156,42 @@ pub fn resolve_game_selection(
     selected.sort();
     selected.dedup();
     selected
+}
+
+/// Parse `zfs list -H -p -o name,volsize,org.diskless:type` output into
+/// game masters.
+///
+/// Volumes tagged `game` or `game_disk` qualify, as do untagged volumes
+/// under a `/games/` parent (masters created before tagging). Per-client
+/// clones tagged `client_game` never qualify.
+fn parse_game_masters(output: &str) -> Vec<GameMaster> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let dataset = fields.next()?.trim();
+            let size = fields.next().map(str::trim).unwrap_or_default();
+            let disk_type = fields.next().map(str::trim).unwrap_or_default();
+            if dataset.is_empty() {
+                return None;
+            }
+            if disk_type == StorageService::GAME_CLONE_TYPE {
+                return None;
+            }
+            if !(matches!(disk_type, "game" | "game_disk") || dataset.contains("/games/")) {
+                return None;
+            }
+            Some(GameMaster {
+                dataset: dataset.to_string(),
+                disk_type: if disk_type.is_empty() || disk_type == "-" {
+                    "game".to_string()
+                } else {
+                    disk_type.to_string()
+                },
+                size_bytes: size.parse::<u64>().ok(),
+            })
+        })
+        .collect()
 }
 
 impl StorageService {
@@ -319,33 +301,7 @@ impl StorageService {
         ])
         .map_err(|error| anyhow::anyhow!("failed to list ZFS game disks: {}", error))?;
 
-        Ok(output
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split('\t');
-                let dataset = fields.next()?.trim();
-                let size = fields.next().map(str::trim).unwrap_or_default();
-                let disk_type = fields.next().map(str::trim).unwrap_or_default();
-                if dataset.is_empty() {
-                    return None;
-                }
-                if disk_type == Self::GAME_CLONE_TYPE {
-                    return None;
-                }
-                if !(matches!(disk_type, "game" | "game_disk") || dataset.contains("/games/")) {
-                    return None;
-                }
-                Some(GameMaster {
-                    dataset: dataset.to_string(),
-                    disk_type: if disk_type.is_empty() || disk_type == "-" {
-                        "game".to_string()
-                    } else {
-                        disk_type.to_string()
-                    },
-                    size_bytes: size.parse::<u64>().ok(),
-                })
-            })
-            .collect())
+        Ok(parse_game_masters(&output))
     }
 
     /// List every per-client game clone on the pool with its owner.
@@ -1770,11 +1726,8 @@ impl StorageService {
 
 #[cfg(test)]
 mod game_storage_tests {
-    use super::{
-        game_clone_dataset, game_disks_from_zfs_list, parse_game_master_datasets, StorageService,
-    };
+    use super::{game_clone_dataset, parse_game_masters, StorageService};
     use crate::domain::storage::StorageSource;
-    use std::path::PathBuf;
 
     #[test]
     fn clone_dataset_name_is_deterministic_for_client_and_master() {
@@ -1789,47 +1742,45 @@ mod game_storage_tests {
     }
 
     #[test]
-    fn zfs_volume_parser_returns_only_tagged_game_masters() {
-        let output = "diskless/games/steam\tgame\n\
-                      diskless/archive/gog\tgame_disk\n\
-                      diskless/CLIENT-01-disk\twriteback\n\
-                      diskless/images/windows\timage\n";
+    fn zfs_volume_parser_returns_game_masters_with_sizes() {
+        let output = "diskless/games/steam\t1073741824\tgame\n\
+                      diskless/archive/gog\t2048\tgame_disk\n\
+                      diskless/CLIENT-01-disk\t4096\twriteback\n\
+                      diskless/images/windows\t4096\timage\n";
 
+        let masters = parse_game_masters(output);
+        let summary: Vec<(&str, &str, Option<u64>)> = masters
+            .iter()
+            .map(|m| (m.dataset.as_str(), m.disk_type.as_str(), m.size_bytes))
+            .collect();
         assert_eq!(
-            parse_game_master_datasets(output),
-            vec!["diskless/games/steam", "diskless/archive/gog"]
+            summary,
+            [
+                ("diskless/games/steam", "game", Some(1073741824)),
+                ("diskless/archive/gog", "game_disk", Some(2048)),
+            ]
         );
     }
 
     #[test]
     fn client_game_clone_is_never_discovered_as_a_master() {
-        let output = "diskless/games/steam\tgame\n\
-                      diskless/games/client-01-steam-games\tclient_game\n\
-                      diskless/games/untagged-legacy-clone\t-\n";
+        let output = "diskless/games/steam\t1\tgame\n\
+                      diskless/games/client-01-steam-games\t1\tclient_game\n";
 
-        assert_eq!(
-            parse_game_master_datasets(output),
-            vec!["diskless/games/steam"]
-        );
+        let masters = parse_game_masters(output);
+        assert_eq!(masters.len(), 1);
+        assert_eq!(masters[0].dataset, "diskless/games/steam");
     }
 
     #[test]
-    fn client_game_disk_metadata_uses_the_clone_as_a_writable_block_device() {
-        let output = "diskless/games/steam\tgame\n";
+    fn untagged_volumes_count_as_masters_only_under_a_games_parent() {
+        let output = "diskless/games/legacy-steam\t1\t-\n\
+                      diskless/other/untagged\t1\t-\n";
 
-        let disks = game_disks_from_zfs_list(output, "client-01");
-
-        assert_eq!(disks.len(), 1);
-        assert_eq!(disks[0].master_dataset, "diskless/games/steam");
-        assert_eq!(
-            disks[0].client_clone_dataset,
-            "diskless/games/client-01-steam-games"
-        );
-        assert_eq!(
-            disks[0].block_device,
-            PathBuf::from("/dev/zvol/diskless/games/client-01-steam-games")
-        );
-        assert!(disks[0].writable);
+        let masters = parse_game_masters(output);
+        assert_eq!(masters.len(), 1);
+        assert_eq!(masters[0].dataset, "diskless/games/legacy-steam");
+        assert_eq!(masters[0].disk_type, "game");
     }
 
     #[test]
