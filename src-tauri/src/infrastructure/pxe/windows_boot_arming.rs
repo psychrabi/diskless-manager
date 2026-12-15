@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const NET_CLASS_GUID: &str = "{4d36e972-e325-11ce-bfc1-08002be10318}";
 /// Device setup class GUID for network adapters, required by
@@ -770,7 +771,7 @@ impl WindowsBootArmer {
         if dirty && !allow_dirty_hive {
             bail!("SYSTEM hive is dirty; refusing to load it without allow_dirty_hive");
         }
-        let mount = format!("HKLM\\DISKLESS_MANAGER_OFFLINE_{}", std::process::id());
+        let mount = offline_mount_name();
 
         self.load_hive(&mount, system_hive)?;
         let inspected = operation(&mount, dirty);
@@ -839,7 +840,7 @@ impl WindowsBootArmer {
             );
         }
 
-        let mount = format!("HKLM\\DISKLESS_MANAGER_OFFLINE_{}", std::process::id());
+        let mount = offline_mount_name();
         self.load_hive(&mount, system_hive)?;
 
         let operation = (|| -> Result<WindowsBootArmPlan> {
@@ -1383,6 +1384,19 @@ impl WindowsBootArmer {
             .output()
             .with_context(|| format!("failed to execute {}", self.reg.display()))
     }
+}
+
+/// A registry mount point unique to this call.
+///
+/// `reg load` fails while another load holds the same name, so concurrent
+/// inspections or arming runs in one process must not share a mount.
+fn offline_mount_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "HKLM\\DISKLESS_MANAGER_OFFLINE_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 // Windows may briefly retain handles after the last registry operation.
@@ -3485,6 +3499,14 @@ HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_8086&DEV_15F3\4&11583659&0
     /// own Boot NIC before disk-based PnP. Exercise it through Windows' real
     /// registry loader so a reg.exe-visible key shape regression (for example
     /// the historic `Enum\PCI\PCI` nesting) fails here.
+    #[test]
+    fn offline_mounts_are_unique_within_one_process() {
+        let first = super::offline_mount_name();
+        let second = super::offline_mount_name();
+        assert_ne!(first, second);
+        assert!(first.starts_with("HKLM\\DISKLESS_MANAGER_OFFLINE_"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_registry_stages_the_exact_enum_pci_instance_of_a_new_client() {
