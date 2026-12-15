@@ -70,50 +70,6 @@ impl SshExecutor {
         Self { config }
     }
 
-    /// Execute a command on a remote host with retry logic
-    pub async fn execute_with_retry(
-        &self,
-        host: &str,
-        command: &str,
-    ) -> Result<CommandResult, AppError> {
-        let mut last_error = None;
-
-        for attempt in 0..=self.config.max_retries {
-            match self.execute_command(host, command).await {
-                Ok(result) => {
-                    info!(
-                        "SSH command executed successfully on {} (attempt {})",
-                        host,
-                        attempt + 1
-                    );
-                    return Ok(result);
-                }
-                Err(e) => {
-                    warn!(
-                        "SSH command failed on {} (attempt {}): {}",
-                        host,
-                        attempt + 1,
-                        e
-                    );
-                    last_error = Some(e);
-
-                    // Don't retry on the last attempt
-                    if attempt < self.config.max_retries {
-                        // Brief delay before retry
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-            }
-        }
-
-        error!(
-            "SSH command failed after {} retries on {}",
-            self.config.max_retries + 1,
-            host
-        );
-        Err(last_error.unwrap_or_else(|| AppError::SshConnection("Unknown SSH error".to_string())))
-    }
-
     /// Execute a command on a remote host.
     pub async fn execute_command(
         &self,
@@ -603,11 +559,6 @@ impl SshExecutor {
             stderr,
             duration_ms: 0, // Will be set by caller
         })
-    }
-
-    /// Retained for API compatibility; sessions are no longer shared.
-    pub fn clear_pool(&self) {
-        debug!("SSH sessions are isolated; there is no connection pool to clear");
     }
 }
 

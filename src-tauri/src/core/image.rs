@@ -108,18 +108,6 @@ impl std::str::FromStr for ImageFormat {
     }
 }
 
-impl ImageFormat {
-    pub fn extension(&self) -> &'static str {
-        match self {
-            Self::Raw => "img",
-            Self::Qcow2 => "qcow2",
-            Self::Vmdk => "vmdk",
-            Self::Vdi => "vdi",
-            Self::None => "none",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Image {
     pub id: String,
@@ -289,19 +277,6 @@ pub struct RevisionBootTest {
 }
 
 impl ImageDriverRevision {
-    /// Deterministic hash of a driver set used for idempotent retries.
-    ///
-    /// Stable across processes (FNV-1a 64-bit over the sorted, deduplicated,
-    /// comma-joined package IDs); the same set always yields the same hash.
-    pub fn hash_driver_set(package_ids: &[String]) -> String {
-        Self::hash_driver_set_with_scope(package_ids, "offline_dism", &[], "")
-    }
-
-    /// Deterministic hash of a driver set and installation strategy.
-    pub fn hash_driver_set_with_strategy(package_ids: &[String], strategy: &str) -> String {
-        Self::hash_driver_set_with_scope(package_ids, strategy, &[], "")
-    }
-
     /// Deterministic hash of a driver set, installation strategy, the exact
     /// Boot NIC hardware IDs the revision was armed for, and the boot-arm
     /// policy digest that produced it.

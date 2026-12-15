@@ -28,10 +28,6 @@ impl ClientId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-
-    pub fn into_string(self) -> String {
-        self.0
-    }
 }
 
 impl TryFrom<String> for ClientId {
@@ -258,16 +254,8 @@ impl Client {
         })
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
     pub fn is_online(&self) -> bool {
         self.status == ClientStatus::Online
-    }
-
-    pub fn is_ready(&self) -> bool {
-        self.status == ClientStatus::Ready
     }
 
     /// The stored super-mode flag. Prefer [`Self::is_super_client`]: the
@@ -303,12 +291,6 @@ impl Client {
 
     pub fn mark_ready(&mut self) {
         self.status = ClientStatus::Ready;
-        self.updated_at = Utc::now();
-        self.last_modified = Some(self.updated_at);
-    }
-
-    pub fn mark_error(&mut self) {
-        self.status = ClientStatus::Error;
         self.updated_at = Utc::now();
         self.last_modified = Some(self.updated_at);
     }

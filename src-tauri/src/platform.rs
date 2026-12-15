@@ -27,10 +27,6 @@ impl Distro {
         self == Distro::Debian
     }
 
-    pub fn is_redhat(self) -> bool {
-        self == Distro::RedHat
-    }
-
     /// Command + arguments used to install a package with elevated privileges.
     /// The caller is expected to prepend `sudo`.
     pub fn pkg_install<'a>(&self, package: &'a str) -> Vec<&'a str> {

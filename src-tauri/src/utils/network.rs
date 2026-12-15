@@ -1,4 +1,4 @@
-use crate::validation::{validate_ip_address, validate_mac_address};
+use crate::validation::validate_ip_address;
 use serde::Serialize;
 
 use std::process::Command;
@@ -31,10 +31,6 @@ fn read_interface_address(interface: &str) -> Option<(String, Option<String>)> {
 
 pub fn get_interface_ip(interface: &str) -> Option<String> {
     read_interface_address(interface).map(|(ip, _)| ip)
-}
-
-pub fn get_interface_mask(interface: &str) -> Option<String> {
-    read_interface_address(interface).and_then(|(_, mask)| mask)
 }
 
 /// Read address and netmask with a single `ip addr show` invocation.
@@ -164,10 +160,6 @@ pub fn list_interfaces() -> Vec<String> {
 
 pub fn is_valid_ip(ip: &str) -> bool {
     validate_ip_address(ip).is_ok()
-}
-
-pub fn is_valid_mac(mac: &str) -> bool {
-    validate_mac_address(mac).is_ok()
 }
 
 /// Consider a host reachable when a single ping succeeds.

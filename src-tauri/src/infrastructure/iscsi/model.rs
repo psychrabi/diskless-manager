@@ -42,20 +42,6 @@ impl IscsiLunSpec {
         }
     }
 
-    pub fn readonly(
-        lun: u32,
-        backstore: impl Into<String>,
-        block_device: impl Into<PathBuf>,
-    ) -> Self {
-        Self {
-            lun,
-            backstore: backstore.into(),
-            block_device: block_device.into(),
-            backing: IscsiLunBacking::BlockDevice,
-            readonly: true,
-        }
-    }
-
     pub fn readonly_file(lun: u32, backstore: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
             lun,

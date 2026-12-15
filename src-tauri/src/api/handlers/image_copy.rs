@@ -7,8 +7,7 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, post},
-    Extension, Json, Router,
+    Extension, Json,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -81,11 +80,4 @@ pub async fn cancel_copy(
         .cancel(&job_id)
         .map_err(|error| map_error(error, "Failed to cancel the image copy"))?;
     Ok(StatusCode::ACCEPTED)
-}
-
-pub fn image_copy_routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/images/copies", get(list_copies))
-        .route("/api/images/copies/{job_id}/cancel", post(cancel_copy))
-        .route("/api/images/{id}/copy", post(copy_image))
 }

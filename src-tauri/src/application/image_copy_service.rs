@@ -183,10 +183,6 @@ impl ImageCopyService {
         }
     }
 
-    pub fn registry(&self) -> ImageCopyRegistry {
-        self.registry.clone()
-    }
-
     /// Reserve a destination and start streaming the source into it.
     pub async fn start(
         &self,

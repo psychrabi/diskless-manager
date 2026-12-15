@@ -280,34 +280,6 @@ impl AuditLogger {
         }
     }
 
-    /// Get operation history for a specific client
-    pub async fn get_client_history(&self, client_id: &str) -> anyhow::Result<Vec<AuditLogEntry>> {
-        let filter = AuditLogFilter {
-            client_id: Some(client_id.to_string()),
-            operation_type: None,
-            start_date: None,
-            end_date: None,
-            limit: Some(100),
-            offset: None,
-        };
-
-        self.query_logs(&filter).await
-    }
-
-    /// Get recent operations
-    pub async fn get_recent_operations(&self, limit: i64) -> anyhow::Result<Vec<AuditLogEntry>> {
-        let filter = AuditLogFilter {
-            client_id: None,
-            operation_type: None,
-            start_date: None,
-            end_date: None,
-            limit: Some(limit),
-            offset: None,
-        };
-
-        self.query_logs(&filter).await
-    }
-
     /// Record an administrative audit event.
     pub async fn log_event(&self, event: &NewAuditEvent) -> anyhow::Result<String> {
         let id = Uuid::new_v4().to_string();

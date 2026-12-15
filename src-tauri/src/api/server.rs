@@ -41,46 +41,6 @@ impl ApiServer {
             app: self.app,
         })
     }
-
-    pub async fn start(self) -> Result<(), Box<dyn std::error::Error>> {
-        info!("Starting Axum API server on {}", self.addr);
-
-        let bound = self.bind().await?;
-        axum::serve(
-            bound.listener,
-            bound
-                .app
-                .into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
-    }
-
-    pub async fn start_with_shutdown(
-        self,
-        shutdown_rx: oneshot::Receiver<()>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        info!(
-            "Starting Axum API server on {} with shutdown signal",
-            self.addr
-        );
-
-        let bound = self.bind().await?;
-        let server = axum::serve(
-            bound.listener,
-            bound
-                .app
-                .into_make_service_with_connect_info::<SocketAddr>(),
-        );
-
-        let graceful = server.with_graceful_shutdown(async {
-            shutdown_rx.await.ok();
-        });
-
-        graceful
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
-    }
 }
 
 impl BoundApiServer {

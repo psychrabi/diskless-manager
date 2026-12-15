@@ -17,7 +17,3 @@ export async function createZfsPool(poolConfig) {
     body: JSON.stringify(poolConfig),
   });
 }
-
-export async function checkZfsPoolExists() {
-  return apiRequest("/api/disks/pool/exists");
-}

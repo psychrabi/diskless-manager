@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::core::image::{Image, OsType};
+use crate::core::image::OsType;
 use crate::domain::image::ImageVersionSummary;
 use crate::persistence::repositories::image::ImageRepository;
 use crate::persistence::repositories::image_version::{
@@ -57,10 +57,6 @@ impl ImageVersionService {
         Self { versions, images }
     }
 
-    pub async fn list_latest(&self, base_name: Option<&str>) -> Result<Vec<ImageVersionSummary>> {
-        self.list(base_name, false).await
-    }
-
     pub async fn list(
         &self,
         base_name: Option<&str>,
@@ -83,46 +79,6 @@ impl ImageVersionService {
             .await
             .context("failed to load image version")?
             .map(ImageVersionRepository::row_to_summary))
-    }
-
-    pub async fn update(
-        &self,
-        id: &str,
-        comment: Option<&str>,
-        is_pinned: bool,
-        is_locked: bool,
-        ordering: Option<i64>,
-    ) -> Result<ImageVersionSummary> {
-        let existing = self
-            .versions
-            .get(id)
-            .await
-            .context("failed to load image version")?
-            .ok_or_else(|| anyhow::anyhow!("image version not found"))?;
-
-        if existing.is_locked && (comment.is_some() || is_pinned || is_locked || ordering.is_some())
-        {
-            anyhow::bail!("locked image version cannot be modified");
-        }
-
-        let now = Utc::now().to_rfc3339();
-        let updated = self
-            .versions
-            .update(id, comment, is_pinned, is_locked, ordering, &now)
-            .await
-            .context("failed to update image version")?
-            .ok_or_else(|| anyhow::anyhow!("failed to reload updated image version"))?;
-
-        Ok(ImageVersionRepository::row_to_summary(updated))
-    }
-
-    pub async fn set_last_used(&self, id: &str, client_id: Option<&str>) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        self.versions
-            .set_last_used(id, client_id, &now)
-            .await
-            .context("failed to update image version usage")?;
-        Ok(())
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), ImageVersionError> {
@@ -148,36 +104,6 @@ impl ImageVersionService {
             .context("failed to delete image version")
             .map_err(ImageVersionError::Internal)?;
         Ok(())
-    }
-
-    pub async fn publish_from_asset(
-        &self,
-        asset_id: &str,
-        name: &str,
-        source_description: Option<&str>,
-        comment: Option<&str>,
-        parent_version_id: Option<&str>,
-        published_by: Option<&str>,
-    ) -> Result<ImageVersionSummary> {
-        let asset = self.load_publishable_asset(asset_id).await?;
-        let created = self
-            .versions
-            .publish(NewImageVersion {
-                id: &uuid::Uuid::new_v4().to_string(),
-                name,
-                image_asset_id: &asset.id,
-                parent_version_id,
-                source_description,
-                comment,
-                os_type: asset.os_type.as_str(),
-                published_by,
-                created_at: &Utc::now().to_rfc3339(),
-            })
-            .await
-            .context("failed to persist image version")?
-            .ok_or_else(|| anyhow::anyhow!("failed to reload created image version"))?;
-
-        Ok(ImageVersionRepository::row_to_summary(created))
     }
 
     /// Publish a completed Windows servicing clone as a new version.
@@ -275,19 +201,6 @@ impl ImageVersionService {
             })?;
 
         Ok(ImageVersionRepository::row_to_summary(created))
-    }
-
-    async fn load_publishable_asset(&self, asset_id: &str) -> Result<Image> {
-        let asset: Image = self
-            .images
-            .get(asset_id)
-            .await
-            .context("failed to load image asset")?
-            .ok_or_else(|| anyhow::anyhow!("image asset not found"))?;
-        if !matches!(asset.status.as_str(), "ready" | "draft" | "verifying") {
-            anyhow::bail!("asset is not in a publishable state");
-        }
-        Ok(asset)
     }
 }
 

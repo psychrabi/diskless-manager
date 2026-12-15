@@ -1,12 +1,8 @@
-use std::net::IpAddr;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::RwLock;
 
-use crate::domain::{BootMode, ClientId, ClientStatus, MacAddress, PxeMode};
-use crate::persistence::ClientRepository;
 use crate::types::AppConfig;
-use log::{info, warn};
+use log::info;
 use serde_json::{json, Value};
 
 /// Instance-owned legacy configuration snapshot shared with storage integrations.
@@ -27,126 +23,6 @@ pub fn get_config(runtime: &RuntimeConfig) -> AppConfig {
 /// Publish a snapshot only after its database changes have succeeded.
 pub fn set_config(runtime: &RuntimeConfig, config: &AppConfig) {
     *runtime.0.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
-}
-
-fn parse_legacy_datetime(value: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-    if let Ok(value) = chrono::DateTime::parse_from_rfc3339(value) {
-        return Ok(value.with_timezone(&chrono::Utc));
-    }
-
-    if let Ok(value) = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S") {
-        return Ok(value.and_utc());
-    }
-
-    anyhow::bail!("invalid legacy datetime: {value}")
-}
-
-fn legacy_client_to_domain(
-    client: &crate::core::client::Client,
-) -> anyhow::Result<crate::domain::Client> {
-    let status = match client
-        .status
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("provisioning") => ClientStatus::Provisioning,
-        Some("ready") => ClientStatus::Ready,
-        Some("online") => ClientStatus::Online,
-        Some("offline") => ClientStatus::Offline,
-        Some("error") => ClientStatus::Error,
-        Some("disabled") => ClientStatus::Disabled,
-        Some(value) => anyhow::bail!("unsupported legacy client status: {value}"),
-    };
-
-    let mode = match client
-        .mode
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("normal") => BootMode::Normal,
-        Some("super") => BootMode::Super,
-        Some(value) => anyhow::bail!("unsupported legacy client mode: {value}"),
-    };
-
-    let pxe_mode = match client
-        .pxe_mode
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("uefi") => PxeMode::Uefi,
-        Some("bios") | Some("legacy") => PxeMode::Bios,
-        Some(value) => anyhow::bail!("unsupported legacy PXE mode: {value}"),
-    };
-
-    let last_modified = client
-        .last_modified
-        .as_deref()
-        .map(parse_legacy_datetime)
-        .transpose()?;
-
-    Ok(crate::domain::Client {
-        installer_media_id: client.installer_media_id.clone(),
-        id: ClientId::from_string(client.id.clone())?,
-        name: client.name.clone(),
-        mac: MacAddress::parse(&client.mac)?,
-        ip: IpAddr::from_str(client.ip.trim())
-            .map_err(|_| anyhow::anyhow!("invalid legacy client IP: {}", client.ip))?,
-        master: client.master.clone(),
-        enabled: client.enabled,
-        created_at: client.created_at,
-        updated_at: client.updated_at,
-        snapshot: client.snapshot.clone(),
-        block_store: client.block_store.clone(),
-        target_iqn: client.target_iqn.clone(),
-        writeback: client.writeback.clone(),
-        last_modified,
-        block_device: client.block_device.clone(),
-        status,
-        mode,
-        pxe_mode,
-        keep_writeback: client.keep_writeback.unwrap_or(true),
-        use_game_disk: client.use_game_disk.unwrap_or(false),
-        game_disks: Vec::new(),
-        chap_user: client.chap_user.clone(),
-        chap_secret: client.chap_secret.clone(),
-        chap_enabled: client.chap_enabled.unwrap_or(false),
-    })
-}
-
-/// Persist one explicitly selected client without replaying configuration snapshots.
-pub(crate) async fn persist_config_client(
-    pool: &sqlx::SqlitePool,
-    client: &crate::core::client::Client,
-) -> anyhow::Result<()> {
-    let domain_client = match legacy_client_to_domain(client) {
-        Ok(client) => client,
-        Err(error) => {
-            warn!(
-                "legacy config client '{}' is not domain-compatible ({}); using compatibility upsert",
-                client.id, error
-            );
-            return crate::core::client::ClientManager::upsert_client(pool, client).await;
-        }
-    };
-
-    let repository = ClientRepository::new(pool.clone());
-    match repository.find_by_id(&domain_client.id).await {
-        Ok(Some(_)) => repository.update(&domain_client).await,
-        Ok(None) => repository.insert(&domain_client).await,
-        Err(error) => {
-            // An existing historical row can still contain placeholder values
-            // that the strict domain mapper intentionally rejects. Preserve the
-            // upgrade path instead of making config writes fail on those rows.
-            warn!(
-                "client '{}' could not be loaded through ClientRepository ({}); using compatibility upsert",
-                client.id, error
-            );
-            crate::core::client::ClientManager::upsert_client(pool, client).await
-        }
-    }
 }
 
 /// Persist application settings and the legacy masters/services snapshots in
@@ -258,7 +134,7 @@ mod runtime_tests {
         assert!(!format!("{first:?}").contains("test-pool"));
     }
     #[tokio::test]
-    async fn settings_and_client_saves_do_not_replay_stale_clients() {
+    async fn settings_saves_do_not_replay_stale_clients() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -276,8 +152,11 @@ mod runtime_tests {
         };
         let first = client("PC001", "00:11:22:33:44:55", "192.168.1.101");
         let second = client("PC002", "00:11:22:33:44:66", "192.168.1.102");
-        persist_config_client(&pool, &first).await.unwrap();
-        persist_config_client(&pool, &second).await.unwrap();
+        for client in [&first, &second] {
+            crate::core::client::ClientManager::upsert_client(&pool, client)
+                .await
+                .unwrap();
+        }
         let stale = AppConfig {
             clients: vec![first.clone(), second.clone()],
             settings: json!({"zpool_name":"diskless"}),
@@ -292,8 +171,6 @@ mod runtime_tests {
             .unwrap();
         sqlx::query("UPDATE clients SET chap_secret = 'rotated-fixture', block_device = '/dev/zvol/diskless/new' WHERE id = ?").bind(&second.id).execute(&pool).await.unwrap();
         write_config(&pool, &stale).await.unwrap();
-        let third = client("PC003", "00:11:22:33:44:77", "192.168.1.103");
-        assert!(crate::core::provisioning::save_client_config(&runtime, &pool, &third).await);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE id = ?")
             .bind(&first.id)
             .fetch_one(&pool)
@@ -308,12 +185,5 @@ mod runtime_tests {
                 .unwrap();
         assert_eq!(secret, "rotated-fixture");
         assert_eq!(device, "/dev/zvol/diskless/new");
-        assert!(crate::core::provisioning::delete_client_config(&runtime, &pool, &third.id).await);
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE id = ?")
-            .bind(&third.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
     }
 }

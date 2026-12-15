@@ -222,11 +222,6 @@ impl ClientService {
         Ok(client)
     }
 
-    pub async fn game_selection(&self, id: &str) -> Result<Vec<String>> {
-        let id = ClientId::from_string(id.to_owned()).map_err(anyhow::Error::from)?;
-        self.repository.game_selection(&id).await
-    }
-
     pub async fn set_game_selection(&self, id: &str, masters: &[String]) -> Result<()> {
         let id = ClientId::from_string(id.to_owned()).map_err(anyhow::Error::from)?;
         self.repository

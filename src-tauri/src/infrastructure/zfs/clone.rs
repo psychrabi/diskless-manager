@@ -52,12 +52,6 @@ impl ZfsCloneOperations {
             .execute(["zfs", "clone", snapshot, destination])
             .with_context(|| format!("failed to clone '{}' to '{}'", snapshot, destination))
     }
-
-    pub fn destroy(&self, destination: &str) -> Result<()> {
-        self.command
-            .execute(["zfs", "destroy", destination])
-            .with_context(|| format!("failed to destroy ZFS clone '{destination}'"))
-    }
 }
 #[cfg(test)]
 mod tests {

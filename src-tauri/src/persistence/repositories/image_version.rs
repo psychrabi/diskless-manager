@@ -159,60 +159,6 @@ impl ImageVersionRepository {
             .map_err(ImageVersionWriteError::from)
     }
 
-    pub async fn update(
-        &self,
-        id: &str,
-        comment: Option<&str>,
-        is_pinned: bool,
-        is_locked: bool,
-        ordering: Option<i64>,
-        updated_at: &str,
-    ) -> Result<Option<ImageVersionRow>, sqlx::Error> {
-        sqlx::query(
-            r#"
-            UPDATE image_versions SET
-                comment = COALESCE(?, comment),
-                is_pinned = ?,
-                is_locked = ?,
-                ordering = COALESCE(?, ordering),
-                updated_at = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(comment)
-        .bind(is_pinned)
-        .bind(is_locked)
-        .bind(ordering)
-        .bind(updated_at)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-
-        self.get(id).await
-    }
-
-    pub async fn set_last_used(
-        &self,
-        id: &str,
-        client_id: Option<&str>,
-        updated_at: &str,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            UPDATE image_versions SET
-                last_used_at = ?,
-                last_used_by_client_id = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(updated_at)
-        .bind(client_id)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn delete(&self, id: &str) -> Result<(), sqlx::Error> {
         let existing = self.get(id).await?;
         let exists = existing.is_some();

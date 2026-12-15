@@ -4,7 +4,6 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use log::info;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use std::{net::IpAddr, net::SocketAddr, sync::Arc};
@@ -206,22 +205,6 @@ pub async fn rate_limit_auth(
     Ok(next.run(request).await)
 }
 
-pub async fn logger(
-    request: Request<axum::body::Body>,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let method = request.method().clone();
-    let uri = request.uri().clone();
-
-    info!("{} {}", method, uri);
-
-    let response = next.run(request).await;
-
-    info!("Response status: {}", response.status());
-
-    Ok(response)
-}
-
 fn cors_origins(include_development_origins: bool) -> Vec<axum::http::HeaderValue> {
     // Production is same-origin (axum serves the UI), so no extra origins.
     // Development serves the UI from Vite.
@@ -399,7 +382,10 @@ mod tests {
         ));
         assert!(!user_request_is_allowed(&Method::DELETE, "/api/clients/id"));
         assert!(!user_request_is_allowed(&Method::POST, "/api/disks/pool"));
-        assert!(!user_request_is_allowed(&Method::PUT, "/api/disks/tank/rename"));
+        assert!(!user_request_is_allowed(
+            &Method::PUT,
+            "/api/disks/tank/rename"
+        ));
         assert!(!user_request_is_allowed(&Method::POST, "/api/zfs/datasets"));
         assert!(!user_request_is_allowed(
             &Method::PUT,

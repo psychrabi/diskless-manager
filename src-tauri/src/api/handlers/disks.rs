@@ -23,11 +23,6 @@ pub struct CreatePoolRequest {
     pub disk: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PoolExistsRequest {
-    pub pool_name: Option<String>,
-}
-
 fn validate_pool_request(request: &CreatePoolRequest) -> Result<(), String> {
     crate::validation::validate_pool_name(&request.name)
         .map_err(|error| format!("Invalid pool name: {error}"))?;

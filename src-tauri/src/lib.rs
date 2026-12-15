@@ -1,5 +1,4 @@
 mod auth;
-pub mod client;
 mod config;
 mod disks;
 mod error;

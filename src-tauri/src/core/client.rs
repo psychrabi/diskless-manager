@@ -139,26 +139,7 @@ impl Client {
 }
 
 fn normalize_mac(mac: &str) -> anyhow::Result<String> {
-    let cleaned: String = mac
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect::<String>()
-        .to_lowercase();
-
-    if cleaned.len() != 12 {
-        return Err(anyhow::anyhow!(
-            "Invalid MAC address format. Expected 12 hex digits."
-        ));
-    }
-
-    let formatted = cleaned
-        .as_bytes()
-        .chunks(2)
-        .map(|chunk| std::str::from_utf8(chunk).expect("Invalid UTF-8 in MAC address"))
-        .collect::<Vec<_>>()
-        .join(":");
-
-    Ok(formatted)
+    Ok(crate::domain::client::MacAddress::parse(mac)?.to_string())
 }
 
 pub struct ClientManager {
@@ -473,52 +454,6 @@ impl ClientManager {
 
         info!("Client '{}' updated", client.name);
         Ok(client)
-    }
-
-    pub async fn delete(&self, id: &str) -> anyhow::Result<()> {
-        let client = self.get(id).await?;
-
-        // Delete all related records first (foreign key constraints)
-        // Order matters - delete child records before parent
-
-        // Delete boot logs
-        sqlx::query("DELETE FROM boot_logs WHERE client_id = ?")
-            .bind(&client.id)
-            .execute(&self.pool)
-            .await?;
-
-        // Delete control operations
-        sqlx::query("DELETE FROM control_operations WHERE client_id = ?")
-            .bind(&client.id)
-            .execute(&self.pool)
-            .await?;
-
-        // Delete error logs
-        sqlx::query("DELETE FROM error_logs WHERE client_id = ?")
-            .bind(&client.id)
-            .execute(&self.pool)
-            .await?;
-
-        // Delete scheduled operations
-        sqlx::query("DELETE FROM scheduled_operations WHERE client_id = ?")
-            .bind(&client.id)
-            .execute(&self.pool)
-            .await?;
-
-        // Delete OS type cache
-        sqlx::query("DELETE FROM os_type_cache WHERE client_id = ?")
-            .bind(&client.id)
-            .execute(&self.pool)
-            .await?;
-
-        // Finally, delete the client
-        sqlx::query("DELETE FROM clients WHERE id = ?")
-            .bind(&client.id)
-            .execute(&self.pool)
-            .await?;
-
-        info!("Client '{}' and all related records deleted", client.name);
-        Ok(())
     }
 }
 

@@ -1,15 +1,7 @@
-//! Compatibility helpers still used by provisioning and rollback.
+//! Compatibility helper that resolves a client's writeback dataset.
 
 use crate::config::get_zpool_name;
-use crate::error::AppError;
 use crate::infrastructure::command::run_command_output_no_sudo_async;
-use crate::infrastructure::zfs::ZfsCommand;
-
-pub fn zfs_destroy(dataset: &str) -> Result<(), AppError> {
-    ZfsCommand::new()
-        .execute(["zfs", "destroy", dataset])
-        .map_err(|error| AppError::Command(error.to_string()))
-}
 
 /// Resolve the client's clone destination under the first writeback dataset,
 /// falling back to the pool root when no writeback dataset can be listed.

@@ -407,22 +407,6 @@ impl ClientRepository {
         Ok(row.unwrap_or((None, None)))
     }
 
-    /// Persist (possibly rotated) CHAP credentials.
-    pub async fn set_chap_credentials(
-        &self,
-        id: &ClientId,
-        username: &str,
-        secret: &str,
-    ) -> Result<()> {
-        sqlx::query("UPDATE clients SET chap_user = ?, chap_secret = ? WHERE id = ?")
-            .bind(username)
-            .bind(secret)
-            .bind(id.as_str())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// Replace a client's stored game master selection wholesale.
     pub async fn set_game_selection(&self, id: &ClientId, masters: &[String]) -> Result<()> {
         Ok(replace_game_selection(&self.pool, id.as_str(), masters).await?)
@@ -707,20 +691,6 @@ pub(crate) async fn clear_idle_reset_on_policy_change(
     .execute(pool)
     .await?;
     Ok(())
-}
-
-pub(crate) async fn enable_chap_credentials(
-    pool: &SqlitePool,
-    client_id: &str,
-    username: &str,
-    password: &str,
-) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
-    sqlx::query("UPDATE clients SET chap_user = ?, chap_secret = ?, chap_enabled = 1 WHERE id = ?")
-        .bind(username)
-        .bind(password)
-        .bind(client_id)
-        .execute(pool)
-        .await
 }
 
 /// Divert the client's next boot to WinPE NIC inventory.

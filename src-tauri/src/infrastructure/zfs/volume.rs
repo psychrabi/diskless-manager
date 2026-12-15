@@ -73,10 +73,6 @@ impl ZfsVolumeOperations {
             .execute(["zfs", "destroy", volume])
             .with_context(|| format!("failed to destroy ZVOL '{}'", volume))
     }
-
-    pub fn set_property(&self, property: &str, value: &str, volume: &str) -> Result<()> {
-        self.command.set_property(property, value, volume)
-    }
 }
 
 /// Parse one `zfs get -H -o value volsize,volblocksize,used` output.

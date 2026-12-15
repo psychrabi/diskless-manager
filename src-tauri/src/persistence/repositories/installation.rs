@@ -255,14 +255,6 @@ impl InstallationRepository {
         }
         Ok(())
     }
-    pub async fn clear_draft(&self, id: &str, image_id: &str) -> Result<()> {
-        let changed = sqlx::query("UPDATE installation_sessions SET draft_image_id=NULL,expected_bytes=NULL,updated_at=? WHERE id=? AND state='preparing' AND draft_image_id=?")
-            .bind(Utc::now().to_rfc3339()).bind(id).bind(image_id).execute(&self.pool).await?.rows_affected();
-        if changed != 1 {
-            bail!("installation draft ownership changed during rollback");
-        }
-        Ok(())
-    }
     pub async fn fail_preparation(
         &self,
         id: &str,

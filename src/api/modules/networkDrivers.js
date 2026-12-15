@@ -4,10 +4,6 @@ export async function listNetworkDrivers() {
   return apiRequest("/api/pxe/network-drivers");
 }
 
-export async function getNetworkDriverStatus() {
-  return apiRequest("/api/pxe/network-drivers/status");
-}
-
 export async function listDriverRevisions(sourceImageId) {
   return apiRequest(
     `/api/pxe/windows/revisions?source_image_id=${encodeURIComponent(sourceImageId)}`,

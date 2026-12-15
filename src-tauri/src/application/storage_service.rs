@@ -281,22 +281,6 @@ impl StorageService {
             .context("failed to inspect storage volumes")
     }
 
-    /// Validate a Super-mode master before removing any existing client storage.
-    ///
-    /// `dataset` must be an existing managed volume with no local mounts.
-    /// Returns an error for invalid names, missing volumes, or failed mount inspection.
-    pub fn validate_existing_dataset(&self, dataset: &str) -> Result<()> {
-        crate::validation::validate_managed_dataset(
-            dataset,
-            &crate::config::get_zpool_name(&self.config),
-        )
-        .map_err(|error| anyhow::anyhow!("invalid existing volume: {error}"))?;
-        if !self.image_backend.exists(dataset)? {
-            bail!("existing ZFS volume does not exist: {dataset}");
-        }
-        self.image_backend.validate_unmounted(dataset)
-    }
-
     /// ZFS snapshot on a game master that per-client clones are created from.
     ///
     /// Created on demand when the first client clone is provisioned. ZFS
@@ -825,76 +809,6 @@ impl StorageService {
         self.iscsi
             .remove_target_with_backstores(target_iqn, &stale)
             .with_context(|| format!("failed to prune game LUNs from target '{target_iqn}'"))?;
-        Ok(())
-    }
-
-    /// Ensure all resolved game clones exist and are exposed, then prune
-    /// anything stale. Used by provisioning and repair paths.
-    pub fn ensure_game_storage(
-        &self,
-        client_id: &str,
-        target_iqn: &str,
-        masters: &[String],
-    ) -> Result<Vec<IscsiLunSpec>> {
-        for master in masters {
-            self.ensure_game_clone(client_id, master)?;
-        }
-        let luns = Self::build_game_luns(client_id, masters);
-        let desired: Vec<String> = luns.iter().map(|lun| lun.backstore.clone()).collect();
-        self.prune_game_luns(target_iqn, &desired)?;
-        Ok(luns)
-    }
-
-    /// Destroy and recreate a client's game clones from the base snapshot.
-    ///
-    /// The clone keeps its dataset name, so the `/dev/zvol` path and any
-    /// attached LUN survive the reset. The caller must establish that the
-    /// client is offline. Super (persistent) clients never reach this:
-    /// their clones are intentionally kept across reboots.
-    ///
-    /// `chap` mirrors portal enforcement (see `sync_game_storage`).
-    pub fn reset_game_clones(
-        &self,
-        client_id: &str,
-        client_name: &str,
-        target_iqn: &str,
-        masters: &[String],
-        chap: Option<&ChapCredentials>,
-    ) -> Result<()> {
-        for master in masters {
-            let clone = game_clone_dataset(client_id, master);
-            if self.image_backend.exists(&clone)? {
-                tracing::info!(
-                    client_id = %client_id,
-                    clone = %clone,
-                    "resetting per-client game clone"
-                );
-                self.image_backend
-                    .destroy(&clone)
-                    .with_context(|| format!("failed to destroy game clone '{clone}' for reset"))?;
-            }
-            self.ensure_game_clone(client_id, master)?;
-        }
-        // Re-add any LUN missing after the swap; existing LUNs keep
-        // working because the device path is unchanged. Stale game LUNs
-        // are pruned first so their numbers are free: `create_target`
-        // only adds LUNs whose numbers are unoccupied.
-        let desired: Vec<String> = Self::build_game_luns(client_id, masters)
-            .into_iter()
-            .map(|lun| lun.backstore)
-            .collect();
-        self.prune_game_luns(target_iqn, &desired)?;
-        let luns = Self::build_game_luns(client_id, masters);
-        if !luns.is_empty() {
-            let mut spec = IscsiTargetSpec::with_luns(target_iqn, luns)?;
-            spec.initiator_iqn = Some(crate::infrastructure::pxe::client_initiator_iqn(
-                client_name,
-            ));
-            spec.chap = chap.cloned();
-            self.iscsi.create_target(&spec).with_context(|| {
-                format!("failed to re-expose game LUNs for client '{client_id}'")
-            })?;
-        }
         Ok(())
     }
 

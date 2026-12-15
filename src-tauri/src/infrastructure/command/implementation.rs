@@ -1,5 +1,4 @@
 use crate::error::AppError;
-use crate::types::disk::{Disk, MemoryStats, RamUsage};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::{Command, Output, Stdio};
@@ -329,115 +328,12 @@ where
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-pub fn list_disks() -> Result<Vec<Disk>, AppError> {
-    let output = Command::new("lsblk")
-        .args(["-dn", "-o", "NAME,SIZE,TYPE"])
-        .output()
-        .map_err(|e| AppError::Command(format!("'lsblk' not available: {}", e)))?;
-    if !output.status.success() {
-        return Ok(vec![]);
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut disks = Vec::new();
-    for line in stdout.lines().skip(1) {
-        // Skip header
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() == 3 && parts[2] == "disk" {
-            disks.push(Disk {
-                name: parts[0].to_string(),
-                size: parts[1].to_string(),
-            });
-        }
-    }
-    Ok(disks)
-}
-
-/// Get current RAM usage statistics
-pub fn get_ram_usage() -> Result<RamUsage, AppError> {
-    let output = Command::new("free")
-        .arg("-h")
-        .output()
-        .map_err(|e| AppError::Command(format!("Failed to run free command: {}", e)))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-
-    if lines.len() < 2 {
-        return Err(AppError::Command(
-            "Unexpected output from free command".to_string(),
-        ));
-    }
-
-    // Parse Mem line (index 1, after header)
-    let mem_line = lines[1];
-    let parts: Vec<&str> = mem_line.split_whitespace().collect();
-    if parts.len() < 7 {
-        return Err(AppError::Command(
-            "Invalid memory information format".to_string(),
-        ));
-    }
-
-    let memory = MemoryStats {
-        total: parts[1].to_string(),
-        used: parts[2].to_string(),
-        free: parts[3].to_string(),
-        shared: parts[4].to_string(),
-        buff_cache: parts[5].to_string(),
-        available: parts[6].to_string(),
-    };
-
-    Ok(RamUsage { memory })
-}
-
-/// Clear RAM cache (sync and drop caches)
-pub async fn clear_ram_cache() -> Result<serde_json::Value, AppError> {
-    // Run sync using sudo -n
-    run_command_async(["sync"]).await?;
-
-    // Drop caches by writing 3 to the drop_caches system file
-    // We use sudo tee for this to bypass redirection restrictions
-    let mut child = Command::new("sudo")
-        .args(["-n", "tee", "/proc/sys/vm/drop_caches"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .map_err(|e| AppError::Command(format!("Failed to drop caches: {}", e)))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(b"3\n")
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| AppError::Command(format!("Failed to wait for drop_caches: {}", e)))?;
-
-    if !status.success() {
-        return Err(AppError::Command(
-            "Failed to clear RAM cache (sudo check failed)".to_string(),
-        ));
-    }
-
-    Ok(serde_json::json!({ "message": "RAM cache cleared successfully" }))
-}
-
 pub fn log_file_path() -> std::path::PathBuf {
     crate::log_file_path()
 }
 
 /// Maximum number of trailing bytes returned for the application log.
 const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
-
-/// Read the tail of the application log (returns empty string on error).
-///
-/// The log file is append-only and unbounded between rotations; reading the
-/// whole file into a response would copy its full history into memory.
-pub fn read_logs() -> String {
-    read_logs_for_date(None)
-}
 
 pub fn read_logs_for_date(date: Option<&str>) -> String {
     let path = match date {

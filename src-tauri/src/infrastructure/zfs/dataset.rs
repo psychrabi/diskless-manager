@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 use super::{provider::ZfsDatasetInfo, ZfsCommand};
 
@@ -34,23 +34,6 @@ impl ZfsDatasetOperations {
 
     pub fn exists(&self, name: &str) -> Result<bool> {
         Ok(self.command.check(["zfs", "list", "-H", name]))
-    }
-
-    pub fn dataset(&self, name: &str) -> Result<Option<ZfsDatasetInfo>> {
-        if !self.exists(name)? {
-            return Ok(None);
-        }
-
-        let output = self.command.execute_output([
-            "zfs",
-            "list",
-            "-H",
-            "-o",
-            "name,type,used,available",
-            name,
-        ])?;
-
-        Ok(output.lines().find_map(Self::parse_dataset_line))
     }
 
     pub fn list_datasets(&self, root: &str) -> Result<Vec<ZfsDatasetInfo>> {
@@ -89,36 +72,6 @@ impl ZfsDatasetOperations {
         self.command
             .execute(args)
             .with_context(|| format!("failed to create ZFS dataset '{dataset}'"))
-    }
-
-    pub fn create_volume(
-        &self,
-        volume: &str,
-        size: &str,
-        properties: &[(&str, &str)],
-    ) -> Result<()> {
-        if self.exists(volume)? {
-            bail!("ZFS volume already exists: {volume}");
-        }
-
-        let mut args = vec![
-            "zfs".to_string(),
-            "create".to_string(),
-            "-s".to_string(),
-            "-V".to_string(),
-            size.to_string(),
-        ];
-
-        for (property, value) in properties {
-            args.push("-o".to_string());
-            args.push(format!("{property}={value}"));
-        }
-
-        args.push(volume.to_string());
-
-        self.command
-            .execute(args)
-            .with_context(|| format!("failed to create ZFS volume '{volume}'"))
     }
 
     pub fn destroy(&self, name: &str) -> Result<()> {

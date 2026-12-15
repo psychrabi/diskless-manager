@@ -17,12 +17,6 @@ export async function listImageVersions(baseName, all = false) {
   return apiRequest(`/api/image-versions${query ? `?${query}` : ""}`);
 }
 
-export async function deleteImageVersion(id) {
-  return apiRequest(`/api/image-versions/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
-}
-
 /** Publish a committed Windows servicing clone as a new image version. */
 export async function publishImageVersion(request) {
   return apiRequest("/api/image-versions/post-commit", {

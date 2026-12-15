@@ -131,11 +131,6 @@ impl ClientStorageSpec {
         PathBuf::from(format!("/dev/zvol/{}", self.dataset))
     }
 
-    /// Returns true when the client owns the ZFS resource.
-    pub fn owns_zfs_resource(&self) -> bool {
-        self.source.owns_zfs_resource()
-    }
-
     /// Alias used by the application storage service.
     pub fn owns_dataset(&self) -> bool {
         self.source.owns_zfs_resource()
@@ -200,26 +195,9 @@ impl ClientStorage {
         &self.volume.backstore
     }
 
-    pub fn lun(&self) -> u32 {
-        self.volume.lun
-    }
-
     /// Whether the client owns the underlying ZFS resource.
     pub fn owns_dataset(&self) -> bool {
         self.source.owns_zfs_resource()
-    }
-
-    /// Compatibility alias.
-    pub fn owns_zfs_resource(&self) -> bool {
-        self.source.owns_zfs_resource()
-    }
-
-    /// Returns the snapshot when this is snapshot-backed storage.
-    pub fn source_snapshot(&self) -> Option<&str> {
-        match &self.source {
-            StorageSource::Snapshot(snapshot) => Some(snapshot.as_str()),
-            StorageSource::ExistingVolume(_) | StorageSource::ExistingClientVolume(_) => None,
-        }
     }
 }
 

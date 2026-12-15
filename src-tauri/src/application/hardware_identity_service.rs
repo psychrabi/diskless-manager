@@ -169,9 +169,6 @@ impl HardwareIdentityService {
         );
         Ok(Some(format!("{}@{}", cache.dataset, cache.snapshot)))
     }
-    pub async fn validated_source(&self, client: &Client) -> Result<Option<String>> {
-        self.resolved_source(client.id.as_str()).await
-    }
     async fn spec(&self, client: &Client) -> Result<ClientStorageSpec> {
         let dataset = client
             .writeback
