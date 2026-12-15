@@ -7,7 +7,7 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useOnClickOutside } from "../../hooks/useOnClickOutside";
 import { cn } from "@/lib/utils";
@@ -23,6 +23,7 @@ const MenuItem = ({
   variant = "default",
   className = "",
   disabled = false,
+  describedBy,
 }) => {
   const variants = {
     default: "enabled:hover:bg-accent enabled:hover:text-accent-foreground",
@@ -47,6 +48,7 @@ const MenuItem = ({
       <button
         type="button"
         disabled={disabled}
+        aria-describedby={describedBy}
         onClick={onClick}
         onKeyDown={handleKeyDown}
         className={cn(
@@ -84,6 +86,8 @@ export const ContextMenu = ({
   const menuRef = useRef(null);
   const [coords, setCoords] = useState({ x: xPos, y: yPos });
   const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const adminHintId = useId();
   useOnClickOutside(menuRef, onClose);
 
   // Keep the menu anchored to the pointer that opened it. The menu is rendered
@@ -147,7 +151,7 @@ export const ContextMenu = ({
           {targetClient.name}
         </p>
 
-        <p className="text-[10px] text-muted-foreground  truncate">
+        <p className="truncate text-xs text-muted-foreground">
           {targetClient.ip} • {targetClient.mac}
         </p>
       </div>
@@ -223,6 +227,15 @@ export const ContextMenu = ({
           </>
         )}
 
+        {!isAdmin && (!isOnline || isManagedSuper) && (
+          <>
+            <SectionHeader label="Maintenance" />
+            <MenuItem icon={ShieldAlert} label="Manage Super session" disabled describedBy={adminHintId} />
+            <p id={adminHintId} className="px-3 pb-2 text-xs text-muted-foreground">
+              Administrator required to start, save, or discard Super sessions.
+            </p>
+          </>
+        )}
         {!isOnline && (
           <>
             <SectionHeader label="Management" />

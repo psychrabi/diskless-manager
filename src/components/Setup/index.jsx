@@ -107,7 +107,7 @@ const Setup = () => {
               }`}
             >
               {step.title}
-              {step.status === "complete" && <span className="block text-[10px] font-normal">{step.id < activeStep ? "Complete" : "Configured"}</span>}
+              {step.status === "complete" && <span className="block text-xs font-normal">{step.id < activeStep ? "Complete" : "Configured"}</span>}
             </span>
           </Button>
         ))}

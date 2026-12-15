@@ -94,6 +94,9 @@ export const useAppStore = create()(
         masters: [],
         imageCatalog: [],
         mastersError: null,
+        // True once the first image-catalog request has finished, successfully
+        // or not, so pages can tell "still loading" from "no images".
+        mastersLoaded: false,
         images: [],
         services: [],
         servicesError: null,
@@ -148,11 +151,11 @@ export const useAppStore = create()(
           try {
             const imageCatalog = (await listMasters({ includeDependencies: true })) || [];
             const masters = imageCatalog.filter((image) => image.parent_id == null);
-            set({ masters, imageCatalog, mastersError: null });
+            set({ masters, imageCatalog, mastersError: null, mastersLoaded: true });
             return masters;
           } catch (err) {
             console.error("Failed to fetch masters:", err);
-            set({ mastersError: err?.message || "Unable to load images." });
+            set({ mastersError: err?.message || "Unable to load images.", mastersLoaded: true });
             return null;
           }
         },

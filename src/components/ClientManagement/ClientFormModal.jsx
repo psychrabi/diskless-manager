@@ -28,7 +28,7 @@ import { useAuth } from "@/contexts/auth";
 import { useAppStore } from "@/store/useAppStore";
 import { useToastStore } from "@/store/useToastStore";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Copy, Eye, EyeOff, KeyRound, RefreshCw, Save, Server, Trash2 } from "lucide-react";
+import { Save } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import {
@@ -48,11 +48,15 @@ import {
   FieldLabel,
 } from "@/components/ui/field";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner } from "@/components/ui/spinner";
 import { Progress } from "@/components/ui/progress";
 import { useConfirm } from "@/contexts/confirmDialog";
+import { ChapSection } from "./ClientForm/ChapSection";
+import { DangerZone } from "./ClientForm/DangerZone";
+import { FormSection } from "./ClientForm/FormSection";
+import { NvmeSection } from "./ClientForm/NvmeSection";
+import { WindowsIdentitySection } from "./ClientForm/WindowsIdentitySection";
 
 // Each opened client owns its form and asynchronous status state. Responses
 // belonging to an unmounted client cannot overwrite another client's dialog.
@@ -604,6 +608,9 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
   const masterReg = register("master");
   const { onChange: masterRegOnChange, ...masterRegRest } = masterReg;
 
+  const canDeleteWriteback =
+    user?.role === "admin" && client?.id && client?.snapshot && client?.writeback;
+
   return (
     <Dialog
       open={isOpen}
@@ -625,497 +632,266 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
               </AlertDescription>
             </Alert>
           )}
-          <Field>
-            <FieldLabel htmlFor="name">Client Name</FieldLabel>
-            <FieldContent>
-              <Input
-                id="name"
-                type="text"
-                placeholder="enter client name"
-                aria-invalid={!!errors.name}
-                {...register("name")}
-              />
-              <FieldError>{errors.name?.message}</FieldError>
-            </FieldContent>
-          </Field>
+          <FormSection title="Identity" className="border-t-0 pt-0">
+            <Field>
+              <FieldLabel htmlFor="name">Client Name</FieldLabel>
+              <FieldContent>
+                <Input
+                  id="name"
+                  type="text"
+                  placeholder="enter client name"
+                  aria-invalid={!!errors.name}
+                  {...register("name")}
+                />
+                <FieldError>{errors.name?.message}</FieldError>
+              </FieldContent>
+            </Field>
 
-          <Field>
-            <FieldLabel htmlFor="mac">MAC Address</FieldLabel>
-            <FieldContent>
-              <Input
-                id="mac"
-                type="text"
-                placeholder="XX:XX:XX:XX:XX:XX"
-                aria-invalid={!!errors.mac}
-                {...register("mac")}
-              />
-              <FieldError>{errors.mac?.message}</FieldError>
-            </FieldContent>
-          </Field>
+            <Field>
+              <FieldLabel htmlFor="mac">MAC Address</FieldLabel>
+              <FieldContent>
+                <Input
+                  id="mac"
+                  type="text"
+                  placeholder="XX:XX:XX:XX:XX:XX"
+                  aria-invalid={!!errors.mac}
+                  {...register("mac")}
+                />
+                <FieldError>{errors.mac?.message}</FieldError>
+              </FieldContent>
+            </Field>
 
-          <Field>
-            <FieldLabel htmlFor="ip">IP Address</FieldLabel>
-            <FieldContent>
-              <Input
-                id="ip"
-                type="text"
-                placeholder="X.X.X.X"
-                aria-invalid={!!errors.ip}
-                {...register("ip")}
-              />
-              <FieldError>{errors.ip?.message}</FieldError>
-            </FieldContent>
-          </Field>
+            <Field>
+              <FieldLabel htmlFor="ip">IP Address</FieldLabel>
+              <FieldContent>
+                <Input
+                  id="ip"
+                  type="text"
+                  placeholder="X.X.X.X"
+                  aria-invalid={!!errors.ip}
+                  {...register("ip")}
+                />
+                <FieldError>{errors.ip?.message}</FieldError>
+              </FieldContent>
+            </Field>
 
-          <Field orientation="horizontal">
-            <Checkbox
-              id="client-enabled"
-              checked={clientEnabled ?? true}
-              onCheckedChange={(checked) =>
-                setValue("enabled", Boolean(checked), {
-                  shouldValidate: true,
-                  shouldDirty: true,
-                })
-              }
-            />
-            <FieldContent>
-              <FieldLabel htmlFor="client-enabled" className="cursor-pointer">
-                Enabled
-              </FieldLabel>
-              <FieldDescription>
-                If unchecked, this machine is denied at boot even when it is fully provisioned
-              </FieldDescription>
-            </FieldContent>
-          </Field>
-
-          <Field>
-            <FieldLabel htmlFor="master">Select Image</FieldLabel>
-            <FieldContent>
-              <NativeSelect
-                id="master"
-                aria-invalid={!!errors.master}
-                {...masterRegRest}
-                onChange={(e) => {
-                  masterRegOnChange(e);
-                  setValue("snapshot", "", {
-                    shouldValidate: true,
-                    shouldDirty: true,
-                  });
-                }}
-              >
-                <NativeSelectOption value="">Select image ...</NativeSelectOption>
-                {masters?.map((master) => (
-                  <NativeSelectOption key={master.name} value={master.name}>
-                    {master.name}
-                  </NativeSelectOption>
-                ))}
-              </NativeSelect>
-              <FieldError>{errors.master?.message}</FieldError>
-              {selectedMasterOs === "windows" && !client?.id && (
-                <p className="text-xs text-muted-foreground" data-testid="windows-driver-hint">
-                  Boot tests do not block assignment. {checkWindowsDrivers
-                    ? "Saving checks existing Boot NIC driver coverage first. Missing drivers require Windows servicing or WinPE adaptation."
-                    : "Configure the Windows servicing worker in System Settings to prepare catalog NIC drivers automatically."}
-                </p>
-              )}
-            </FieldContent>
-          </Field>
-
-          <Field>
-            <FieldLabel htmlFor="snapshot">Select Snapshot</FieldLabel>
-            <FieldContent>
-              <NativeSelect
-                id="snapshot"
-                aria-invalid={!!errors.snapshot}
-                disabled={!selectedMaster}
-                {...register("snapshot")}
-              >
-                <NativeSelectOption value="">Use master directly</NativeSelectOption>
-                {masters?.find((m) => m.name === selectedMaster)
-                  ?.snapshots?.map((snap) => {
-                    const label = snap.name.includes("@")
-                      ? snap.name.split("@").pop()
-                      : snap.name;
-                    const snapshotSource = snap.name.includes("@")
-                      ? snap.name
-                      : `${selectedMaster}@${snap.name}`;
-                    return (
-                      <NativeSelectOption key={snap.name} value={snapshotSource}>
-                        {label} ({snap.created}, {snap.size})
-                      </NativeSelectOption>
-                    );
-                  })}
-              </NativeSelect>
-              <FieldError>{errors.snapshot?.message}</FieldError>
-            </FieldContent>
-          </Field>
-
-          {client?.id && selectedMasterOs === "windows" && checkWindowsDrivers && (
             <Field orientation="horizontal">
               <Checkbox
-                id="refresh-windows-boot-drivers"
-                checked={refreshBootDrivers}
-                onCheckedChange={(checked) => setRefreshBootDrivers(Boolean(checked))}
+                id="client-enabled"
+                checked={clientEnabled ?? true}
+                onCheckedChange={(checked) =>
+                  setValue("enabled", Boolean(checked), {
+                    shouldValidate: true,
+                    shouldDirty: true,
+                  })
+                }
               />
               <FieldContent>
-                <FieldLabel htmlFor="refresh-windows-boot-drivers" className="cursor-pointer">
-                  Prepare Windows Boot NIC drivers again
+                <FieldLabel htmlFor="client-enabled" className="cursor-pointer">
+                  Enabled
                 </FieldLabel>
                 <FieldDescription>
-                  Use this after the client records new hardware inventory, for example a new
-                  machine with a different network adapter that boots this image. This client's
-                  own prepared revision is reused instead of built again.
+                  If unchecked, this machine is denied at boot even when it is fully provisioned
                 </FieldDescription>
               </FieldContent>
             </Field>
-          )}
+          </FormSection>
+
+          <FormSection title="Boot image">
+            <Field>
+              <FieldLabel htmlFor="master">Select Image</FieldLabel>
+              <FieldContent>
+                <NativeSelect
+                  id="master"
+                  aria-invalid={!!errors.master}
+                  {...masterRegRest}
+                  onChange={(e) => {
+                    masterRegOnChange(e);
+                    setValue("snapshot", "", {
+                      shouldValidate: true,
+                      shouldDirty: true,
+                    });
+                  }}
+                >
+                  <NativeSelectOption value="">Select image ...</NativeSelectOption>
+                  {masters?.map((master) => (
+                    <NativeSelectOption key={master.name} value={master.name}>
+                      {master.name}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+                <FieldError>{errors.master?.message}</FieldError>
+                {selectedMasterOs === "windows" && !client?.id && (
+                  <p className="text-xs text-muted-foreground" data-testid="windows-driver-hint">
+                    Boot tests do not block assignment. {checkWindowsDrivers
+                      ? "Saving checks existing Boot NIC driver coverage first. Missing drivers require Windows servicing or WinPE adaptation."
+                      : "Configure the Windows servicing worker in System Settings to prepare catalog NIC drivers automatically."}
+                  </p>
+                )}
+              </FieldContent>
+            </Field>
+
+            <Field>
+              <FieldLabel htmlFor="snapshot">Select Snapshot</FieldLabel>
+              <FieldContent>
+                <NativeSelect
+                  id="snapshot"
+                  aria-invalid={!!errors.snapshot}
+                  disabled={!selectedMaster}
+                  {...register("snapshot")}
+                >
+                  <NativeSelectOption value="">Use master directly</NativeSelectOption>
+                  {masters?.find((m) => m.name === selectedMaster)
+                    ?.snapshots?.map((snap) => {
+                      const label = snap.name.includes("@")
+                        ? snap.name.split("@").pop()
+                        : snap.name;
+                      const snapshotSource = snap.name.includes("@")
+                        ? snap.name
+                        : `${selectedMaster}@${snap.name}`;
+                      return (
+                        <NativeSelectOption key={snap.name} value={snapshotSource}>
+                          {label} ({snap.created}, {snap.size})
+                        </NativeSelectOption>
+                      );
+                    })}
+                </NativeSelect>
+                <FieldError>{errors.snapshot?.message}</FieldError>
+              </FieldContent>
+            </Field>
+
+            {client?.id && selectedMasterOs === "windows" && checkWindowsDrivers && (
+              <Field orientation="horizontal">
+                <Checkbox
+                  id="refresh-windows-boot-drivers"
+                  checked={refreshBootDrivers}
+                  onCheckedChange={(checked) => setRefreshBootDrivers(Boolean(checked))}
+                />
+                <FieldContent>
+                  <FieldLabel htmlFor="refresh-windows-boot-drivers" className="cursor-pointer">
+                    Prepare Windows Boot NIC drivers again
+                  </FieldLabel>
+                  <FieldDescription>
+                    Use this after the client records new hardware inventory, for example a new
+                    machine with a different network adapter that boots this image. This client's
+                    own prepared revision is reused instead of built again.
+                  </FieldDescription>
+                </FieldContent>
+              </Field>
+            )}
+          </FormSection>
 
           {client?.id && selectedMasterOs === "windows" && personalizationDraft && (
-            <div
-              className="space-y-3 rounded-md border border-border/60 p-3"
-              data-testid="windows-personalization"
-            >
-              <div>
-                <h4 className="text-sm font-medium">Windows identity</h4>
-                <p className="text-xs text-muted-foreground">
-                  This client's edit preview. The bootstrapping installer and
-                  image details are configured in Image Management.
-                </p>
-              </div>
-              <Field>
-                <FieldLabel htmlFor="personalization-computer-name">
-                  Computer name
-                </FieldLabel>
-                <FieldContent>
-                  <Input
-                    id="personalization-computer-name"
-                    value={personalizationDraft.computer_name}
-                    placeholder="Inherit the image's name"
-                    onChange={(event) =>
-                      updatePersonalization("computer_name", event.target.value)
-                    }
-                  />
-                  {personalizationNameError ? (
-                    <FieldError>{personalizationNameError}</FieldError>
-                  ) : (
-                    <FieldDescription>
-                      Up to 15 characters. The image identity is kept when empty.
-                    </FieldDescription>
-                  )}
-                </FieldContent>
-              </Field>
-              <Field orientation="horizontal">
-                <Checkbox
-                  id="personalization-dhcp"
-                  checked={personalizationDraft.convert_static_ipv4_to_dhcp}
-                  onCheckedChange={(checked) =>
-                    updatePersonalization("convert_static_ipv4_to_dhcp", Boolean(checked))
-                  }
-                />
-                <FieldContent>
-                  <FieldLabel htmlFor="personalization-dhcp" className="cursor-pointer">
-                    Switch static IPv4 interfaces to DHCP
-                  </FieldLabel>
-                  <FieldDescription>
-                    Only interfaces holding a static IPv4 address change;
-                    interfaces already using DHCP are left alone. This is an
-                    edit preview: commits live in Image Management.
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-              <Field orientation="horizontal">
-                <Checkbox
-                  id="personalization-drive-letters"
-                  checked={personalizationDraft.clear_stale_drive_letters}
-                  onCheckedChange={(checked) =>
-                    updatePersonalization("clear_stale_drive_letters", Boolean(checked))
-                  }
-                />
-                <FieldContent>
-                  <FieldLabel
-                    htmlFor="personalization-drive-letters"
-                    className="cursor-pointer"
-                  >
-                    Clear inherited drive letters
-                  </FieldLabel>
-                  <FieldDescription>
-                    Removes non-C: drive-letter reservations. C: and volume
-                    identities are kept. This is an edit preview: commits live
-                    in Image Management.
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-              {personalizationStatus?.last_error ? (
-                <p className="text-xs text-destructive" role="alert">
-                  Last attempt failed: {personalizationStatus.last_error}
-                </p>
-              ) : personalizationStatus?.last_applied_at ? (
-                <p className="text-xs text-muted-foreground">
-                  Preview. The live image and bootstrap service are configured
-                  in Image Management; commits run there.
-                </p>
-              ) : null}
-            </div>
+            <WindowsIdentitySection
+              draft={personalizationDraft}
+              nameError={personalizationNameError}
+              status={personalizationStatus}
+              onChange={updatePersonalization}
+            />
           )}
 
           {client?.id && user?.role === "admin" && (
             <BootDiagnosticsSection clientId={client.id} />
           )}
 
-          <Field orientation="horizontal">
-            <Checkbox
-              id="keep-writeback"
-              checked={Boolean(keepWriteback)}
-              onCheckedChange={(checked) =>
-                setValue("keep_writeback", Boolean(checked), {
+          <FormSection title="Storage">
+            <Field orientation="horizontal">
+              <Checkbox
+                id="keep-writeback"
+                checked={Boolean(keepWriteback)}
+                onCheckedChange={(checked) =>
+                  setValue("keep_writeback", Boolean(checked), {
+                    shouldValidate: true,
+                    shouldDirty: true,
+                  })
+                }
+              />
+              <FieldContent>
+                <FieldLabel htmlFor="keep-writeback" className="cursor-pointer">
+                  Keep Writeback (Persistent Mode)
+                </FieldLabel>
+                <FieldDescription>
+                  If unchecked, the clone resets after the offline delay configured in Settings
+                  (non-persistent mode)
+                </FieldDescription>
+              </FieldContent>
+            </Field>
+
+            <div>
+              <Field orientation="horizontal">
+                <Checkbox
+                  id="use-game-disk"
+                  checked={Boolean(useGameDisk)}
+                  onCheckedChange={handleGameDiskSwitch}
+                />
+                <FieldContent>
+                  <FieldLabel htmlFor="use-game-disk" className="cursor-pointer">
+                    Use Game Disk
+                  </FieldLabel>
+                  <FieldDescription>
+                    If checked, each selected game disk gets a private writable
+                    clone attached to this client via iSCSI
+                  </FieldDescription>
+                </FieldContent>
+              </Field>
+              {Boolean(useGameDisk) && (
+                <div className="mt-3">
+                  <ClientGameDiskPicker
+                    masters={gameDisks ?? []}
+                    loading={gameDisks === null}
+                    selected={selectedGameDisks ?? []}
+                    onToggle={toggleGameDisk}
+                    onNavigateAway={onClose}
+                  />
+                </div>
+              )}
+            </div>
+          </FormSection>
+
+          {chapFeatureEnabled && (
+            <ChapSection
+              showSecret={Boolean(client?.id)}
+              enabled={chapEnabled ?? false}
+              onEnabledChange={(checked) =>
+                setValue("chap_enabled", checked, {
                   shouldValidate: true,
                   shouldDirty: true,
                 })
               }
+              username={chapUsername}
+              secret={chapSecret}
+              revealed={chapRevealed}
+              onToggleRevealed={() => setChapRevealed((value) => !value)}
+              onCopy={handleCopyChapSecret}
+              canRotate={user?.role === "admin"}
+              rotating={chapRotating}
+              onRotate={handleRotateChap}
             />
-            <FieldContent>
-              <FieldLabel htmlFor="keep-writeback" className="cursor-pointer">
-                Keep Writeback (Persistent Mode)
-              </FieldLabel>
-              <FieldDescription>
-                If unchecked, the clone resets after the offline delay configured in Settings
-                (non-persistent mode)
-              </FieldDescription>
-            </FieldContent>
-          </Field>
-
-          <div>
-            <Field orientation="horizontal">
-              <Checkbox
-                id="use-game-disk"
-                checked={Boolean(useGameDisk)}
-                onCheckedChange={handleGameDiskSwitch}
-              />
-              <FieldContent>
-                <FieldLabel htmlFor="use-game-disk" className="cursor-pointer">
-                  Use Game Disk
-                </FieldLabel>
-                <FieldDescription>
-                  If checked, each selected game disk gets a private writable
-                  clone attached to this client via iSCSI
-                </FieldDescription>
-              </FieldContent>
-            </Field>
-            {Boolean(useGameDisk) && (
-              <div className="mt-3">
-                <ClientGameDiskPicker
-                  masters={gameDisks ?? []}
-                  loading={gameDisks === null}
-                  selected={selectedGameDisks ?? []}
-                  onToggle={toggleGameDisk}
-                  onNavigateAway={onClose}
-                />
-              </div>
-            )}
-          </div>
-
-          {chapFeatureEnabled && (
-            <div>
-              <Field orientation="horizontal">
-                <Checkbox
-                  id="chap-enabled"
-                  checked={chapEnabled ?? false}
-                  onCheckedChange={(checked) =>
-                    setValue("chap_enabled", Boolean(checked), {
-                      shouldValidate: true,
-                      shouldDirty: true,
-                    })
-                  }
-                />
-                <FieldContent>
-                  <FieldLabel htmlFor="chap-enabled" className="cursor-pointer">
-                    CHAP Authentication
-                  </FieldLabel>
-                  <FieldDescription>
-                    If checked, the iSCSI target requires the login secret
-                    below. The boot menu carries it automatically.
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-              {client?.id && (
-                <div className="mt-3 flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3">
-                  <div className="flex items-center gap-2 text-sm font-medium">
-                    <KeyRound className="size-4 text-muted-foreground" />
-                    iSCSI login secret
-                  </div>
-                  <div className="grid gap-1 text-sm">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-muted-foreground">Username</span>
-                      <span className="">{chapUsername || "—"}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-muted-foreground">Secret</span>
-                      <span className="flex items-center gap-1">
-                        <span className="">
-                          {chapSecret ? (chapRevealed ? chapSecret : "••••••••••••") : "—"}
-                        </span>
-                        {chapSecret && (
-                          <>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              title={chapRevealed ? "Hide secret" : "Show secret"}
-                              onClick={() => setChapRevealed((value) => !value)}
-                            >
-                              {chapRevealed ? <EyeOff /> : <Eye />}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              title="Copy secret"
-                              onClick={handleCopyChapSecret}
-                            >
-                              <Copy />
-                            </Button>
-                          </>
-                        )}
-                      </span>
-                    </div>
-                  </div>
-                  <div>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      icon={RefreshCw}
-                      disabled={chapRotating || user?.role !== "admin"}
-                      onClick={handleRotateChap}
-                    >
-                      {chapRotating ? "Rotating..." : "Rotate secret"}
-                    </Button>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    Login credentials are shown only after an administrator rotates the secret.
-                    Rotation applies to the live target at once; existing
-                    sessions stay up, new logins need the new secret, and the
-                    boot menu is republished automatically.
-                  </p>
-                </div>
-              )}
-            </div>
           )}
 
           {client?.id && nvmeFeatureEnabled && (
-            <div className="rounded-lg border border-border bg-muted/30 p-4">
-              <div className="mb-3 flex items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2 font-semibold">
-                    <Server className="size-4" />
-                    Experimental NVMe/TCP
-                  </div>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Exposes this client's existing ZVOL through Linux NVMe/TCP.
-                    iSCSI remains the normal/default boot path.
-                  </p>
-                </div>
-                <Badge
-                  variant={
-                    nvmeLoading
-                      ? "secondary"
-                      : nvmeReady
-                        ? "default"
-                        : "outline"
-                  }
-                >
-                  {nvmeLoading ? "Checking..." : nvmeReady ? "Ready" : "Not ready"}
-                </Badge>
-              </div>
+            <NvmeSection
+              client={client}
+              status={nvmeStatus}
+              loading={nvmeLoading}
+              ready={nvmeReady}
+              error={nvmeError}
+              action={nvmeAction}
+              onPrepare={handlePrepareNvme}
+              onRefresh={loadNvmeStatus}
+              onRemove={handleRemoveNvme}
+            />
+          )}
 
-              <div className="grid gap-2 text-sm sm:grid-cols-2">
-                <div>
-                  <span className="text-muted-foreground">NQN:</span>
-                  <div className="break-all  text-xs">
-                    {nvmeStatus?.nqn || "—"}
-                  </div>
-                </div>
-                <div>
-                  <span className="text-muted-foreground">Block device:</span>
-                  <div className="break-all  text-xs">
-                    {nvmeStatus?.block_device || client?.block_device || client?.block_store || "—"}
-                  </div>
-                </div>
-                <div>
-                  <span className="text-muted-foreground">Namespace:</span>{" "}
-                  <span>{nvmeStatus?.namespace_enabled ? "Enabled" : "Disabled"}</span>
-                </div>
-                <div>
-                  <span className="text-muted-foreground">TCP port:</span>{" "}
-                  <span>{nvmeStatus?.tcp_port || 4420}</span>
-                </div>
-                <div>
-                  <span className="text-muted-foreground">Subsystem:</span>{" "}
-                  <span>{nvmeStatus?.subsystem_present ? "Present" : "Missing"}</span>
-                </div>
-                <div>
-                  <span className="text-muted-foreground">Port attached:</span>{" "}
-                  <span>{nvmeStatus?.port_attached ? "Yes" : "No"}</span>
-                </div>
-              </div>
-
-              {nvmeError && (
-                <Alert variant="destructive" className="mt-3">
-                  <AlertDescription>{nvmeError}</AlertDescription>
-                </Alert>
-              )}
-
-              <div className="mt-4 flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  variant="default"
-                  disabled={Boolean(nvmeAction)}
-                  onClick={handlePrepareNvme}
-                >
-                  {nvmeAction === "prepare" ? (
-                    <Spinner data-icon="inline-start" />
-                  ) : (
-                    <Server data-icon="inline-start" />
-                  )}
-                  {nvmeAction === "prepare"
-                    ? "Preparing..."
-                    : nvmeReady
-                      ? "Refresh NVMe/TCP Target"
-                      : "Prepare NVMe/TCP Target"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  disabled={Boolean(nvmeAction) || nvmeLoading}
-                  onClick={loadNvmeStatus}
-                >
-                  <RefreshCw data-icon="inline-start" />
-                  Refresh Status
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  disabled={Boolean(nvmeAction) || !nvmeStatus?.subsystem_present}
-                  onClick={handleRemoveNvme}
-                >
-                  <Trash2 data-icon="inline-start" />
-                  {nvmeAction === "remove" ? "Removing..." : "Remove NVMe Target"}
-                </Button>
-              </div>
-            </div>
+          {canDeleteWriteback && (
+            <DangerZone
+              online={client.status?.toLowerCase() === "online"}
+              deleting={deletingWriteback}
+              onDeleteWriteback={handleDeleteWriteback}
+            />
           )}
 
           <DialogFooter className="pt-2">
-            {user?.role === "admin" && client?.id && client?.snapshot && client?.writeback && (
-              <Button
-                type="button"
-                variant="destructive"
-                disabled={deletingWriteback || client.status?.toLowerCase() === "online"}
-                onClick={handleDeleteWriteback}
-              >
-                {deletingWriteback ? <Spinner data-icon="inline-start" /> : <Trash2 data-icon="inline-start" />}
-                {deletingWriteback ? "Deleting..." : "Delete Writeback"}
-              </Button>
-            )}
             <Button type="button" variant="ghost" disabled={deletingWriteback} onClick={() => onClose()}>
               Cancel
             </Button>

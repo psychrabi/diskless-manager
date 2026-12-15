@@ -215,3 +215,14 @@ it("shows legacy exit only to admins and invokes its handler", () => {
   expect(screen.queryByRole("button", { name: "Exit Legacy Super" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Save Super Changes" })).not.toBeInTheDocument();
 });
+
+it("shows Super-session maintenance to non-admins as disabled with the reason", () => {
+  show(
+    { name: "PC004", ip: "192.0.2.4", mac: "02:00:00:00:00:04", status: "Offline", master: "tank/image/windows", snapshot: "tank/image/windows@clean" },
+    { role: "user", superStatus: { mode: "normal", legacy: false, session: null }, targetImage: { status: "ready" } },
+  );
+  const item = screen.getByRole("button", { name: "Manage Super session" });
+  expect(item).toBeDisabled();
+  expect(item).toHaveAccessibleDescription("Administrator required to start, save, or discard Super sessions.");
+  expect(screen.queryByRole("button", { name: "Start Super session" })).not.toBeInTheDocument();
+});

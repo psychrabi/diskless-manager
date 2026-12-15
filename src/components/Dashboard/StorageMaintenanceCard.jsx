@@ -21,7 +21,7 @@ const stateVariant = (state) => {
 };
 
 const MicroLabel = ({ children }) => (
-  <p className="text-[11px] font-medium text-muted-foreground">
+  <p className="text-xs font-medium text-muted-foreground">
     {children}
   </p>
 );
@@ -193,7 +193,7 @@ export default function StorageMaintenanceCard() {
                           style={{ width: `${Math.max(0, Math.min(100, Number(pool.scan_percent) || 0))}%` }}
                         />
                       </div>
-                      <p className="mt-1.5 text-[11px] text-muted-foreground">
+                      <p className="mt-1.5 text-xs text-muted-foreground">
                         {pool.scan_kind ?? "scan"} {formatPercent(pool.scan_percent)} complete
                       </p>
                     </>
@@ -226,7 +226,7 @@ export default function StorageMaintenanceCard() {
                   <ul className="mt-2 flex flex-col gap-2 text-xs">
                     {status.smart.slice(0, 8).map((device) => (
                       <li key={device.device} className="flex flex-wrap items-center gap-1.5">
-                        <span className="min-w-0 break-all font-mono-data text-[10px] text-foreground">
+                        <span className="min-w-0 break-all font-mono-data text-xs text-foreground">
                           {device.device}
                         </span>
                         {device.available ? (

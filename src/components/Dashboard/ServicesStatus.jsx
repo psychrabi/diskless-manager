@@ -99,13 +99,13 @@ export default function ServicesStatus() {
                       <p className="truncate text-[13px] font-medium text-foreground">
                         {service.display_name}
                       </p>
-                      <p className="truncate font-mono-data text-[10px] text-muted-foreground">
+                      <p className="truncate font-mono-data text-xs text-muted-foreground">
                         {service.name}
                       </p>
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
-                    <span className={service.running ? "text-[11px] text-success" : "text-[11px] text-destructive"}>
+                    <span className={service.running ? "text-xs text-success" : "text-xs text-destructive"}>
                       {service.running ? "Running" : "Stopped"}
                     </span>
                     <StatusDot running={service.running} label={service.display_name} />

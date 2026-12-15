@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { FilterToggleGroup, NoMatchesState } from "@/components/ui/FilterToolbar";
 import {
   Boxes,
   Copy,
@@ -27,7 +28,6 @@ import {
   MoreHorizontal,
   PlusCircle,
   Search,
-  SearchX,
   ShieldCheck,
   Star,
   Terminal,
@@ -119,45 +119,28 @@ export const ImagesList = ({ masters, canManageSsh }) => {
               className="h-9 rounded-lg border-border/80 bg-background pl-9 text-[12px] shadow-none"
             />
           </div>
-          <div className="flex flex-wrap items-center gap-1">
-            {FILTERS.map((filter) => (
-              <button
-                key={filter.id}
-                type="button"
-                onClick={() => setOsFilter(filter.id)}
-                aria-pressed={osFilter === filter.id}
-                className={cn(
-                  "h-8 rounded-lg px-2.5 text-[11px] font-medium transition-colors",
-                  osFilter === filter.id
-                    ? "bg-primary/10 text-primary"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                )}
-              >
-                {filter.label}
-              </button>
-            ))}
-            <span className="ml-1 text-[11px] tabular-nums text-muted-foreground sm:ml-2">
-              {filteredMasters.length} of {masters.length}
-            </span>
-          </div>
+          <FilterToggleGroup
+            label="Operating system"
+            options={FILTERS}
+            value={osFilter}
+            onChange={setOsFilter}
+            count={{ shown: filteredMasters.length, total: masters.length }}
+          />
         </div>
 
         {filteredMasters.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-16 text-center">
-            <span className="flex size-11 items-center justify-center rounded-full border border-border/80 bg-muted/40">
-              <SearchX className="size-5 text-muted-foreground" aria-hidden="true" />
-            </span>
-            <p className="mt-3 text-sm font-medium">No images match this view</p>
-            <p className="mt-1 text-xs text-muted-foreground">Try a different OS filter or search term.</p>
-          </div>
+          <NoMatchesState
+            title="No images match this view"
+            hint="Try a different OS filter or search term."
+          />
         ) : (
           <Table aria-label="Images" className="block md:table">
             <TableHeader className="hidden md:table-header-group">
               <TableRow className="bg-muted/20 hover:bg-transparent">
-                <TableHead className="h-9 px-4 text-[10px] font-semibold tracking-[0.08em] uppercase text-muted-foreground">Image</TableHead>
-                <TableHead className="h-9 text-[10px] font-semibold tracking-[0.08em] uppercase text-muted-foreground">Size</TableHead>
-                <TableHead className="h-9 text-[10px] font-semibold tracking-[0.08em] uppercase text-muted-foreground">Status</TableHead>
-                <TableHead className="h-9 px-4 text-right text-[10px] font-semibold tracking-[0.08em] uppercase text-muted-foreground">Actions</TableHead>
+                <TableHead className="h-9 px-4 text-eyebrow">Image</TableHead>
+                <TableHead className="h-9 text-eyebrow">Size</TableHead>
+                <TableHead className="h-9 text-eyebrow">Status</TableHead>
+                <TableHead className="h-9 px-4 text-right text-eyebrow">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody className="block md:table-row-group">
@@ -194,12 +177,12 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                           )}
                           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                             {master.status === "missing" && (
-                              <span className="text-[10px] text-destructive" role="status">
+                              <span className="text-xs text-destructive" role="status">
                                 Missing from storage. Delete its snapshots first.
                               </span>
                             )}
                             {master.status === "failed" && (
-                              <span className="text-[10px] text-destructive" role="status">
+                              <span className="text-xs text-destructive" role="status">
                                 Linux image build failed. Delete this partial image before trying again.
                               </span>
                             )}

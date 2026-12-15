@@ -235,14 +235,14 @@
   --accent-foreground: #204790;
   --destructive: #c0392b;
   --success: #1d7a4a;
-  --warning: #9a6400;
+  --warning: #956100;
   --info: #1f5fa8;
   --border: #dce5ee;
   --input: #cbd7e4;
   --ring: #4779d0;
   --chart-1: #2455b5;
   --chart-2: #1d7a4a;
-  --chart-3: #9a6400;
+  --chart-3: #956100;
   --chart-4: #1f5fa8;
   --chart-5: #c0392b;
   --radius: 0.625rem;
@@ -265,7 +265,7 @@
   --popover: #192939;
   --popover-foreground: #e7e9ee;
   --primary: #a8c8ff;
-  --primary-foreground: #191027;
+  --primary-foreground: #0e1824;
   --secondary: #213244;
   --secondary-foreground: #e7e9ee;
   --muted: #1c2b3b;

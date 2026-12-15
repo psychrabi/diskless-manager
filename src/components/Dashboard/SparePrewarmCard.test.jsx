@@ -76,8 +76,6 @@ it("explains when prewarming is disabled", async () => {
 
   render(<SparePrewarmCard />);
 
-  // "Disabled" also renders before the payload arrives, so wait for the
-  // explanation that only exists once the view has loaded.
   expect(await screen.findByText(/Prewarming is off/)).toBeTruthy();
   expect(screen.getByText("Disabled")).toBeTruthy();
 });
@@ -101,4 +99,25 @@ it("reports a load failure with a retry", async () => {
   expect(await screen.findByRole("alert")).toBeTruthy();
   expect(screen.getByText(/Failed to load prewarmed writebacks: boom/)).toBeTruthy();
   expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+});
+
+it("shows no enablement state until the view has loaded", async () => {
+  let resolve;
+  mocks.getStorageSpares.mockReturnValue(
+    new Promise((done) => {
+      resolve = done;
+    }),
+  );
+
+  render(<SparePrewarmCard />);
+
+  expect(
+    await screen.findByRole("status", { name: "Loading prewarmed writebacks" }),
+  ).toBeTruthy();
+  expect(screen.queryByText("Disabled")).toBeNull();
+  expect(screen.queryByText("Enabled")).toBeNull();
+
+  resolve(view());
+
+  expect(await screen.findByText("Enabled")).toBeTruthy();
 });

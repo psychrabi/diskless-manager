@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Input, PageHeader } from "@/components/ui";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { useConfirm } from "@/contexts/confirmDialog";
 import { useAppStore } from "@/store/useAppStore";
 import { useToastStore } from "@/store/useToastStore";
@@ -16,7 +17,6 @@ import { ArrowRight, CheckCircle2, Circle, Disc3, HardDrive, MonitorCheck } from
 import WinPeConsole from "./WinPeConsole";
 import { cn } from "@/lib/utils";
 
-const selectClass = "h-10 w-full rounded-lg border border-input bg-background px-3 text-[13px] text-foreground shadow-xs outline-none transition focus:border-ring focus:ring-2 focus:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-60";
 const recipes = [
   ["interactive", "Interactive ISO boot"], ["windows", "Windows installation"],
   ["windows_adapt", "Adapt existing Windows image"],
@@ -131,8 +131,8 @@ export default function ClientProvisioning() {
         <ol className="mt-4 grid grid-cols-3 gap-2 xl:grid-cols-6">
           {factoryPhases.map((phase, index) => (
             <li key={phase} className="flex items-center gap-2 rounded-xl border border-border bg-muted/45 px-3 py-2">
-              <span className="flex size-5 shrink-0 items-center justify-center rounded-md border border-border/70 bg-card font-mono-data text-[9px] font-semibold text-muted-foreground">{index + 1}</span>
-              <span className="text-[11px] font-medium text-foreground">{phase}</span>
+              <span className="flex size-5 shrink-0 items-center justify-center rounded-md border border-border/70 bg-card font-mono-data text-xs font-semibold text-muted-foreground">{index + 1}</span>
+              <span className="text-xs font-medium text-foreground">{phase}</span>
               {index < factoryPhases.length - 1 && <ArrowRight className="ml-auto hidden size-3 text-muted-foreground xl:block" aria-hidden="true" />}
             </li>
           ))}
@@ -147,10 +147,12 @@ export default function ClientProvisioning() {
           </CardHeader>
           <CardContent className="grid gap-3">
             <label htmlFor="factory-client" className="text-xs font-medium text-muted-foreground">Client</label>
-            <select id="factory-client" className={cn(selectClass, "max-w-md")} value={clientId} onChange={(event) => chooseClient(event.target.value)} disabled={busy}>
-              <option value="">Select a client</option>
-              {clients.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.status || "Status unknown"} ({item.ip || item.mac})</option>)}
-            </select>
+            <div className="max-w-md">
+              <NativeSelect id="factory-client" value={clientId} onChange={(event) => chooseClient(event.target.value)} disabled={busy}>
+                <NativeSelectOption value="">Select a client</NativeSelectOption>
+                {clients.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.name} · {item.status || "Status unknown"} ({item.ip || item.mac})</NativeSelectOption>)}
+              </NativeSelect>
+            </div>
             {client && (
               <div className="rounded-xl border border-border/70 bg-muted/20 p-3">
                 <p className="break-all text-[12px] text-muted-foreground">Assigned image: {client.master || "None"} · Firmware: {client.pxe_mode} · Status: {client.status}</p>
@@ -175,7 +177,7 @@ export default function ClientProvisioning() {
                   <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   <div>
                     <p className="text-[12px] font-medium text-foreground">{title}</p>
-                    <p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">{body}</p>
+                    <p className="mt-0.5 text-xs leading-4 text-muted-foreground">{body}</p>
                   </div>
                 </div>
               ))}
@@ -215,16 +217,16 @@ export default function ClientProvisioning() {
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="grid gap-1.5">
                   <label htmlFor="factory-media" className="text-xs font-medium text-muted-foreground">Installer media</label>
-                  <select id="factory-media" className={selectClass} value={mediaId} onChange={(event) => setMediaId(event.target.value)} disabled={busy}>
-                    <option value="">Select validated media</option>
-                    {media.map((item) => <option key={item.id} value={item.id}>{item.display_name} ({item.media_type})</option>)}
-                  </select>
+                  <NativeSelect id="factory-media" value={mediaId} onChange={(event) => setMediaId(event.target.value)} disabled={busy}>
+                    <NativeSelectOption value="">Select validated media</NativeSelectOption>
+                    {media.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.display_name} ({item.media_type})</NativeSelectOption>)}
+                  </NativeSelect>
                 </div>
                 <div className="grid gap-1.5">
                   <label htmlFor="factory-method" className="text-xs font-medium text-muted-foreground">Installation method</label>
-                  <select id="factory-method" className={selectClass} value={recipe} onChange={(event) => setRecipe(event.target.value)} disabled={busy}>
-                    {recipes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                  </select>
+                  <NativeSelect id="factory-method" value={recipe} onChange={(event) => setRecipe(event.target.value)} disabled={busy}>
+                    {recipes.map(([value, label]) => <NativeSelectOption key={value} value={value}>{label}</NativeSelectOption>)}
+                  </NativeSelect>
                 </div>
               </div>
 
@@ -232,17 +234,17 @@ export default function ClientProvisioning() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="grid gap-1.5">
                     <label htmlFor="factory-source-image" className="text-xs font-medium text-muted-foreground">Source Windows image</label>
-                    <select id="factory-source-image" className={selectClass} value={sourceImageId} onChange={(event) => { setSourceImageId(event.target.value); setSourceSnapshot(""); }} disabled={busy}>
-                      <option value="">Select ready Windows image</option>
-                      {images.map((image) => <option key={image.id} value={image.id}>{image.name}</option>)}
-                    </select>
+                    <NativeSelect id="factory-source-image" value={sourceImageId} onChange={(event) => { setSourceImageId(event.target.value); setSourceSnapshot(""); }} disabled={busy}>
+                      <NativeSelectOption value="">Select ready Windows image</NativeSelectOption>
+                      {images.map((image) => <NativeSelectOption key={image.id} value={image.id}>{image.name}</NativeSelectOption>)}
+                    </NativeSelect>
                   </div>
                   <div className="grid gap-1.5">
                     <label htmlFor="factory-source-snapshot" className="text-xs font-medium text-muted-foreground">Source snapshot</label>
-                    <select id="factory-source-snapshot" className={selectClass} value={sourceSnapshot} onChange={(event) => setSourceSnapshot(event.target.value)} disabled={busy || !sourceImage}>
-                      <option value="">Select source snapshot</option>
-                      {sourceImage?.snapshots?.map((snapshot) => <option key={snapshot.name} value={snapshot.name}>{snapshot.name}</option>)}
-                    </select>
+                    <NativeSelect id="factory-source-snapshot" value={sourceSnapshot} onChange={(event) => setSourceSnapshot(event.target.value)} disabled={busy || !sourceImage}>
+                      <NativeSelectOption value="">Select source snapshot</NativeSelectOption>
+                      {sourceImage?.snapshots?.map((snapshot) => <NativeSelectOption key={snapshot.name} value={snapshot.name}>{snapshot.name}</NativeSelectOption>)}
+                    </NativeSelect>
                   </div>
                 </div>
               )}
@@ -283,7 +285,7 @@ export default function ClientProvisioning() {
               )}
 
               <div className="flex flex-col gap-3 border-t border-border/60 pt-4 sm:flex-row sm:items-center sm:justify-between">
-                <p className="text-[11px] leading-5 text-muted-foreground">
+                <p className="text-xs leading-5 text-muted-foreground">
                   {adapting ? "Only a private clone is changed. The source snapshot remains untouched." : "A private draft is created first. The current assignment is not replaced."}
                 </p>
                 <Button variant="primary" className="w-full sm:w-auto" disabled={!canStart} onClick={start}>
@@ -319,15 +321,15 @@ export default function ClientProvisioning() {
                           </Badge>
                         </div>
                         {session.kind === "factory" && phase !== undefined && (
-                          <ol aria-label="Image factory phase" className="flex flex-wrap gap-1.5 text-[10px]">
+                          <ol aria-label="Image factory phase" className="flex flex-wrap gap-1.5 text-xs">
                             {factoryPhases.map((name, index) => (
                               <li key={name} aria-current={index === phase ? "step" : undefined} className={index <= phase ? "rounded-md border border-primary/15 bg-primary/10 px-2 py-1 font-medium text-primary" : "rounded-md border border-border/60 px-2 py-1 text-muted-foreground"}>{index + 1}. {name}</li>
                             ))}
                           </ol>
                         )}
-                        {session.kind === "factory" && <p className="break-all font-mono-data text-[10px] text-muted-foreground">Image: {session.image_name || "preparing"} · Verification attempt: {session.attempt} · Cleanup: {session.cleanup_state}</p>}
-                        {session.phase_deadline && !session.closed_at && <p className="text-[10px] text-muted-foreground">Phase deadline: {new Date(session.phase_deadline).toLocaleString()}</p>}
-                        {["saving", "verifying"].includes(session.state) && client?.status?.toLowerCase() !== "online" && <p role="status" className="rounded-lg border border-info/20 bg-info/5 p-2.5 text-[11px] text-info">Power on {client.name} so it can PXE boot and report the verification result.</p>}
+                        {session.kind === "factory" && <p className="break-all font-mono-data text-xs text-muted-foreground">Image: {session.image_name || "preparing"} · Verification attempt: {session.attempt} · Cleanup: {session.cleanup_state}</p>}
+                        {session.phase_deadline && !session.closed_at && <p className="text-xs text-muted-foreground">Phase deadline: {new Date(session.phase_deadline).toLocaleString()}</p>}
+                        {["saving", "verifying"].includes(session.state) && client?.status?.toLowerCase() !== "online" && <p role="status" className="rounded-lg border border-info/20 bg-info/5 p-2.5 text-xs text-info">Power on {client.name} so it can PXE boot and report the verification result.</p>}
                         {session.published_image_id && <p className="break-all text-[12px] text-foreground">Published image: {session.image_name || session.published_image_id} · Assignment: {session.assignment_state}{session.assignment_error ? ` — ${session.assignment_error}` : ""}</p>}
                         {session.error && <p className="text-[12px] text-destructive">{session.error}</p>}
                         <div className="flex flex-wrap gap-2">
@@ -338,7 +340,7 @@ export default function ClientProvisioning() {
                           {actions.includes("retry_cleanup") && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => closeInstallationRecovery(session.id), "Cleanup retry started.", { title: "Retry cleanup", description: "The server will retry cleanup only when the client and session targets are offline." })}>Retry cleanup</Button>}
                         </div>
                         {console_available && consoleId === session.id && <WinPeConsole sessionId={session.id} onClose={() => setConsoleId(null)} />}
-                        {events?.length > 0 && <details><summary className="cursor-pointer text-[11px] text-muted-foreground">Installation events</summary><ol className="mt-2 space-y-1 font-mono-data text-[10px] text-muted-foreground">{events.map((event, index) => <li key={event.id || index}>{event.created_at}: {event.message || event.state}</li>)}</ol></details>}
+                        {events?.length > 0 && <details><summary className="cursor-pointer text-xs text-muted-foreground">Installation events</summary><ol className="mt-2 space-y-1 font-mono-data text-xs text-muted-foreground">{events.map((event, index) => <li key={event.id || index}>{event.created_at}: {event.message || event.state}</li>)}</ol></details>}
                       </article>
                     );
                   })}
@@ -353,14 +355,14 @@ export default function ClientProvisioning() {
               <CardDescription>Capture a working Windows client after a clean shutdown. Apply its saved identity only to the same client, hardware profile, and source revision.</CardDescription>
             </CardHeader>
             <CardContent className="grid gap-3">
-              {identity?.profile ? <p className="break-all font-mono-data text-[11px] text-muted-foreground">Observed profile: {identity.profile.architecture} · {identity.profile.firmware}<br />Boot NIC IDs: {identity.profile.boot_nic_ids}</p> : <p className="text-[12px] text-muted-foreground">Collect a WinPE hardware profile before capturing this client.</p>}
+              {identity?.profile ? <p className="break-all font-mono-data text-xs text-muted-foreground">Observed profile: {identity.profile.architecture} · {identity.profile.firmware}<br />Boot NIC IDs: {identity.profile.boot_nic_ids}</p> : <p className="text-[12px] text-muted-foreground">Collect a WinPE hardware profile before capturing this client.</p>}
               <div className="flex flex-wrap gap-2">
                 <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => requestHardwareInventory(clientId), "Hardware inventory requested. Reboot the client into WinPE.")}>Collect hardware profile</Button>
                 <Button variant="outline" size="sm" disabled={busy || !identity?.profile} onClick={() => run(() => captureHardwareIdentity(clientId), "Client identity captured.", { title: "Capture Windows client identity", description: "Confirm Windows was working on this client and has shut down cleanly. The server checks exclusive ownership and retains an immutable baseline." })}>Capture identity</Button>
                 <Button variant="outline" size="sm" disabled={busy || !identity?.cache || identity.cache.state !== "ready"} onClick={() => run(() => applyHardwareIdentity(clientId), "Saved identity applied.", { title: "Apply saved client identity", description: "The client's current disk is retained for recovery. A replacement disk is created from this client's saved identity.", destructive: true })}>Apply identity</Button>
                 <Button variant="outline" size="sm" disabled={busy || !identity?.cache} onClick={() => run(() => removeHardwareIdentity(clientId), "Original client disk restored and identity cache removed.", { title: "Remove saved identity", description: "Restore the original client disk and remove the identity cache. The client must be shut down.", destructive: true })}>Remove identity</Button>
               </div>
-              {identity?.cache && <div className="rounded-xl border border-border/70 bg-muted/15 p-3 text-[11px]"><p>Cache: {identity.cache.state}</p><p className="break-all font-mono-data text-muted-foreground">Source: {identity.cache.source_revision}</p>{identity.cache.last_error && <p className="text-destructive">{identity.cache.last_error}</p>}</div>}
+              {identity?.cache && <div className="rounded-xl border border-border/70 bg-muted/15 p-3 text-xs"><p>Cache: {identity.cache.state}</p><p className="break-all font-mono-data text-muted-foreground">Source: {identity.cache.source_revision}</p>{identity.cache.last_error && <p className="text-destructive">{identity.cache.last_error}</p>}</div>}
             </CardContent>
           </Card>
         </>

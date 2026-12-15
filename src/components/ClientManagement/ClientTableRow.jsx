@@ -162,7 +162,7 @@ const ClientTableRow = ({ client, clientMetrics, onMoreActions }) => {
       </TableCell>
       <TableCell className="hidden min-w-0 max-w-56 xl:table-cell">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-[10px] font-semibold text-muted-foreground">
+          <div className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-xs font-semibold text-muted-foreground">
             {client.name?.slice(0, 2).toUpperCase()}
             <span className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full border-2 border-card ${isOnlineStatus(client.status) ? "bg-success" : "bg-destructive"}`} />
           </div>

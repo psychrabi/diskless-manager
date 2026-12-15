@@ -50,7 +50,8 @@ const Logs = () => {
         variant="ghost"
         size="icon-sm"
         onClick={() => fetchLogs(logUnit)}
-        title="Refresh Logs"
+        title="Refresh logs"
+        aria-label="Refresh logs"
         icon={RefreshCw}
       />}
     </div>

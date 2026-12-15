@@ -133,3 +133,27 @@ it("blocks invalid update hashes and sends a reviewed WIM update to the worker",
     commit: false, updates: { directory: "C:\\Updates", packages: [{ file: "kb.msu", sha256: "a".repeat(64) }] },
   }));
 });
+
+it("explains why each disabled action is unavailable", async () => {
+  render(<WindowsServicingModal isOpen/>);
+  expect(screen.getByRole("button",{name:"Dry Run"})).toHaveAccessibleDescription(/Enter the Windows host and SSH username/);
+  await fillForm();
+  fireEvent.click(screen.getByRole("button",{name:"Existing worker folder"}));
+  fireEvent.change(screen.getByLabelText("Existing driver package root on worker"),{target:{value:"D:\\Drivers"}});
+  expect(screen.getByRole("button",{name:"Dry Run"})).toBeEnabled();
+  const commit = screen.getByRole("button",{name:"Prepare and Commit"});
+  expect(commit).toBeDisabled();
+  expect(commit).toHaveAccessibleDescription(/needs imported packages for managed images/);
+});
+
+it("brings a new preparation result into view", async () => {
+  const scrollIntoView = vi.fn();
+  window.HTMLElement.prototype.scrollIntoView = scrollIntoView;
+  render(<WindowsServicingModal isOpen/>);
+  await fillForm();
+  fireEvent.click(screen.getByRole("button",{name:"Dry Run"}));
+  const heading = await screen.findByRole("heading",{name:"Committed result"});
+  expect(scrollIntoView).toHaveBeenCalled();
+  expect(scrollIntoView.mock.contexts.at(-1)).toContainElement(heading);
+  delete window.HTMLElement.prototype.scrollIntoView;
+});

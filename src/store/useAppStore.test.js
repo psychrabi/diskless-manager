@@ -117,3 +117,20 @@ it("shows dependent clones in the image catalog while keeping master choices", a
   expect(useAppStore.getState().masters).toEqual([master]);
   expect(useAppStore.getState().imageCatalog).toEqual([master, clone]);
 });
+
+it("marks the image catalog loaded after the first request finishes, even on failure", async () => {
+  useAppStore.setState({ mastersLoaded: false, mastersError: null });
+  api.listMasters.mockRejectedValueOnce(new Error("Catalog unavailable"));
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+  const pending = useAppStore.getState().fetchMasters();
+  expect(useAppStore.getState().mastersLoaded).toBe(false);
+  await pending;
+  expect(useAppStore.getState().mastersLoaded).toBe(true);
+  log.mockRestore();
+
+  useAppStore.setState({ mastersLoaded: false });
+  api.listMasters.mockResolvedValueOnce([]);
+  await useAppStore.getState().fetchMasters();
+  expect(useAppStore.getState().mastersLoaded).toBe(true);
+});

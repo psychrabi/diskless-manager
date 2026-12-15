@@ -3,11 +3,11 @@ import { expect, it, vi } from "vitest";
 import ImageManagement from "./index";
 const state = vi.hoisted(() => ({
   imageCatalog: [], datasets: [], zpools: ["diskless"],
-  mastersError: null,
+  mastersError: null, mastersLoaded: true, role: "admin",
   fetchMasters: vi.fn(), fetchImages: vi.fn(), fetchDatasets: vi.fn(),
 }));
 vi.mock("../../store/useAppStore", () => ({ useAppStore: (selector) => selector(state) }));
-vi.mock("@/contexts/auth", () => ({ useAuth: () => ({ user: { role: "admin" } }) }));
+vi.mock("@/contexts/auth", () => ({ useAuth: () => ({ user: { role: state.role } }) }));
 vi.mock("@/store/useToastStore", () => ({ useToastStore: () => ({ error: vi.fn(), success: vi.fn() }) }));
 vi.mock("react-router-dom", () => ({ Link: ({ children }) => <a>{children}</a> }));
 vi.mock("./ImagesList", () => ({ ImagesList: () => null }));
@@ -41,5 +41,41 @@ it("shows an image load error and retry action instead of the empty state", () =
   expect(screen.queryByText("No Images Available")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(state.fetchMasters).toHaveBeenCalledOnce();
+  state.mastersError = null;
+});
+
+it("shows admin-only image tools as disabled with an explanation for other users", () => {
+  state.role = "user";
+  render(<ImageManagement />);
+  const hint = screen.getByText(/Administrator required for Windows Servicing and Linux Image Builder/);
+  for (const name of ["Windows Servicing", "Linux Image Builder"]) {
+    const button = screen.getByRole("button", { name });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(hint.textContent);
+  }
+  state.role = "admin";
+});
+
+it("shows a loading skeleton instead of the empty state until the first image load finishes", () => {
+  state.imageCatalog = [];
+  state.mastersLoaded = false;
+  const { rerender } = render(<ImageManagement />);
+  expect(screen.getByRole("status", { name: "Loading images" })).toBeInTheDocument();
+  expect(screen.queryByText("No images available")).not.toBeInTheDocument();
+
+  state.mastersLoaded = true;
+  rerender(<ImageManagement />);
+  expect(screen.queryByRole("status", { name: "Loading images" })).not.toBeInTheDocument();
+  expect(screen.getByText("No images available")).toBeInTheDocument();
+});
+
+it("keeps the load error and Retry instead of a skeleton when the first load fails", () => {
+  state.imageCatalog = [];
+  state.mastersLoaded = true;
+  state.mastersError = "Image catalog unavailable";
+  render(<ImageManagement />);
+  expect(screen.getByRole("alert")).toHaveTextContent("Image catalog unavailable");
+  expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  expect(screen.queryByRole("status", { name: "Loading images" })).not.toBeInTheDocument();
   state.mastersError = null;
 });

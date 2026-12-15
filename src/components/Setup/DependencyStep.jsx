@@ -30,6 +30,7 @@ const DependencyStep = ({
           variant="ghost"
           size="icon"
           title="Refresh dependencies"
+          aria-label="Refresh dependencies"
           onClick={onRefresh}
           disabled={checking}
         >

@@ -62,7 +62,7 @@ const NetworkInterfaceSelector = ({
                     <span className=" text-sm font-bold">{iface}</span>
                   </div>
                   {isSelected && (
-                    <Badge variant="default" className="px-1.5 py-0.5 text-[10px] font-semibold">
+                    <Badge variant="default" className="font-semibold">
                       Active
                     </Badge>
                   )}

@@ -1,5 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   Card,
   CardAction,
@@ -91,9 +92,11 @@ const SparePrewarmCard = () => {
           Replacement clones built before the next boot.
         </CardDescription>
         <CardAction className="flex items-center gap-1.5">
-          <Badge variant={data?.enabled ? "success" : "secondary"}>
-            {data?.enabled ? "Enabled" : "Disabled"}
-          </Badge>
+          {data && (
+            <Badge variant={data.enabled ? "success" : "secondary"}>
+              {data.enabled ? "Enabled" : "Disabled"}
+            </Badge>
+          )}
           <Button
             variant="ghost"
             size="icon-sm"
@@ -119,8 +122,15 @@ const SparePrewarmCard = () => {
           </div>
         )}
 
+        {!data && !error && (
+          <div role="status" aria-label="Loading prewarmed writebacks" className="flex flex-col gap-2">
+            <Skeleton className="h-4 w-3/4" />
+            <Skeleton className="h-14 w-full rounded-xl" />
+          </div>
+        )}
+
         {data && (
-          <p className="text-[11px] leading-5 text-muted-foreground">
+          <p className="text-xs leading-5 text-muted-foreground">
             {readyCount} of {limit} permitted clone{limit === 1 ? "" : "s"} ready · expires after{" "}
             {data.ttl_hours}h · builds pause below {formatBytes(data.min_free_bytes)} free
           </p>
@@ -153,21 +163,21 @@ const SparePrewarmCard = () => {
                   <Badge variant={STATUS_VARIANTS[spare.status] || "secondary"}>
                     {spare.status}
                   </Badge>
-                  <span className="text-[10px] text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                     {formatAge(spare.age_seconds)} old
                   </span>
                   {spare.failures > 0 && (
-                    <span className="text-[10px] text-muted-foreground">
+                    <span className="text-xs text-muted-foreground">
                       {spare.failures} failed attempt{spare.failures === 1 ? "" : "s"}
                     </span>
                   )}
                 </div>
-                <p className="break-all font-mono-data text-[10px] text-muted-foreground">{spare.dataset}</p>
-                <p className="break-all font-mono-data text-[10px] text-muted-foreground">
+                <p className="break-all font-mono-data text-xs text-muted-foreground">{spare.dataset}</p>
+                <p className="break-all font-mono-data text-xs text-muted-foreground">
                   from {spare.source_snapshot}
                 </p>
                 {spare.last_error && (
-                  <p className="break-words text-[11px] text-destructive">{spare.last_error}</p>
+                  <p className="break-words text-xs text-destructive">{spare.last_error}</p>
                 )}
               </li>
             ))}

@@ -138,3 +138,57 @@ it("shows an empty state when nothing is wrong", async () => {
 
   expect(await screen.findByText("No alarms reported")).toBeInTheDocument();
 });
+
+it("shows a loading placeholder instead of an all-clear before the first load", async () => {
+  let resolve;
+  mocks.listAlarms.mockReturnValue(
+    new Promise((done) => {
+      resolve = done;
+    }),
+  );
+  renderInbox();
+
+  expect(
+    await screen.findByRole("status", { name: "Loading alarms" }),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("No alarms reported")).not.toBeInTheDocument();
+
+  resolve({ critical: 0, warning: 0, acknowledged: 0, alarms: [] });
+
+  expect(await screen.findByText("No alarms reported")).toBeInTheDocument();
+  expect(
+    screen.queryByRole("status", { name: "Loading alarms" }),
+  ).not.toBeInTheDocument();
+});
+
+it("never reports an all-clear when loading fails", async () => {
+  mocks.listAlarms.mockRejectedValue(new Error("server unavailable"));
+  renderInbox();
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "server unavailable",
+  );
+  expect(screen.queryByText("No alarms reported")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("status", { name: "Loading alarms" }),
+  ).not.toBeInTheDocument();
+});
+
+it("withdraws a previous all-clear when a refresh fails", async () => {
+  mocks.listAlarms.mockResolvedValueOnce({
+    critical: 0,
+    warning: 0,
+    acknowledged: 0,
+    alarms: [],
+  });
+  renderInbox();
+  expect(await screen.findByText("No alarms reported")).toBeInTheDocument();
+
+  mocks.listAlarms.mockRejectedValueOnce(new Error("server unavailable"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh alarms" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "server unavailable",
+  );
+  expect(screen.queryByText("No alarms reported")).not.toBeInTheDocument();
+});

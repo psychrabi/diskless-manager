@@ -1,6 +1,7 @@
 import { acknowledgeAlarm, listAlarms } from "@/api/modules/alarms";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { buttonVariants } from "@/components/ui/button-variants";
 import {
   Card,
@@ -86,7 +87,7 @@ const AlarmRow = ({ alarm, busy, onAcknowledge }) => {
             <Badge variant={critical ? "destructive" : "warning"}>{alarm.severity}</Badge>
             <Badge variant="secondary">{KIND_LABELS[alarm.kind] || alarm.kind}</Badge>
             {acknowledged && (
-              <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                 <CheckCircle2 className="size-3" aria-hidden="true" />
                 Dismissed
                 {alarm.acknowledged_by ? ` by ${alarm.acknowledged_by}` : ""}
@@ -96,7 +97,7 @@ const AlarmRow = ({ alarm, busy, onAcknowledge }) => {
           <p className="mt-1.5 break-words text-[13px] leading-5 text-muted-foreground">
             {alarm.detail}
           </p>
-          <p className="mt-1 font-mono-data text-[10px] tracking-[0.04em] text-muted-foreground/70">
+          <p className="mt-1 break-all font-mono-data text-xs text-muted-foreground">
             {alarm.source}
             {observed ? ` · ${observed}` : ""}
           </p>
@@ -231,19 +232,29 @@ const AlarmInbox = () => {
           </div>
         )}
 
-        {activeCount === 0 && alarms.length === 0 ? (
-          <div className="flex items-center gap-3 rounded-xl bg-muted/35 px-4 py-3">
-            <span className="flex size-8 items-center justify-center rounded-full bg-card text-muted-foreground">
-              <CheckCircle2 className="size-4" aria-hidden="true" />
-            </span>
-            <p className="text-sm font-medium text-foreground">No alarms reported</p>
-          </div>
+        {!summary ? (
+          // Nothing is known until a load succeeds; never imply an all-clear.
+          !error && (
+            <div role="status" aria-label="Loading alarms" className="flex flex-col gap-2">
+              <Skeleton className="h-14 w-full rounded-xl" />
+              <Skeleton className="h-14 w-full rounded-xl" />
+            </div>
+          )
+        ) : activeCount === 0 && alarms.length === 0 ? (
+          !error && (
+            <div className="flex items-center gap-3 rounded-xl bg-muted/35 px-4 py-3">
+              <span className="flex size-8 items-center justify-center rounded-full bg-card text-muted-foreground">
+                <CheckCircle2 className="size-4" aria-hidden="true" />
+              </span>
+              <p className="text-sm font-medium text-foreground">No alarms reported</p>
+            </div>
+          )
         ) : (
           <>
             <div className="mb-3 flex flex-wrap items-center gap-2">
-              <Badge variant="destructive">{summary?.critical || 0} critical</Badge>
-              <Badge variant="warning">{summary?.warning || 0} warning</Badge>
-              {summary?.acknowledged ? (
+              <Badge variant="destructive">{summary.critical || 0} critical</Badge>
+              <Badge variant="warning">{summary.warning || 0} warning</Badge>
+              {summary.acknowledged ? (
                 <Badge variant="outline">{summary.acknowledged} dismissed</Badge>
               ) : null}
             </div>

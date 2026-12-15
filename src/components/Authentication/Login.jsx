@@ -103,7 +103,7 @@ const Login = () => {
             </div>
             <div className="divide-y divide-white/6 px-4">
               {bootLines.map((line) => (
-                <div key={line.label} className="flex items-center gap-3 py-3 font-mono-data text-[11px]">
+                <div key={line.label} className="flex items-center gap-3 py-3 font-mono-data text-xs">
                   <CheckCircle2 className="size-3.5 shrink-0 text-sidebar-primary" aria-hidden="true" />
                   <span className="w-14 shrink-0 text-white/65">{line.label}</span>
                   <span className="min-w-0 flex-1 truncate text-white/80">{line.detail}</span>
@@ -114,7 +114,7 @@ const Login = () => {
           </div>
         </div>
 
-        <div className="relative flex gap-10 text-[11px] text-white/60">
+        <div className="relative flex gap-10 text-xs text-white/60">
           <div>
             <p className="font-mono-data text-[12px] font-medium text-white/80">PXE</p>
             <p className="mt-1">network boot</p>
@@ -144,7 +144,7 @@ const Login = () => {
             canBootstrap={adminExists === false}
             onCreateAdmin={() => navigate("/initial-setup")}
           />
-          <p className="mt-8 flex items-start gap-2 text-[11px] leading-5 text-muted-foreground">
+          <p className="mt-8 flex items-start gap-2 text-xs leading-5 text-muted-foreground">
             <LockKeyhole className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
             Server-side authentication. Sign in is required for every management action.
           </p>

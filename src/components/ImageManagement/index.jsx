@@ -1,4 +1,5 @@
 import { buttonVariants } from "@/components/ui/button-variants";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Card as ShadcnCard, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
 import { Download, File, PlusCircle, Terminal, Wrench } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -13,10 +14,13 @@ import { ImagesList } from "./ImagesList";
 import WindowsServicingModal from "./WindowsServicingModal";
 import LinuxImageBuilderModal from "./LinuxImageBuilderModal";
 
+const ADMIN_HINT_ID = "image-admin-actions-hint";
+
 const ImageManagement = () => {
   // Use a more specific selector to ensure re-renders
   const imageCatalog = useAppStore((state) => state.imageCatalog);
   const mastersError = useAppStore((state) => state.mastersError);
+  const mastersLoaded = useAppStore((state) => state.mastersLoaded);
   const datasets = useAppStore((state) => state.datasets);
   const zpools = useAppStore((state) => state.zpools);
   const fetchMasters = useAppStore((state) => state.fetchMasters);
@@ -24,6 +28,7 @@ const ImageManagement = () => {
   const fetchImages = useAppStore((state) => state.fetchImages);
   const { error, success } = useToastStore();
   const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const [openImageCreateModal, setOpenImageCreateModal] = useState(false);
   const [importing, setImporting] = useState(false);
   const [windowsServicingOpen, setWindowsServicingOpen] = useState(false);
@@ -77,29 +82,34 @@ const ImageManagement = () => {
         description="Boot images, snapshots, and the drivers that make them portable."
         actions={
           <div data-testid="image-page-actions" className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
-            {user?.role === "admin" && (
-              <Button
-                className="w-full sm:w-auto"
-                variant="outline"
-                onClick={() => setWindowsServicingOpen(true)}
-                icon={Wrench}
-                title="Prepare a Windows WIM for diskless network boot"
-              >
-                Windows Servicing
-              </Button>
-            )}
-            {user?.role === "admin" && (
-              <Button
-                className="w-full sm:w-auto"
-                variant="outline"
-                onClick={() => setLinuxImageBuilderOpen(true)}
-                icon={Terminal}
-                disabled={!hasImageDisk}
-                title={!hasImageDisk ? "Create an image disk first" : "Create a bootable Linux iSCSI image from an uploaded Linux ISO"}
-              >
-                Linux Image Builder
-              </Button>
-            )}
+            <Button
+              className="w-full sm:w-auto"
+              variant="outline"
+              onClick={() => setWindowsServicingOpen(true)}
+              icon={Wrench}
+              disabled={!isAdmin}
+              aria-describedby={isAdmin ? undefined : ADMIN_HINT_ID}
+              title={isAdmin ? "Prepare a Windows WIM for diskless network boot" : "Administrator required"}
+            >
+              Windows Servicing
+            </Button>
+            <Button
+              className="w-full sm:w-auto"
+              variant="outline"
+              onClick={() => setLinuxImageBuilderOpen(true)}
+              icon={Terminal}
+              disabled={!isAdmin || !hasImageDisk}
+              aria-describedby={isAdmin ? undefined : ADMIN_HINT_ID}
+              title={
+                !isAdmin
+                  ? "Administrator required"
+                  : !hasImageDisk
+                    ? "Create an image disk first"
+                    : "Create a bootable Linux iSCSI image from an uploaded Linux ISO"
+              }
+            >
+              Linux Image Builder
+            </Button>
             <Button
               className="w-full sm:w-auto"
               variant="ghost"
@@ -126,6 +136,11 @@ const ImageManagement = () => {
                 Create Image
               </Button>
             )}
+            {!isAdmin && (
+              <p id={ADMIN_HINT_ID} className="col-span-2 text-xs text-muted-foreground sm:basis-full sm:text-right">
+                Administrator required for Windows Servicing and Linux Image Builder.
+              </p>
+            )}
           </div>
         }/>
       <div className="space-y-5">
@@ -135,7 +150,14 @@ const ImageManagement = () => {
             <Button variant="outline" onClick={() => fetchMasters()}>Retry</Button>
           </div>
         )}
-        {imageCatalog.length === 0 && !mastersError ? (
+        {imageCatalog.length === 0 && !mastersError && !mastersLoaded && (
+          <div role="status" aria-label="Loading images" className="space-y-3">
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
+          </div>
+        )}
+        {imageCatalog.length === 0 && !mastersError && mastersLoaded ? (
           <ShadcnCard className="border-dashed shadow-none">
             <CardContent className="flex flex-col gap-4 items-center text-center px-6 py-14">
               <div className="flex size-16 items-center justify-center rounded-2xl border border-primary/15 bg-primary/10">
@@ -163,7 +185,7 @@ const ImageManagement = () => {
             </CardContent>
           </ShadcnCard>
         ) : null}
-        {imageCatalog.length > 0 && <ImagesList masters={imageCatalog} canManageSsh={user?.role === "admin"} />}
+        {imageCatalog.length > 0 && <ImagesList masters={imageCatalog} canManageSsh={isAdmin} />}
       </div>
       {openImageCreateModal && (
         <CreateImageModal
@@ -176,7 +198,7 @@ const ImageManagement = () => {
         onClose={() => setWindowsServicingOpen(false)}
         onPrepared={() => Promise.all([fetchMasters(), fetchImages()])}
       />
-      {user?.role === "admin" && (
+      {isAdmin && (
         <LinuxImageBuilderModal
           isOpen={linuxImageBuilderOpen}
           onClose={() => setLinuxImageBuilderOpen(false)}

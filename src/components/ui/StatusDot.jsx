@@ -10,9 +10,6 @@ export const StatusDot = ({ running, label, className = "" }) => {
       title={status}
       className={cn("relative flex size-2.5 shrink-0", className)}
     >
-      {running && (
-        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-success opacity-75" />
-      )}
       <span
         className={cn(
           "relative inline-flex size-2.5 rounded-full",

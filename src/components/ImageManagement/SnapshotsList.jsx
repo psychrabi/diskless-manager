@@ -34,7 +34,7 @@ const ChainNode = ({
     className="relative flex gap-3"
   >
     <div aria-hidden="true" className="flex flex-col items-center">
-      <span className="flex size-6 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-[11px] font-semibold text-muted-foreground">
+      <span className="flex size-6 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-xs font-semibold text-muted-foreground">
         {index + 1}
       </span>
       {!isLast && <span className="w-px flex-1 bg-border" />}
@@ -47,7 +47,7 @@ const ChainNode = ({
               {getShortName(snap.name)}
             </span>
             {isLast && (
-              <Badge variant="default" className="bg-primary/10 text-primary hover:bg-primary/10 text-[11px]">
+              <Badge variant="default" className="bg-primary/10 text-primary hover:bg-primary/10">
                 latest
               </Badge>
             )}

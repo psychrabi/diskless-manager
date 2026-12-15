@@ -1,11 +1,11 @@
 import { forwardRef, useEffect, useMemo, useState } from "react";
 import { TableVirtuoso } from "react-virtuoso";
-import { Search, SearchX } from "lucide-react";
+import { Search } from "lucide-react";
 import { useAppStore } from "../../store/useAppStore";
 import { useMetrics } from "@/contexts/useMetrics";
 import { getClientIoMetrics } from "@/api/modules/dashboard";
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
+import { FilterToggleGroup, NoMatchesState } from "@/components/ui/FilterToolbar";
 import { isOnlineStatus } from "@/lib/clientStatus";
 import ClientTableEmptyState from "./ClientTableEmptyState";
 import ClientTableHeader from "./ClientTableHeader";
@@ -144,42 +144,26 @@ const ClientTable = ({ handleClientContextMenu, focusClient }) => {
             className="h-11 rounded-lg border-border/80 bg-background pl-9 text-[12px] shadow-none xl:h-9"
           />
         </div>
-        <div className="flex flex-wrap items-center gap-1">
-          {FILTERS.map((filter) => (
-            <button
-              key={filter.id}
-              type="button"
-              onClick={() => setStatusFilter(filter.id)}
-              aria-pressed={statusFilter === filter.id}
-              className={cn(
-                "h-11 rounded-lg px-2.5 text-[11px] font-medium transition-colors xl:h-8",
-                statusFilter === filter.id
-                  ? "bg-primary/10 text-primary"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
-              )}
-            >
-              {filter.label}
-            </button>
-          ))}
-          <span className="ml-1 text-[11px] tabular-nums text-muted-foreground sm:ml-2">
-            {shownClients.length} of {clients.length}
-          </span>
-        </div>
+        <FilterToggleGroup
+          label="Client status"
+          options={FILTERS}
+          value={statusFilter}
+          onChange={setStatusFilter}
+          count={{ shown: shownClients.length, total: clients.length }}
+        />
       </div>
 
-      <div className="w-full">
+      {/* The table keeps a minimum width on wide layouts; scroll it sideways
+          instead of letting the panel clip the actions column. */}
+      <div className="w-full overflow-x-auto">
         {clients.length === 0 ? (
           <ClientTableEmptyState />
         ) : shownClients.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-            <span className="flex size-11 items-center justify-center rounded-full border border-border/80 bg-muted/40">
-              <SearchX className="size-5 text-muted-foreground" aria-hidden="true" />
-            </span>
-            <p className="mt-3 text-sm font-medium">No clients match this view</p>
-            <p className="mt-1 max-w-xs text-xs text-muted-foreground">
-              Try a different status filter or clear the search term.
-            </p>
-          </div>
+          <NoMatchesState
+            className="h-full p-8"
+            title="No clients match this view"
+            hint="Try a different status filter or clear the search term."
+          />
         ) : (
           scrollParent && (
             <TableVirtuoso

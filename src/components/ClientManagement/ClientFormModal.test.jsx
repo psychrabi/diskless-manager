@@ -772,3 +772,33 @@ it("limits Delete Writeback to admins and configured offline clients", async () 
   rerender(<ClientFormModal client={null} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
   expect(screen.queryByRole("button", { name: "Delete Writeback" })).not.toBeInTheDocument();
 });
+
+it("labels the CHAP secret controls and reports the reveal state", async () => {
+  useAppStore.setState({
+    appConfig: { settings: { client_features: { enable_chap_authentication: true } } },
+  });
+  getClientNvmeOfStatus.mockResolvedValue(null);
+  rotateChapSecret.mockResolvedValue({ username: "rotated-user", password: "rotated-secret" });
+  const client = { id: "seven", name: "PC007", mac: "00:11:22:33:44:71", ip: "192.168.1.107", master: "windows" };
+  await act(async () => {
+    render(<ClientFormModal client={client} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Rotate secret" }));
+  const reveal = await screen.findByRole("button", { name: "Show secret" });
+  expect(reveal).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(reveal);
+  expect(reveal).toHaveAttribute("aria-pressed", "false");
+  expect(screen.queryByText("rotated-secret")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Copy secret" })).toBeInTheDocument();
+});
+
+it("keeps Delete Writeback in a separate danger zone and explains why it is disabled", async () => {
+  getClientNvmeOfStatus.mockResolvedValue(null);
+  render(<ClientFormModal client={{ ...deletableClient, status: "Online" }} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
+  const button = await screen.findByRole("button", { name: "Delete Writeback" });
+  const dangerZone = screen.getByRole("region", { name: "Danger zone" });
+  expect(dangerZone).toContainElement(button);
+  expect(dangerZone).not.toContainElement(screen.getByRole("button", { name: "Save" }));
+  expect(button).toBeDisabled();
+  expect(button).toHaveAccessibleDescription("Take the client offline before deleting its writeback.");
+});

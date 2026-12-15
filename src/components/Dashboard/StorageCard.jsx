@@ -76,7 +76,7 @@ const StorageCard = () => {
                   style={{ width: `${usedPct ?? 0}%` }}
                 />
               </div>
-              <div className="mt-2 flex items-center justify-between text-[11px] text-muted-foreground">
+              <div className="mt-2 flex items-center justify-between text-xs text-muted-foreground">
                 <span>{usedPct == null ? "Usage unavailable" : `${usedPct}% of pool used`}</span>
                 <span>{zpoolStats.free} free</span>
               </div>
@@ -89,11 +89,11 @@ const StorageCard = () => {
                 { icon: Database, label: "Total", value: formatRate(zfs?.read_speed_mbps == null || zfs?.write_speed_mbps == null ? null : zfs.read_speed_mbps + zfs.write_speed_mbps) },
               ].map(({ icon: Icon, label, value }) => (
                 <div key={label} className="min-w-0">
-                  <div className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                  <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
                     <Icon className="size-3" aria-hidden="true" />
                     {label}
                   </div>
-                  <p className="mt-1 truncate font-mono-data text-[11px] font-medium text-foreground">
+                  <p className="mt-1 truncate font-mono-data text-xs font-medium text-foreground">
                     {value}
                   </p>
                 </div>

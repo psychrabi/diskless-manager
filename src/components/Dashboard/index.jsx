@@ -29,16 +29,26 @@ export default function Dashboard() {
           <Skeleton className="h-8 w-48 sm:h-9 sm:w-56" />
           <Skeleton className="h-4 w-full max-w-md" />
         </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {/* Mirrors the loaded layout below so cards do not jump into place. */}
+        <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
           {Array.from({ length: 4 }, (_, i) => (
-            <Skeleton key={i} className="h-32 rounded-xl" />
+            <Skeleton key={i} className="h-28 rounded-xl sm:h-32" />
           ))}
         </div>
-        <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-          <Skeleton className="h-72 rounded-xl xl:col-span-8" />
-          <Skeleton className="h-72 rounded-xl xl:col-span-4" />
-          <Skeleton className="h-80 rounded-xl xl:col-span-5" />
-          <Skeleton className="h-80 rounded-xl xl:col-span-7" />
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
+          <div className="flex min-w-0 flex-col gap-5">
+            <Skeleton className="h-56 rounded-xl" />
+            <Skeleton className="h-72 rounded-xl" />
+          </div>
+          <div className="flex min-w-0 flex-col gap-5">
+            <Skeleton className="h-72 rounded-xl" />
+            <Skeleton className="h-56 rounded-xl" />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+          {Array.from({ length: 3 }, (_, i) => (
+            <Skeleton key={i} className="h-64 rounded-xl xl:col-span-4" />
+          ))}
         </div>
       </div>
     );

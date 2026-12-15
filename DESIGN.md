@@ -14,17 +14,20 @@ Geist Variable loads locally through `@fontsource-variable/geist` in `src/index.
 
 | Role | Light | Dark |
 | --- | --- | --- |
-| Workspace `--background` | `#f4f5f7` | `#0f1115` |
-| Panel `--card` | `#ffffff` | `#16181e` |
-| Muted plane `--muted` | `#eceef2` | `#1c1f26` |
-| Main ink `--foreground` | `#16181d` | `#e7e9ee` |
-| Secondary ink `--muted-foreground` | `#5b606b` | `#9aa0ac` |
-| Violet accent `--primary` | `#4c36c8` | `#b9a5ff` |
-| Primary label `--primary-foreground` | `#ffffff` | `#191027` |
-| Destructive `--destructive` | `#a32d22` | `#ff7a6b` |
-| Graphite rail `--sidebar` | `#15171d` | `#0b0c10` |
+| Workspace `--background` | `#f3f6f9` | `#0e1824` |
+| Panel `--card` | `#ffffff` | `#162331` |
+| Muted plane `--muted` | `#eaf0f6` | `#1c2b3b` |
+| Main ink `--foreground` | `#172739` | `#e7e9ee` |
+| Secondary ink `--muted-foreground` | `#506175` | `#a8b8ca` |
+| Blue accent `--primary` | `#2455b5` | `#a8c8ff` |
+| Primary label `--primary-foreground` | `#ffffff` | `#0e1824` |
+| Destructive `--destructive` | `#c0392b` | `#ff7a6b` |
+| Navy rail `--sidebar` | `#142439` | `#0a131e` |
+| Rail ink `--sidebar-foreground` | `#d7e4f4` | `#cfd3db` |
 
-Cool neutrals keep dense data legible. Signal violet marks primary actions and the current navigation item. The dark rail anchors both modes and carries through to the sign-in illustration.
+Cool blue-gray neutrals keep dense data legible. Signal blue marks primary actions and the current navigation item. The navy rail anchors both modes and carries through to the sign-in illustration.
+
+Text contrast on its usual surface: main ink on panel 15.15:1 light and 13.11:1 dark. Secondary ink on panel is 6.35:1 light and 7.87:1 dark, and on the muted plane it is 5.53:1 light and 7.11:1 dark. The primary label on primary is 6.90:1 light and 10.53:1 dark. Rail ink on the rail is 12.15:1 light and 12.44:1 dark.
 
 ## Spacing
 
@@ -44,10 +47,10 @@ Semantic badge text uses the matching token on its own 10% tint over a panel, wi
 
 | Status | Light text | Light contrast | Dark text | Dark contrast |
 | --- | --- | --- | --- | --- |
-| Success | `#1b6941` | 5.76:1 | `#4ade80` | 8.38:1 |
-| Warning | `#805500` | 5.64:1 | `#f5b942` | 8.30:1 |
-| Info | `#1f5fa8` | 5.56:1 | `#7cc4ff` | 7.83:1 |
-| Destructive | `#a32d22` | 6.04:1 | `#ff7a6b` | 5.53:1 |
+| Success | `#1d7a4a` | 4.66:1 | `#4ade80` | 7.38:1 |
+| Warning | `#956100` | 4.60:1 | `#f5b942` | 7.39:1 |
+| Info | `#1f5fa8` | 5.56:1 | `#7cc4ff` | 6.90:1 |
+| Destructive | `#c0392b` | 4.69:1 | `#ff7a6b` | 4.98:1 |
 
 ## Components
 

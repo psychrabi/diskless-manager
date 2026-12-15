@@ -25,11 +25,11 @@ const formatPercent = (value) =>
 
 const StatRow = ({ label, value, hint }) => (
   <div className="flex items-baseline justify-between gap-3 border-b border-border/50 py-2 last:border-0">
-    <span className="text-[11px] text-muted-foreground">{label}</span>
-    <span className="text-right font-mono-data text-[11px] font-medium tabular-nums text-foreground">
+    <span className="text-xs text-muted-foreground">{label}</span>
+    <span className="text-right font-mono-data text-xs font-medium tabular-nums text-foreground">
       {value}
       {hint && (
-        <span className="ml-1 font-sans text-[10px] font-normal text-muted-foreground">{hint}</span>
+        <span className="ml-1 font-sans text-xs font-normal text-muted-foreground">{hint}</span>
       )}
     </span>
   </div>
@@ -118,7 +118,7 @@ const ArcCacheCard = () => {
                 <p className="mt-1.5 text-3xl font-semibold tracking-[-0.045em] tabular-nums text-foreground">
                   {recentHitRate == null ? "—" : formatPercent(recentHitRate)}
                 </p>
-                <p className="mt-1 text-[11px] text-muted-foreground">
+                <p className="mt-1 text-xs text-muted-foreground">
                   {arcStat.interval_warming_up ? "Warming up…" : "last ~15s"}
                 </p>
               </div>

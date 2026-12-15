@@ -245,7 +245,6 @@ export const useClientActions = (
       });
 
       if (!ok) {
-        info("Client deletion cancelled.");
         closeContextMenu();
         return;
       }
@@ -262,7 +261,7 @@ export const useClientActions = (
         );
       }
     },
-    [confirm, showError, closeContextMenu, fetchData, success, info]
+    [confirm, showError, closeContextMenu, fetchData, success]
   );
 
   const handleEnableSuper = useCallback(async (client, verificationOnly = false, status) => {
