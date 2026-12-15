@@ -1,7 +1,7 @@
 import { apiRequest } from "../client";
 
 export async function listDatasets(zpool) {
-  return apiRequest(`/api/zfs/datasets?zpool=${zpool}`);
+  return apiRequest(`/api/zfs/datasets?zpool=${encodeURIComponent(zpool)}`);
 }
 
 export async function createZfsDataset(req) {

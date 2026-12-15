@@ -538,46 +538,37 @@ pub struct RamUsageResponse {
 pub async fn get_ram_usage(
     State(_state): State<AppState>,
 ) -> Result<Json<RamUsageResponse>, StatusCode> {
-    use std::process::Command;
+    let meminfo = tokio::fs::read_to_string("/proc/meminfo")
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Failed to read /proc/meminfo");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(parse_meminfo(&meminfo)))
+}
 
-    // Try to get memory info from /proc/meminfo
-    let output = Command::new("grep")
-        .args(["MemTotal\\|MemAvailable", "/proc/meminfo"])
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let content = String::from_utf8_lossy(&output.stdout);
-            let mut total = 0u64;
-            let mut available = 0u64;
-
-            for line in content.lines() {
-                if line.starts_with("MemTotal:") {
-                    if let Some(val) = line.split_whitespace().nth(1) {
-                        total = val.parse().unwrap_or(0) * 1024; // Convert KB to bytes
-                    }
-                } else if line.starts_with("MemAvailable:") {
-                    if let Some(val) = line.split_whitespace().nth(1) {
-                        available = val.parse().unwrap_or(0) * 1024; // Convert KB to bytes
-                    }
-                }
-            }
-
-            let used = total.saturating_sub(available);
-            let percent = if total > 0 {
-                (used as f64 / total as f64) * 100.0
-            } else {
-                0.0
-            };
-
-            Ok(Json(RamUsageResponse {
-                total,
-                available,
-                used,
-                percent,
-            }))
-        }
-        _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+/// Build RAM usage from `/proc/meminfo`, whose values are in KiB.
+fn parse_meminfo(meminfo: &str) -> RamUsageResponse {
+    let field = |name: &str| {
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+            .map_or(0, |kib| kib.saturating_mul(1024))
+    };
+    let total = field("MemTotal");
+    let available = field("MemAvailable");
+    let used = total.saturating_sub(available);
+    let percent = if total > 0 {
+        (used as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
+    RamUsageResponse {
+        total,
+        available,
+        used,
+        percent,
     }
 }
 
@@ -719,7 +710,19 @@ pub async fn get_zfs_arcstat(
 
 #[cfg(test)]
 mod tests {
-    use super::count_available_images;
+    use super::{count_available_images, parse_meminfo};
+
+    #[test]
+    fn ram_usage_is_derived_from_meminfo_kib_values() {
+        let usage = parse_meminfo(
+            "MemTotal:        8000 kB\nMemFree:  100 kB\nMemAvailableX: 1 kB\nMemAvailable:    2000 kB\n",
+        );
+        assert_eq!(usage.total, 8000 * 1024);
+        assert_eq!(usage.available, 2000 * 1024);
+        assert_eq!(usage.used, 6000 * 1024);
+        assert!((usage.percent - 75.0).abs() < f64::EPSILON);
+        assert_eq!(parse_meminfo("").percent, 0.0);
+    }
     use sqlx::sqlite::SqlitePoolOptions;
 
     #[tokio::test]

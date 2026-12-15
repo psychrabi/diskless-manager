@@ -1,14 +1,20 @@
+use crate::infrastructure::command::{run_command_async, run_command_output_no_sudo_async};
 use crate::persistence::repositories::client;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     Extension, Json,
 };
-use log::info;
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::collections::HashSet;
 
 use crate::state::AppState;
+
+/// `org.diskless:type` values accepted when creating a dataset from the UI.
+const USAGE_TYPES: [&str; 4] = ["image", "writeback", "game", "game_disk"];
+
+/// Columns read by [`list_datasets`]; parsed by [`parse_managed_datasets`].
+const DATASET_COLUMNS: &str = "name,used,avail,refer,mountpoint,origin,org.diskless:type";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ZpoolStats {
@@ -24,7 +30,7 @@ pub struct DatasetQuery {
     zpool: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dataset {
     pub name: String,
     pub used: String,
@@ -47,140 +53,126 @@ pub struct DeleteDatasetRequest {
     pub recursive: bool,
 }
 
+/// List imported pool names. An unavailable `zpool` yields an empty list.
 pub async fn list_zpools(State(_state): State<AppState>) -> Result<Json<Vec<String>>, StatusCode> {
-    let output = Command::new("zpool")
-        .args(["list", "-H", "-o", "name"])
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let content = String::from_utf8_lossy(&output.stdout);
-            let pools: Vec<String> = content
+    match run_command_output_no_sudo_async(["zpool", "list", "-H", "-o", "name"]).await {
+        Ok(content) => Ok(Json(
+            content
                 .lines()
-                .map(|line| line.trim().to_string())
+                .map(str::trim)
                 .filter(|line| !line.is_empty())
-                .collect();
-            Ok(Json(pools))
+                .map(str::to_string)
+                .collect(),
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "Failed to list ZFS pools");
+            Ok(Json(vec![]))
         }
-        _ => Ok(Json(vec![])),
     }
 }
 
+/// Report size and health for each imported pool. An unavailable `zpool`
+/// yields an empty list.
 pub async fn get_zpool_stats(
     State(_state): State<AppState>,
 ) -> Result<Json<Vec<ZpoolStats>>, StatusCode> {
-    let output = Command::new("zpool").args(["list", "-H"]).output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let content = String::from_utf8_lossy(&output.stdout);
-            let stats: Vec<ZpoolStats> = content
-                .lines()
-                .filter_map(|line| {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 5 {
-                        Some(ZpoolStats {
-                            name: parts[0].to_string(),
-                            size: parts[1].to_string(),
-                            allocated: parts[2].to_string(),
-                            free: parts[3].to_string(),
-                            health: parts[4].to_string(),
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            info!("Zpool stats: {:?}", stats);
-            Ok(Json(stats))
+    match run_command_output_no_sudo_async([
+        "zpool",
+        "list",
+        "-H",
+        "-o",
+        "name,size,alloc,free,health",
+    ])
+    .await
+    {
+        Ok(content) => Ok(Json(parse_zpool_stats(&content))),
+        Err(error) => {
+            tracing::warn!(%error, "Failed to read ZFS pool statistics");
+            Ok(Json(vec![]))
         }
-        _ => Ok(Json(vec![])),
     }
 }
 
+fn parse_zpool_stats(content: &str) -> Vec<ZpoolStats> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some(ZpoolStats {
+                name: parts.next()?.to_string(),
+                size: parts.next()?.to_string(),
+                allocated: parts.next()?.to_string(),
+                free: parts.next()?.to_string(),
+                health: parts.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// List the top-level managed disks in `zpool`.
+///
+/// Reads every property in a single `zfs list` call. Returns 400 for an
+/// invalid pool name and an empty list when the pool cannot be listed.
 pub async fn list_datasets(
     Query(params): Query<DatasetQuery>,
 ) -> Result<Json<Vec<Dataset>>, StatusCode> {
-    use std::process::Command;
-
-    let output = Command::new("zfs")
-        .args([
-            "list",
-            "-H",
-            "-o",
-            "name,used,avail,refer,mountpoint,origin",
-            "-r",
-            &params.zpool,
-        ])
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let content = String::from_utf8_lossy(&output.stdout);
-            let datasets: Vec<Dataset> = content
-                .lines()
-                .filter(|l| !l.is_empty())
-                .filter_map(|line| {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if parts.len() >= 6 {
-                        let name = parts[0];
-                        if should_include_managed_disk(name, parts[5]) {
-                            // Get the custom property org.diskless:type
-                            let disk_type = match Command::new("zfs")
-                                .args(["get", "-H", "-o", "value", "org.diskless:type", name])
-                                .output()
-                            {
-                                Ok(output) if output.status.success() => {
-                                    let v = String::from_utf8_lossy(&output.stdout);
-                                    let v = v.trim();
-                                    // treat '-' or 'none' (zfs placeholder) as not set
-                                    if v.is_empty() || v == "-" || v.eq_ignore_ascii_case("none") {
-                                        None
-                                    } else {
-                                        Some(v.to_string())
-                                    }
-                                }
-                                _ => None,
-                            };
-
-                            Some(Dataset {
-                                name: name.to_string(),
-                                used: parts[1].to_string(),
-                                available: parts[2].to_string(),
-                                referenced: parts[3].to_string(),
-                                mountpoint: parts[4].to_string(),
-                                disk_type,
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            // Exclude any dataset that is a child of another dataset in the list
-            let names: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
-            let mut result: Vec<Dataset> = Vec::new();
-
-            'outer: for ds in datasets.into_iter() {
-                for parent in &names {
-                    if parent == &ds.name {
-                        continue;
-                    }
-                    if ds.name.starts_with(&format!("{}/", parent)) {
-                        // ds is a child of `parent` which is also marked -> skip ds
-                        continue 'outer;
-                    }
-                }
-                result.push(ds);
-            }
-
-            Ok(Json(result))
+    crate::validation::validate_pool_name(&params.zpool).map_err(|_| StatusCode::BAD_REQUEST)?;
+    match run_command_output_no_sudo_async([
+        "zfs",
+        "list",
+        "-H",
+        "-o",
+        DATASET_COLUMNS,
+        "-r",
+        &params.zpool,
+    ])
+    .await
+    {
+        Ok(content) => Ok(Json(parse_managed_datasets(&content))),
+        Err(error) => {
+            tracing::warn!(pool = %params.zpool, %error, "Failed to list ZFS datasets");
+            Ok(Json(vec![]))
         }
-        _ => Ok(Json(vec![])),
     }
+}
+
+/// Parse tab-separated [`DATASET_COLUMNS`] output into managed disks,
+/// dropping any disk whose ancestor is itself a listed managed disk.
+fn parse_managed_datasets(content: &str) -> Vec<Dataset> {
+    let mut datasets: Vec<Dataset> = content
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 6 || !should_include_managed_disk(parts[0], parts[5]) {
+                return None;
+            }
+            // `-` (or `none`) is the zfs placeholder for an unset property.
+            let disk_type = parts
+                .get(6)
+                .map(|value| value.trim())
+                .filter(|value| {
+                    !value.is_empty() && *value != "-" && !value.eq_ignore_ascii_case("none")
+                })
+                .map(str::to_string);
+            Some(Dataset {
+                name: parts[0].to_string(),
+                used: parts[1].to_string(),
+                available: parts[2].to_string(),
+                referenced: parts[3].to_string(),
+                mountpoint: parts[4].to_string(),
+                disk_type,
+            })
+        })
+        .collect();
+
+    let names: HashSet<String> = datasets.iter().map(|d| d.name.clone()).collect();
+    datasets.retain(|dataset| {
+        !dataset
+            .name
+            .match_indices('/')
+            .any(|(index, _)| names.contains(&dataset.name[..index]))
+    });
+    datasets
 }
 
 fn should_include_managed_disk(name: &str, origin: &str) -> bool {
@@ -197,6 +189,9 @@ pub async fn create_dataset(
         return Err(StatusCode::FORBIDDEN);
     }
     crate::validation::validate_pool_name(&request.zpool).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !USAGE_TYPES.contains(&request.usage_type.as_str()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let is_game_disk = request.usage_type == "game" || request.usage_type == "game_disk";
     // Strip a pre-existing `-games` suffix so retries and explicit names
     // never double it (`steam-games` stays `steam-games`).
@@ -213,92 +208,68 @@ pub async fn create_dataset(
     };
     crate::validation::validate_dataset_name(&dataset_name).map_err(|_| StatusCode::BAD_REQUEST)?;
 
+    let size = request
+        .size
+        .as_deref()
+        .map(str::trim)
+        .filter(|size| !size.is_empty());
     // Validate before creating anything so a 400 leaves no parent dataset
     // behind as a side effect.
-    let game_size: Option<&str> = if is_game_disk {
-        match request
-            .size
-            .as_deref()
-            .map(str::trim)
-            .filter(|size| !size.is_empty())
-        {
-            Some(size) => Some(size),
-            None => {
-                tracing::error!("Game disks require a size");
-                return Err(StatusCode::BAD_REQUEST);
-            }
-        }
-    } else {
-        None
-    };
-
-    // zfs create requires root
-    let mut cmd = Command::new("sudo");
-    cmd.args(["-n", "zfs", "create"]);
+    if is_game_disk && size.is_none() {
+        tracing::error!("Game disks require a size");
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     if is_game_disk {
+        // `-p` succeeds when the parent already exists.
         let games_parent = format!("{}/games", request.zpool);
-        let _ = Command::new("sudo")
-            .args([
-                "-n",
-                "zfs",
-                "create",
-                "-p",
-                "-o",
-                "org.diskless:type=games",
-                &games_parent,
-            ])
-            .output();
-        cmd.args(["-V", game_size.unwrap_or_default()]);
+        run_command_async([
+            "zfs",
+            "create",
+            "-p",
+            "-o",
+            "org.diskless:type=games",
+            &games_parent,
+        ])
+        .await
+        .map_err(|error| {
+            tracing::error!(dataset = %games_parent, %error, "Failed to create game disk parent");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     }
 
-    if !is_game_disk {
-        if let Some(size) = request.size {
-            let size = size.trim();
-            if !size.is_empty() {
-                cmd.args(["-o", &format!("quota={}", size)]);
-            }
+    let mut create: Vec<String> = ["zfs", "create"].map(String::from).to_vec();
+    match (is_game_disk, size) {
+        (true, Some(size)) => create.extend(["-V".to_string(), size.to_string()]),
+        (false, Some(size)) => create.extend(["-o".to_string(), format!("quota={size}")]),
+        _ => {}
+    }
+    create.push(dataset_name.clone());
+    run_command_async(&create).await.map_err(|error| {
+        tracing::error!(dataset = %dataset_name, %error, "Failed to create dataset");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    // The dataset exists now, so property failures are reported to the
+    // caller as warnings instead of failing a create that cannot be retried.
+    let mut properties = vec![format!("org.diskless:type={}", request.usage_type)];
+    if request.usage_type == "image" {
+        properties.push("compression=lz4".to_string());
+    }
+    let mut warnings = Vec::new();
+    for property in properties {
+        if let Err(error) = run_command_async(["zfs", "set", &property, &dataset_name]).await {
+            tracing::error!(dataset = %dataset_name, %property, %error, "Failed to set dataset property");
+            warnings.push(format!("Could not set {property}"));
         }
     }
 
-    cmd.arg(&dataset_name);
-
-    match cmd.output() {
-        Ok(output) if output.status.success() => {
-            // Set the org.diskless:type property so list_datasets can find it
-            let _ = Command::new("sudo")
-                .args([
-                    "-n",
-                    "zfs",
-                    "set",
-                    &format!("org.diskless:type={}", request.usage_type),
-                    &dataset_name,
-                ])
-                .output();
-
-            // Enable compression for image datasets
-            if request.usage_type == "image" {
-                let _ = Command::new("sudo")
-                    .args(["-n", "zfs", "set", "compression=lz4", &dataset_name])
-                    .output();
-            }
-
-            Ok(Json(serde_json::json!({
-                "success": true,
-                "dataset": dataset_name,
-                "message": format!("Dataset {} created successfully", dataset_name)
-            })))
-        }
-        Ok(output) => {
-            let error = String::from_utf8_lossy(&output.stderr);
-            tracing::error!("Failed to create dataset {}: {}", dataset_name, error);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        Err(e) => {
-            tracing::error!("Failed to execute zfs create for {}: {}", dataset_name, e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "dataset": dataset_name,
+        "message": format!("Dataset {} created successfully", dataset_name),
+        "warnings": warnings,
+    })))
 }
 
 pub async fn delete_dataset(
@@ -325,19 +296,24 @@ pub async fn delete_dataset(
     // every opted-in target until manual targetcli cleanup. This applies
     // to recursive deletes too: remove the clients' selections (or the
     // clients) first.
+    //
+    // The check fails closed: if dependents cannot be listed, nothing is
+    // destroyed.
     {
-        let mut dependents: Vec<String> = Vec::new();
-        if let Ok(clones) = state.application.storage.list_game_clones() {
-            dependents.extend(
-                clones
-                    .into_iter()
-                    .filter(|clone| clone.master_dataset == dataset)
-                    .map(|clone| clone.client_id),
-            );
-        }
-        if let Ok(rows) = client::game_disk_dependents(&state.db_pool, &dataset).await {
-            dependents.extend(rows);
-        }
+        let mut dependents = match game_disk_dependents(&state, &dataset).await {
+            Ok(dependents) => dependents,
+            Err(error) => {
+                tracing::error!(dataset = %dataset, error = %format!("{error:#}"), "Failed to check game disk dependents");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "dataset": dataset,
+                        "message": "Could not verify that no client depends on this dataset; nothing was deleted",
+                    })),
+                );
+            }
+        };
         dependents.sort();
         dependents.dedup();
         if !dependents.is_empty() {
@@ -380,7 +356,7 @@ pub async fn delete_dataset(
         }
     }
 
-    let mut cmd = Command::new("sudo");
+    let mut cmd = std::process::Command::new("sudo");
     cmd.args(["-n", "zfs", "destroy"]);
 
     if request.recursive {
@@ -428,6 +404,19 @@ pub async fn delete_dataset(
     }
 }
 
+/// Client IDs whose game clones or game selections reference `dataset`.
+async fn game_disk_dependents(state: &AppState, dataset: &str) -> anyhow::Result<Vec<String>> {
+    let storage = state.application.storage.clone();
+    let clones = tokio::task::spawn_blocking(move || storage.list_game_clones()).await??;
+    let mut dependents: Vec<String> = clones
+        .into_iter()
+        .filter(|clone| clone.master_dataset == dataset)
+        .map(|clone| clone.client_id)
+        .collect();
+    dependents.extend(client::game_disk_dependents(&state.db_pool, dataset).await?);
+    Ok(dependents)
+}
+
 /// List game master volumes with their per-client clones and selection
 /// usage. Powers the client game-disk picker.
 ///
@@ -438,22 +427,20 @@ pub async fn delete_dataset(
 pub async fn list_game_disks(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let masters = state
-        .application
-        .storage
-        .discover_game_masters()
-        .map_err(|error| {
-            tracing::error!("Failed to list game disks: {}", error);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    let clones = state
-        .application
-        .storage
-        .list_game_clones()
-        .map_err(|error| {
-            tracing::error!("Failed to list game clones: {}", error);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let storage = state.application.storage.clone();
+    let (masters, clones) = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((
+            storage.discover_game_masters()?,
+            storage.list_game_clones()?,
+        ))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result)
+    .map_err(|error| {
+        tracing::error!(error = %format!("{error:#}"), "Failed to list game disks");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let selections: Vec<(String, String)> = client::game_selection_rows(&state.db_pool)
         .await
         .map_err(|error| {
@@ -502,7 +489,43 @@ pub async fn list_game_disks(
 
 #[cfg(test)]
 mod disk_listing_tests {
-    use super::should_include_managed_disk;
+    use super::{parse_managed_datasets, parse_zpool_stats, should_include_managed_disk};
+
+    #[test]
+    fn managed_disks_come_from_one_listing_with_their_type() {
+        let output = "diskless\t1G\t9G\t96K\t/diskless\t-\t-\n\
+            diskless/image-disk\t1G\t9G\t1G\t-\t-\timage\n\
+            diskless/image-disk/child-a\t1M\t9G\t1M\t-\t-\t-\n\
+            diskless/PC001-disk\t1M\t9G\t1M\t-\tdiskless/image-disk@ready\t-\n\
+            diskless/games\t5G\t9G\t96K\t-\t-\tgames\n\
+            diskless/games/steam-games\t5G\t9G\t5G\t-\t-\tgame\n\
+            diskless/plain-disk\t1M\t9G\t1M\t-\t-\tnone\n";
+
+        let datasets = parse_managed_datasets(output);
+        let summary: Vec<(&str, Option<&str>)> = datasets
+            .iter()
+            .map(|d| (d.name.as_str(), d.disk_type.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("diskless/image-disk", Some("image")),
+                ("diskless/games/steam-games", Some("game")),
+                ("diskless/plain-disk", None),
+            ]
+        );
+        assert_eq!(datasets[0].used, "1G");
+        assert_eq!(datasets[0].referenced, "1G");
+    }
+
+    #[test]
+    fn zpool_stats_read_health_from_the_selected_column() {
+        let stats = parse_zpool_stats("tank\t100G\t40G\t60G\tONLINE\nbroken\n");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].name, "tank");
+        assert_eq!(stats[0].free, "60G");
+        assert_eq!(stats[0].health, "ONLINE");
+    }
 
     #[test]
     fn client_snapshot_clones_are_not_managed_disks() {

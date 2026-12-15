@@ -19,8 +19,9 @@ static MAC_RE: Lazy<Regex> = Lazy::new(|| {
 });
 static DATASET_NAME_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[a-zA-Z0-9/_-]+$").expect("Failed to compile DATASET_NAME regex"));
-static POOL_NAME_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[a-zA-Z0-9_.-]+$").expect("Failed to compile POOL_NAME regex"));
+static POOL_NAME_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^[a-zA-Z][a-zA-Z0-9_.-]*$").expect("Failed to compile POOL_NAME regex")
+});
 static IQN_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^iqn\.\d{4}-\d{2}\.[a-z0-9.-]+:[a-zA-Z0-9._-]+$")
         .expect("Failed to compile IQN regex")
@@ -262,7 +263,9 @@ pub fn validate_dataset_name(name: &str) -> Result<(), ValidationError> {
 /// Validates a ZFS pool name
 ///
 /// # Rules
-/// - Only alphanumeric, dash, underscore, or dot
+/// - Must begin with a letter, as ZFS requires. This also guarantees the name
+///   can never be parsed as a command-line option by `zfs`/`zpool`.
+/// - Then only alphanumeric, dash, underscore, or dot
 ///
 /// # Examples
 /// ```
@@ -456,6 +459,8 @@ mod tests {
         assert!(validate_pool_name("").is_err());
         assert!(validate_pool_name("pool/invalid").is_err());
         assert!(validate_pool_name("pool with spaces").is_err());
+        assert!(validate_pool_name("-o").is_err());
+        assert!(validate_pool_name("0pool").is_err());
     }
 
     #[test]

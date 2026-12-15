@@ -2,7 +2,6 @@ use crate::persistence::repositories::{client, image};
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::process::Command;
 
 use super::ws::fetch_metrics;
 use crate::metrics::MetricsUpdate;
@@ -21,13 +20,19 @@ pub async fn get_default_image(
     match image::default_image_location(&state.db_pool).await {
         Ok(Some((name, path))) => {
             // Now get ZFS info for this image
-            let output = Command::new("zfs")
-                .args(["get", "creation,clones", "-o", "value", "-H", &path])
-                .output();
+            let output = crate::infrastructure::command::run_command_output_no_sudo_async([
+                "zfs",
+                "get",
+                "creation,clones",
+                "-o",
+                "value",
+                "-H",
+                &path,
+            ])
+            .await;
 
             match output {
-                Ok(output) if output.status.success() => {
-                    let content = String::from_utf8_lossy(&output.stdout);
+                Ok(content) => {
                     let lines: Vec<&str> = content.lines().collect();
 
                     if lines.len() >= 2 {
@@ -45,12 +50,15 @@ pub async fn get_default_image(
                         })))
                     }
                 }
-                _ => Ok(Json(json!({
-                    "name": name,
-                    "creation_date": null,
-                    "clones": null,
-                    "message": "ZFS dataset not accessible"
-                }))),
+                Err(error) => {
+                    tracing::warn!(dataset = %path, %error, "Default image dataset is not accessible");
+                    Ok(Json(json!({
+                        "name": name,
+                        "creation_date": null,
+                        "clones": null,
+                        "message": "ZFS dataset not accessible"
+                    })))
+                }
             }
         }
         Ok(None) => Ok(Json(json!({
@@ -59,12 +67,15 @@ pub async fn get_default_image(
             "clones": null,
             "message": "No default image set"
         }))),
-        Err(_) => Ok(Json(json!({
-            "name": null,
-            "creation_date": null,
-            "clones": null,
-            "message": "Database error"
-        }))),
+        Err(error) => {
+            tracing::error!(%error, "Failed to read the default image");
+            Ok(Json(json!({
+                "name": null,
+                "creation_date": null,
+                "clones": null,
+                "message": "Database error"
+            })))
+        }
     }
 }
 
