@@ -2281,7 +2281,7 @@ pub async fn request_inventory_boot(
             }),
         )
     })?;
-    if active_super || existing.is_super_mode() {
+    if active_super || existing.is_super_client() {
         return Err((
             StatusCode::CONFLICT,
             Json(ErrorResponse {

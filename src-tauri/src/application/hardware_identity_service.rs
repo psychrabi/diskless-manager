@@ -215,7 +215,7 @@ impl HardwareIdentityService {
     async fn checked(&self, client_id: &str) -> Result<(Client, ClientStorageSpec)> {
         let client = self.client(client_id).await?;
         ensure!(
-            client.status == ClientStatus::Offline && !client.is_super_mode(),
+            client.status == ClientStatus::Offline && !client.is_super_client(),
             "identity cache requires an offline normal client"
         );
         let image = crate::persistence::repositories::image::ImageRepository::new(

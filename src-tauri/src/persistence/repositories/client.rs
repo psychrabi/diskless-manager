@@ -42,13 +42,24 @@ pub(crate) struct NvmeOfClient {
     pub name: String,
     pub enabled: i64,
     pub mode: Option<String>,
+    pub master: Option<String>,
+    pub snapshot: Option<String>,
     pub block_device: Option<String>,
     pub block_store: Option<String>,
 }
 
 impl NvmeOfClient {
-    pub fn is_super_mode(&self) -> bool {
-        matches!(self.mode.as_deref(), Some("super"))
+    /// Whether this client is the super client: flagged as super, or assigned
+    /// an image directly with no snapshot clone. Same rule as
+    /// [`crate::domain::Client::is_super_client`].
+    pub fn is_super_client(&self) -> bool {
+        let flagged = matches!(self.mode.as_deref(), Some("super"));
+        let master = self.master.as_deref().unwrap_or_default().trim();
+        let has_snapshot = self
+            .snapshot
+            .as_deref()
+            .is_some_and(|snapshot| !snapshot.trim().is_empty());
+        flagged || (!master.is_empty() && !master.eq_ignore_ascii_case("pending") && !has_snapshot)
     }
 }
 
@@ -109,6 +120,8 @@ impl ClientRepository {
                 CAST(name AS TEXT) AS name,
                 CAST(enabled AS INTEGER) AS enabled,
                 CAST(mode AS TEXT) AS mode,
+                CAST(master AS TEXT) AS master,
+                CAST(snapshot AS TEXT) AS snapshot,
                 CAST(block_device AS TEXT) AS block_device,
                 CAST(block_store AS TEXT) AS block_store
             FROM clients
@@ -1089,7 +1102,7 @@ mod tests {
             .unwrap();
         assert_eq!(boot_client.name, "Alpha");
         assert_eq!(boot_client.mode.as_deref(), Some("super"));
-        assert!(boot_client.is_super_mode());
+        assert!(boot_client.is_super_client());
     }
 
     #[tokio::test]

@@ -161,9 +161,10 @@ pub fn resolve_game_selection(
 /// Parse `zfs list -H -p -o name,volsize,org.diskless:type` output into
 /// game masters.
 ///
-/// Volumes tagged `game` or `game_disk` qualify, as do untagged volumes
-/// under a `/games/` parent (masters created before tagging). Per-client
-/// clones tagged `client_game` never qualify.
+/// Only volumes tagged `game` or `game_disk` qualify. Untagged volumes are
+/// never masters, even under a `games` parent: per-client clones live there
+/// too, and an untagged clone offered as a master would be cloned onto other
+/// clients. Tag a legacy master with `zfs set org.diskless:type=game`.
 fn parse_game_masters(output: &str) -> Vec<GameMaster> {
     output
         .lines()
@@ -175,19 +176,12 @@ fn parse_game_masters(output: &str) -> Vec<GameMaster> {
             if dataset.is_empty() {
                 return None;
             }
-            if disk_type == StorageService::GAME_CLONE_TYPE {
-                return None;
-            }
-            if !(matches!(disk_type, "game" | "game_disk") || dataset.contains("/games/")) {
+            if !matches!(disk_type, "game" | "game_disk") {
                 return None;
             }
             Some(GameMaster {
                 dataset: dataset.to_string(),
-                disk_type: if disk_type.is_empty() || disk_type == "-" {
-                    "game".to_string()
-                } else {
-                    disk_type.to_string()
-                },
+                disk_type: disk_type.to_string(),
                 size_bytes: size.parse::<u64>().ok(),
             })
         })
@@ -238,7 +232,7 @@ impl StorageService {
     }
 
     pub(crate) fn verify_windows_super_candidate(&self, dataset: &str) -> Result<()> {
-        crate::infrastructure::pxe::windows_driver_coverage::verify_super_candidate(
+        crate::infrastructure::pxe::windows_super_candidate::verify_super_candidate(
             self.image_backend.as_ref(),
             dataset,
         )
@@ -275,9 +269,8 @@ impl StorageService {
 
     /// Discover all ZFS game-master volumes.
     ///
-    /// Masters are volumes tagged `game`/`game_disk`, plus untagged
-    /// volumes under a `/games/` path (older installations). Per-client
-    /// clones are always tagged `client_game` and are excluded here.
+    /// Only volumes tagged `game`/`game_disk` are masters; see
+    /// [`parse_game_masters`].
     pub fn discover_game_masters(&self) -> Result<Vec<GameMaster>> {
         #[cfg(test)]
         if let Some(masters) = &self.test_game_masters {
@@ -1773,14 +1766,12 @@ mod game_storage_tests {
     }
 
     #[test]
-    fn untagged_volumes_count_as_masters_only_under_a_games_parent() {
-        let output = "diskless/games/legacy-steam\t1\t-\n\
+    fn untagged_volumes_are_never_masters() {
+        let output = "diskless/games/client-01-steam-games\t1\t-\n\
+                      diskless/games/legacy-steam\t1\t\n\
                       diskless/other/untagged\t1\t-\n";
 
-        let masters = parse_game_masters(output);
-        assert_eq!(masters.len(), 1);
-        assert_eq!(masters[0].dataset, "diskless/games/legacy-steam");
-        assert_eq!(masters[0].disk_type, "game");
+        assert!(parse_game_masters(output).is_empty());
     }
 
     #[test]

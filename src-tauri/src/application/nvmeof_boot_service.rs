@@ -53,7 +53,7 @@ impl NvmeOfBootService {
         let session = self.sessions.get_for_client(client.id.as_str()).await?;
         if session.as_ref().is_some_and(|session| {
             session.state != crate::persistence::SuperSessionState::Completed
-        }) || (session.is_none() && client.is_super_mode())
+        }) || (session.is_none() && client.is_super_client())
         {
             bail!("cannot prepare an ordinary NVMe boot while client '{}' has an active or legacy Super session", client.name);
         }

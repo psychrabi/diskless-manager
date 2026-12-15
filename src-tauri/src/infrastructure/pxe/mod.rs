@@ -9,7 +9,6 @@ pub mod nic_inventory;
 pub mod nvmeof;
 pub mod proxy;
 pub mod windows_boot_arming;
-pub mod windows_driver_coverage;
 pub mod windows_driver_injection;
 pub mod windows_image_preparation;
 pub mod windows_inf;
@@ -17,6 +16,7 @@ pub mod windows_iscsi_servicing;
 pub mod windows_nexboot_adaptation;
 pub mod windows_personalization;
 pub mod windows_remote_servicing;
+pub mod windows_super_candidate;
 
 pub use driver_injection::{
     DriverInjectionStatus, NetworkDriverInjectionPlugin, NetworkDriverPackage,
@@ -39,7 +39,6 @@ pub use windows_boot_arming::{
     RegistryArmValue, WindowsBootArmConfig, WindowsBootArmPlan, WindowsBootArmResult,
     WindowsBootArmer, WindowsBootInventory, NETWORK_ADAPTER_CLASS_GUID,
 };
-pub use windows_driver_coverage::{driver_store_covers_boot_nic, snapshot_covers_boot_nic};
 pub use windows_driver_injection::{
     WindowsDriverInjectionRequest, WindowsDriverInjectionResult, WindowsDriverInjector,
 };
