@@ -294,14 +294,19 @@ pub async fn verify_normal_boot(
         .and_then(|deadline| chrono::DateTime::parse_from_rfc3339(deadline).ok())
         .is_some_and(|deadline| deadline <= chrono::Utc::now())
     {
-        let _ = repository
+        // The deadline sweep retries this transition, so a failure here only
+        // delays the recorded state; it must still be visible.
+        if let Err(error) = repository
             .transition(
                 &session,
                 "verification_failed",
                 session.progress,
                 "Normal boot verification deadline expired",
             )
-            .await;
+            .await
+        {
+            tracing::warn!(session_id = %session.id, %error, "failed to record expired verification");
+        }
         return Err(error(
             StatusCode::CONFLICT,
             "Verification attempt expired; retry or close the session",

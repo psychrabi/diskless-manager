@@ -25,7 +25,10 @@ pub async fn delete_client(
 
     let recovering: i64 = client::pending_reset_count(&state.db_pool, &id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|error| {
+            tracing::error!(client_id = %id, %error, "failed to check pending client recovery");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     if recovering != 0 {
         return Err(StatusCode::CONFLICT);
     }
@@ -37,7 +40,10 @@ pub async fn delete_client(
         .clients
         .get_by_string(&id)
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?
+        .map_err(|error| {
+            tracing::error!(client_id = %id, %error, "failed to load client for deletion");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let settings = state.settings.read().await.clone();
@@ -96,4 +102,36 @@ pub async fn delete_client(
 
     super::clients::refresh_dhcp(&state, &settings, "deleting client").await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn migrated_state() -> AppState {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        AppState::for_tests(pool)
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_client_is_not_found() {
+        let state = migrated_state().await;
+
+        let result = delete_client(State(state), Path("missing".into())).await;
+
+        assert_eq!(result, Err(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn a_failed_client_lookup_is_a_server_error_not_a_missing_client() {
+        let state = migrated_state().await;
+        sqlx::query("DROP TABLE clients")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+
+        let result = delete_client(State(state), Path("any".into())).await;
+
+        assert_eq!(result, Err(StatusCode::INTERNAL_SERVER_ERROR));
+    }
 }

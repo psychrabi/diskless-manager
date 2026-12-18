@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::api::error::internal_status;
 use crate::{
     audit_logger::{AuditLogger, NewAuditEvent},
     auth::{authenticate_user, bootstrap_admin, validate_token, BootstrapAdminError},
@@ -168,12 +169,16 @@ pub async fn update_admin_password(
     // Fetch the authenticated administrator from database
     let admin_user = user::get(&state.db_pool, &claims.sub)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status("Failed to load the administrator account"))?;
 
     // Verify old password
     let valid = verify_password(&request.old_password, &admin_user.password_hash)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| {
+            // bcrypt errors can include the stored hash; log the context only.
+            tracing::error!("Failed to verify the current administrator password");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     if !valid {
         return Err(StatusCode::UNAUTHORIZED);
@@ -184,15 +189,19 @@ pub async fn update_admin_password(
     }
 
     // Hash new password
-    let hashed = hash_password(&request.new_password)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let hashed = hash_password(&request.new_password).await.map_err(|_| {
+        // bcrypt errors can include the stored hash; log the context only.
+        tracing::error!("Failed to hash the new administrator password");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     // Update password in database
     let now = Utc::now().to_rfc3339();
     user::update_password(&state.db_pool, &admin_user.id, &hashed, &now)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status(
+            "Failed to store the new administrator password",
+        ))?;
 
     info!("admin password updated");
     Ok(Json(UpdateAdminPasswordResponse {
@@ -212,7 +221,7 @@ pub async fn check_admin_exists(
     // if an older installation has inconsistent role data.
     let count: i64 = user::count(&state.db_pool)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status("Failed to count user accounts"))?;
 
     Ok(Json(AdminExistsResponse { exists: count > 0 }))
 }

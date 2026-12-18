@@ -745,16 +745,10 @@ mod tests {
         StructuralValidationState, SuperSession, SuperSessionRepository, SuperSessionState,
     };
     use chrono::Utc;
-    use sqlx::sqlite::SqlitePoolOptions;
     use std::path::PathBuf;
 
     async fn database() -> sqlx::SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         pool
     }
 
@@ -1177,11 +1171,7 @@ mod tests {
 
     #[tokio::test]
     async fn migration_maps_legacy_media_and_clears_ambiguous_defaults() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query("PRAGMA foreign_keys = ON")
             .execute(&pool)
             .await

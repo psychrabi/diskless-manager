@@ -4,10 +4,7 @@ import {
   clearClientPersonalization,
   deleteClientWriteback,
   enterSuper,
-  getClientNvmeOfStatus,
   getClientPersonalization,
-  prepareClientNvmeOf,
-  removeClientNvmeOf,
   rotateChapSecret,
   saveClientPersonalization,
   updateClient,
@@ -29,7 +26,7 @@ import { useAppStore } from "@/store/useAppStore";
 import { useToastStore } from "@/store/useToastStore";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Save } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import {
   Dialog,
@@ -56,6 +53,8 @@ import { ChapSection } from "./ClientForm/ChapSection";
 import { DangerZone } from "./ClientForm/DangerZone";
 import { FormSection } from "./ClientForm/FormSection";
 import { NvmeSection } from "./ClientForm/NvmeSection";
+import { useClientNvmeExport } from "./ClientForm/useClientNvmeExport";
+import { buildClientRequest, buildClientUpdate } from "./ClientForm/clientRequest";
 import { WindowsIdentitySection } from "./ClientForm/WindowsIdentitySection";
 
 // Each opened client owns its form and asynchronous status state. Responses
@@ -101,10 +100,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
   const checkWindowsDrivers = windowsServicingConfigured ||
     windowsServicingProfile?.driver_install_strategy === "nexboot_boot_time";
   const confirm = useConfirm();
-  const [nvmeStatus, setNvmeStatus] = useState(null);
-  const [nvmeLoading, setNvmeLoading] = useState(Boolean(isOpen && client?.id && nvmeFeatureEnabled));
-  const [nvmeAction, setNvmeAction] = useState(null);
-  const [nvmeError, setNvmeError] = useState("");
+  const nvmeExport = useClientNvmeExport({ client, isOpen, enabled: nvmeFeatureEnabled });
   // `null` means not fetched yet (loading); an array may be empty.
   const [gameDisks, setGameDisks] = useState(null);
   const [deletingWriteback, setDeletingWriteback] = useState(false);
@@ -198,113 +194,8 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
     };
   }, [client?.id, isOpen]);
 
-  const loadNvmeStatus = useCallback(async () => {
-    if (!isOpen || !client?.id || !nvmeFeatureEnabled) {
-      setNvmeStatus(null);
-      setNvmeError("");
-      return;
-    }
-
-    setNvmeLoading(true);
-    setNvmeError("");
-    try {
-      const status = await getClientNvmeOfStatus(client.id);
-      setNvmeStatus(status);
-    } catch (e) {
-      setNvmeStatus(null);
-      setNvmeError(e?.message || String(e));
-    } finally {
-      setNvmeLoading(false);
-    }
-  }, [client, isOpen, nvmeFeatureEnabled]);
-
-  useEffect(() => {
-    if (!isOpen || !client?.id || !nvmeFeatureEnabled) return;
-    let cancelled = false;
-    getClientNvmeOfStatus(client.id).then(
-      (status) => {
-        if (cancelled) return;
-        setNvmeStatus(status);
-        setNvmeError("");
-        setNvmeLoading(false);
-      },
-      (failure) => {
-        if (cancelled) return;
-        setNvmeStatus(null);
-        setNvmeError(failure?.message || String(failure));
-        setNvmeLoading(false);
-      },
-    );
-    return () => { cancelled = true; };
-  }, [client?.id, isOpen, nvmeFeatureEnabled]);
-
-  const resolveNvmeServerIp = async () => {
-    const config = await readConfig();
-    return (
-      config?.settings?.dhcp?.next_server_ip ||
-      config?.settings?.server?.ip_address ||
-      config?.settings?.http?.server_ip ||
-      ""
-    ).trim();
-  };
-
-  const handlePrepareNvme = async () => {
-    if (!client?.id || !nvmeFeatureEnabled) return;
-
-    setNvmeAction("prepare");
-    setNvmeError("");
-    try {
-      const serverIp = await resolveNvmeServerIp();
-      if (!serverIp) {
-        throw new Error("No diskless server IP is configured.");
-      }
-
-      const preparation = await prepareClientNvmeOf(client.id, serverIp);
-      setNvmeStatus(preparation.export);
-      success(
-        "NVMe/TCP",
-        `NVMe/TCP target prepared for ${client.name} on ${serverIp}:4420.`
-      );
-    } catch (e) {
-      const message = e?.message || String(e);
-      setNvmeError(message);
-      error("NVMe/TCP", e);
-    } finally {
-      setNvmeAction(null);
-    }
-  };
-
-  const handleRemoveNvme = async () => {
-    if (!client?.id) return;
-
-    setNvmeAction("remove");
-    setNvmeError("");
-    try {
-      await removeClientNvmeOf(client.id);
-      success("NVMe/TCP", `NVMe/TCP target removed for ${client.name}.`);
-      await loadNvmeStatus();
-    } catch (e) {
-      const message = e?.message || String(e);
-      setNvmeError(message);
-      error("NVMe/TCP", e);
-    } finally {
-      setNvmeAction(null);
-    }
-  };
-
   const onSubmit = async (data) => {
-    let request = {
-      name: data.name,
-      mac: data.mac,
-      ip: data.ip,
-      master: data.master,
-      snapshot: data.snapshot || null,
-      keep_writeback: data.keep_writeback,
-      use_game_disk: data.use_game_disk,
-      game_disks: data.game_disks || [],
-      enabled: data.enabled ?? true,
-      ...(chapFeatureEnabled ? { chap_enabled: Boolean(data.chap_enabled) } : {}),
-    };
+    let request = buildClientRequest(data, chapFeatureEnabled);
     try {
       let driverMessage = "";
       // Driver preparation can hand back a different image than the one the form
@@ -388,29 +279,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
         savedClientId = created?.id ?? null;
         success("Client Management", `Client ${data.name} added successfully.${driverMessage}`);
       } else {
-        const editableFields = [
-          "name",
-          "mac",
-          "ip",
-          "keep_writeback",
-          "use_game_disk",
-          "game_disks",
-          "chap_enabled",
-          "enabled",
-        ];
-        const update = Object.fromEntries(
-          editableFields
-            .filter((field) => dirtyFields[field])
-            .map((field) => [field, request[field]]),
-        );
-        if (
-          preparedAssignment ||
-          dirtyFields.master ||
-          dirtyFields.snapshot
-        ) {
-          update.master = request.master;
-          update.snapshot = request.snapshot;
-        }
+        const update = buildClientUpdate(request, dirtyFields, preparedAssignment);
         await updateClient(client.id, update);
         // The plan lives in its own endpoint, so it is submitted only when the
         // dialog changed it and only for a Windows-assigned client.
@@ -598,12 +467,6 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
       });
     }
   };
-
-  const nvmeReady = Boolean(
-    nvmeStatus?.subsystem_present &&
-      nvmeStatus?.namespace_enabled &&
-      nvmeStatus?.port_attached
-  );
 
   const masterReg = register("master");
   const { onChange: masterRegOnChange, ...masterRegRest } = masterReg;
@@ -870,17 +733,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
           )}
 
           {client?.id && nvmeFeatureEnabled && (
-            <NvmeSection
-              client={client}
-              status={nvmeStatus}
-              loading={nvmeLoading}
-              ready={nvmeReady}
-              error={nvmeError}
-              action={nvmeAction}
-              onPrepare={handlePrepareNvme}
-              onRefresh={loadNvmeStatus}
-              onRemove={handleRemoveNvme}
-            />
+            <NvmeSection client={client} {...nvmeExport} />
           )}
 
           {canDeleteWriteback && (

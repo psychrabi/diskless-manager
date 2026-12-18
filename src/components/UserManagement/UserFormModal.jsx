@@ -20,32 +20,45 @@ const editUserSchema = z.object({
   }),
 });
 
-export default function EditUserModal({ isOpen, onClose, user }) {
-  const { updateUser, loading } = useUserManagement();
-  const { success, error } = useToastStore();
+const createUserSchema = editUserSchema.extend({
+  password: z
+    .string()
+    .min(6, 'Password must be at least 6 characters')
+    .max(100, 'Password must be less than 100 characters'),
+  confirmPassword: z.string(),
+}).refine((data) => data.password === data.confirmPassword, {
+  message: "Passwords don't match",
+  path: ['confirmPassword'],
+});
 
+export default function UserFormModal({ isOpen, onClose, user }) {
+  const { createUser, updateUser, loading } = useUserManagement();
+  const { success, error } = useToastStore();
+  const editing = Boolean(user);
+  const action = editing ? 'Update User' : 'Create User';
   const {
     register,
     handleSubmit,
     formState: { errors, isSubmitting },
   } = useForm({
-    resolver: zodResolver(editUserSchema),
-    defaultValues: {
-      username: user.username,
-      role: user.role,
-    },
+    resolver: zodResolver(editing ? editUserSchema : createUserSchema),
+    defaultValues: editing
+      ? { username: user.username, role: user.role }
+      : { username: '', password: '', confirmPassword: '', role: 'user' },
   });
+  const busy = isSubmitting || loading;
 
-  const onSubmit = async (data) => {
+  const onSubmit = async ({ username, password, role }) => {
     try {
-      await updateUser(user.id, {
-        username: data.username,
-        role: data.role,
-      });
-      success('Update User', `User "${data.username}" updated successfully`);
+      if (editing) {
+        await updateUser(user.id, { username, role });
+      } else {
+        await createUser(username, password, role);
+      }
+      success(action, `User "${username}" ${editing ? 'updated' : 'created'} successfully`);
       onClose();
     } catch (err) {
-      error('Update User', err.message || 'Failed to update user');
+      error(action, err.message || (editing ? 'Failed to update user' : 'Failed to create user'));
     }
   };
 
@@ -53,7 +66,7 @@ export default function EditUserModal({ isOpen, onClose, user }) {
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title="Edit User"
+      title={editing ? 'Edit User' : 'Create New User'}
       size="md"
     >
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
@@ -65,6 +78,28 @@ export default function EditUserModal({ isOpen, onClose, user }) {
           placeholder="Enter username"
           autoFocus
         />
+
+        {!editing && (
+          <>
+            <Input
+              label="Password"
+              id="password"
+              type="password"
+              register={register('password')}
+              error={errors.password?.message}
+              placeholder="Enter password"
+            />
+
+            <Input
+              label="Confirm Password"
+              id="confirmPassword"
+              type="password"
+              register={register('confirmPassword')}
+              error={errors.confirmPassword?.message}
+              placeholder="Confirm password"
+            />
+          </>
+        )}
 
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="role">
@@ -89,16 +124,16 @@ export default function EditUserModal({ isOpen, onClose, user }) {
             type="button"
             variant="ghost"
             onClick={onClose}
-            disabled={isSubmitting || loading}
+            disabled={busy}
           >
             Cancel
           </Button>
           <Button
             type="submit"
             variant="primary"
-            disabled={isSubmitting || loading}
+            disabled={busy}
           >
-            {isSubmitting || loading ? 'Updating...' : 'Update User'}
+            {busy ? (editing ? 'Updating...' : 'Creating...') : action}
           </Button>
         </DialogFooter>
       </form>

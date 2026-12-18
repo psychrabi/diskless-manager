@@ -222,7 +222,9 @@ pub async fn authenticate_user(
     }
 
     // Update last login timestamp
-    let _ = update_last_login(pool, &user.id).await;
+    if let Err(error) = update_last_login(pool, &user.id).await {
+        tracing::warn!(user_id = %user.id, %error, "failed to record last login");
+    }
 
     // Generate JWT token
     let expiration = Utc::now()
@@ -326,15 +328,10 @@ mod bootstrap_tests {
         authenticate_user, bootstrap_admin, load_or_create_jwt_secret, valid_password,
         BootstrapAdminError,
     };
-    use sqlx::sqlite::SqlitePoolOptions;
     use std::path::PathBuf;
 
     async fn users_pool() -> sqlx::SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open");
+        let pool = crate::test_support::memory_pool().await;
 
         sqlx::query(
             r#"

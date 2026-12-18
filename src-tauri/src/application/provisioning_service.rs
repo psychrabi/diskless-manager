@@ -584,11 +584,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_identity_is_rejected_before_infrastructure_changes() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query("CREATE TABLE clients (name TEXT NOT NULL, mac TEXT NOT NULL)")
             .execute(&pool)
             .await
@@ -649,11 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_ip_is_rejected_before_infrastructure_changes() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query(
             "CREATE TABLE clients (name TEXT NOT NULL, mac TEXT NOT NULL, ip TEXT NOT NULL)",
         )
@@ -695,12 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn persistence_failure_removes_boot_and_iscsi_but_preserves_shared_volume() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query(
             "CREATE TRIGGER reject_client BEFORE INSERT ON clients
              BEGIN SELECT RAISE(FAIL, 'client persistence failed'); END",
@@ -740,12 +727,7 @@ mod tests {
     }
     #[tokio::test]
     async fn audit_credentials_are_inserted_atomically_and_redacted() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("CREATE TRIGGER no_credential_update BEFORE UPDATE OF chap_user ON clients BEGIN SELECT RAISE(FAIL, 'credentials must be inserted'); END")
             .execute(&pool).await.unwrap();
         let service = ProvisioningService::new(
@@ -784,12 +766,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_game_selection_failure_rolls_back_client_and_infrastructure() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("CREATE TRIGGER reject_game BEFORE INSERT ON client_game_disks BEGIN SELECT RAISE(FAIL, 'selection failed'); END").execute(&pool).await.unwrap();
         let removed = Arc::new(AtomicBool::new(false));
         let boot_removed = Arc::new(AtomicBool::new(false));

@@ -7,15 +7,8 @@ use axum::{
     Extension, Json,
 };
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
-use std::collections::HashMap;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path as StdPath, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::SystemTime;
-use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command as RdpCommand};
 use tracing::{debug, error, info};
 
 use crate::audit_logger::{
@@ -40,7 +33,7 @@ mod linux_control_tests {
 
     #[tokio::test]
     async fn image_credentials_are_admin_only_and_never_cross_accounts() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql(
             "CREATE TABLE images (id TEXT PRIMARY KEY, name TEXT, os_type TEXT, status TEXT);
              INSERT INTO images VALUES ('image', 'pool/windows', 'windows', 'ready');
@@ -117,7 +110,7 @@ mod linux_control_tests {
 
     #[tokio::test]
     async fn metadata_wins_and_legacy_distros_resolve_without_windows_fallback() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query("CREATE TABLE images (id TEXT, name TEXT, os_type TEXT)")
             .execute(&pool)
             .await
@@ -187,221 +180,6 @@ mod linux_control_tests {
             assert!(power_ssh_user(Some(name)).is_err());
         }
     }
-
-    #[test]
-    fn rdp_viewer_prefers_native_wayland_and_only_uses_available_display_types() {
-        let wayland = RdpDisplay::Wayland {
-            runtime_dir: PathBuf::from("/run/user/1000"),
-            display: "wayland-1".into(),
-            x11_display: None,
-            x11_authority: None,
-        };
-        assert_eq!(wayland.programs(), ["wlfreerdp3", "wlfreerdp"]);
-
-        let wayland_with_xwayland = RdpDisplay::Wayland {
-            runtime_dir: PathBuf::from("/run/user/1000"),
-            display: "wayland-1".into(),
-            x11_display: Some(":0".into()),
-            x11_authority: None,
-        };
-        assert_eq!(
-            wayland_with_xwayland.programs(),
-            ["wlfreerdp3", "wlfreerdp", "xfreerdp3", "xfreerdp"]
-        );
-
-        let x11 = RdpDisplay::X11 {
-            display: ":0".into(),
-            x11_authority: None,
-        };
-        assert_eq!(x11.programs(), ["xfreerdp3", "xfreerdp"]);
-    }
-
-    #[test]
-    fn x11_authority_prefers_the_user_cookie_then_gdm_then_runtime_files() {
-        let runtime_dir = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        assert_eq!(x11_authority(runtime_dir.path(), Some(home.path())), None);
-
-        let gdm = runtime_dir.path().join("gdm");
-        std::fs::create_dir(&gdm).unwrap();
-        std::fs::write(gdm.join("Xauthority"), b"cookie").unwrap();
-        assert_eq!(
-            x11_authority(runtime_dir.path(), Some(home.path())),
-            Some(gdm.join("Xauthority"))
-        );
-
-        std::fs::write(home.path().join(".Xauthority"), b"cookie").unwrap();
-        assert_eq!(
-            x11_authority(runtime_dir.path(), Some(home.path())),
-            Some(home.path().join(".Xauthority"))
-        );
-
-        let fallback_dir = tempfile::tempdir().unwrap();
-        std::fs::write(fallback_dir.path().join("xauth_test"), b"cookie").unwrap();
-        assert_eq!(
-            x11_authority(fallback_dir.path(), None),
-            Some(fallback_dir.path().join("xauth_test"))
-        );
-    }
-
-    #[test]
-    fn wayland_socket_selection_prefers_the_requested_socket_and_ignores_files() {
-        let runtime_dir = tempfile::tempdir().unwrap();
-        let first = runtime_dir.path().join("wayland-0");
-        let second = runtime_dir.path().join("wayland-1");
-        let _first = std::os::unix::net::UnixListener::bind(&first).unwrap();
-        let _second = std::os::unix::net::UnixListener::bind(&second).unwrap();
-        std::fs::write(runtime_dir.path().join("wayland-9.lock"), b"").unwrap();
-        std::fs::write(runtime_dir.path().join("wayland-file"), b"").unwrap();
-
-        assert_eq!(
-            preferred_wayland_socket(runtime_dir.path(), Some("wayland-0")).as_deref(),
-            Some("wayland-0")
-        );
-        let selected = preferred_wayland_socket(runtime_dir.path(), Some("wayland-9")).unwrap();
-        assert!(selected == "wayland-0" || selected == "wayland-1");
-        assert_eq!(
-            preferred_wayland_socket(runtime_dir.path(), None).as_deref(),
-            Some(selected.as_str())
-        );
-    }
-
-    #[test]
-    fn viewer_environment_matches_the_detected_display_server() {
-        let wayland = RdpDisplay::Wayland {
-            runtime_dir: PathBuf::from("/run/user/1000"),
-            display: "wayland-1".into(),
-            x11_display: Some(":0".into()),
-            x11_authority: Some(PathBuf::from("/run/user/1000/xauth_test")),
-        };
-        assert_eq!(
-            wayland.environment(),
-            [
-                ("XDG_RUNTIME_DIR", "/run/user/1000".into()),
-                ("WAYLAND_DISPLAY", "wayland-1".into()),
-                ("DISPLAY", ":0".into()),
-                ("XAUTHORITY", "/run/user/1000/xauth_test".into()),
-            ]
-        );
-
-        let x11 = RdpDisplay::X11 {
-            display: ":0".into(),
-            x11_authority: Some(PathBuf::from("/home/alice/.Xauthority")),
-        };
-        assert_eq!(
-            x11.environment(),
-            [
-                ("DISPLAY", ":0".into()),
-                ("XAUTHORITY", "/home/alice/.Xauthority".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn logind_selection_prefers_active_local_wayland_sessions() {
-        let session =
-            |id: &str, kind: &str, class: &str, active: bool, remote: bool| LogindSession {
-                id: id.into(),
-                user: "alice".into(),
-                uid: 1000,
-                kind: kind.into(),
-                display: if kind == "x11" {
-                    ":0".into()
-                } else {
-                    String::new()
-                },
-                active,
-                remote,
-                class: class.into(),
-                state: if active {
-                    "active".into()
-                } else {
-                    "online".into()
-                },
-            };
-        let selected = select_graphical_session(vec![
-            session("1", "tty", "manager", true, false),
-            session("2", "x11", "user", true, false),
-            session("3", "wayland", "user", true, false),
-            session("4", "wayland", "user", true, true),
-            session("5", "wayland", "user", false, false),
-        ])
-        .unwrap();
-        assert_eq!(selected.id, "3");
-        assert_eq!(
-            select_graphical_session(vec![
-                session("6", "tty", "user", true, false),
-                session("7", "x11", "user", true, false),
-            ])
-            .unwrap()
-            .id,
-            "7"
-        );
-        assert!(select_graphical_session(vec![session("8", "tty", "user", true, false)]).is_none());
-    }
-
-    #[test]
-    fn logind_properties_keep_empty_display_values() {
-        let properties = parse_logind_properties("Id=3\nType=wayland\nDisplay=\nActive=yes\n");
-        assert_eq!(properties.get("Type").map(String::as_str), Some("wayland"));
-        assert_eq!(properties.get("Display").map(String::as_str), Some(""));
-    }
-
-    #[test]
-    fn wayland_display_requires_a_socket() {
-        let runtime_dir = tempfile::tempdir().unwrap();
-        let path = runtime_dir.path().join("wayland-test");
-        assert!(!wayland_socket_available(
-            StdPath::new("wayland-test"),
-            Some(runtime_dir.path())
-        ));
-        let _display = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        assert!(wayland_socket_available(
-            StdPath::new("wayland-test"),
-            Some(runtime_dir.path())
-        ));
-        assert!(wayland_socket_available(&path, None));
-        assert!(!wayland_socket_available(
-            StdPath::new("wayland-test"),
-            None
-        ));
-    }
-
-    #[tokio::test]
-    async fn immediate_viewer_exit_is_a_startup_failure() {
-        let mut process = RdpCommand::new("sh")
-            .args(["-c", "exit 24"])
-            .spawn()
-            .unwrap();
-        let error = check_rdp_startup(&mut process).await.unwrap_err();
-        assert!(error.contains("exited during startup"));
-        assert!(error.contains("24"));
-    }
-
-    #[test]
-    fn linux_rdp_negotiates_security_and_keeps_password_out_of_args() {
-        let cmd = build_rdp_command("xfreerdp", "192.168.1.101", 3390, "diskless", "linux");
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect();
-        assert!(args.contains(&"/from-stdin:force"));
-        assert!(args.contains(&"/v:192.168.1.101:3390"));
-        assert!(!args
-            .iter()
-            .any(|a| a.starts_with("/p:") || *a == "/sec:nla"));
-        assert!(build_rdp_command(
-            "xfreerdp",
-            "192.168.1.102",
-            3389,
-            "Administrator",
-            "windows"
-        )
-        .as_std()
-        .get_args()
-        .any(|a| a == "/sec:nla"));
-    }
 }
 
 pub(super) async fn resolve_master_os(pool: &SqlitePool, master: &str) -> Result<String, String> {
@@ -444,18 +222,9 @@ pub(super) fn power_ssh_user(username: Option<&str>) -> Result<String, String> {
     Ok(user.into())
 }
 
-/// Request to perform a shutdown operation
+/// Request to shut down or reboot a client
 #[derive(Deserialize)]
-pub struct ShutdownRequest {
-    pub force: Option<bool>,
-    pub delay_minutes: Option<u32>,
-    pub ssh_username: Option<String>,
-    pub ssh_password: Option<String>,
-}
-
-/// Request to perform a reboot operation
-#[derive(Deserialize)]
-pub struct RebootRequest {
+pub struct PowerRequest {
     pub force: Option<bool>,
     pub delay_minutes: Option<u32>,
     pub ssh_username: Option<String>,
@@ -548,6 +317,8 @@ struct ScheduledPowerOp {
     master_os: String,
     force: bool,
     ssh_username: String,
+    /// Account that scheduled the action, recorded when it runs.
+    administrator: String,
 }
 
 fn linux_power_action(operation: &str, force: bool) -> String {
@@ -580,14 +351,7 @@ pub(super) fn validate_power_password(
     } else {
         return Ok(());
     };
-    Err((
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse {
-            status: StatusCode::BAD_REQUEST.as_u16(),
-            error: error.into(),
-            details: None,
-        }),
-    ))
+    Err(ErrorResponse::reply(StatusCode::BAD_REQUEST, error))
 }
 
 struct PowerCredentials {
@@ -616,9 +380,9 @@ async fn resolve_power_credentials(
             )
             .await
             .map_err(|_| {
-                power_credentials_error(
+                ErrorResponse::reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not read image SSH settings".into(),
+                    "Could not read image SSH settings",
                 )
             })?
         } else {
@@ -635,14 +399,14 @@ async fn resolve_power_credentials(
         other => other,
     };
     if windows_ssh && saved.is_none() && requested_user.is_none() {
-        return Err(power_credentials_error(
+        return Err(ErrorResponse::reply(
             StatusCode::BAD_REQUEST,
-            "Enter an SSH username for Windows power actions".into(),
+            "Enter an SSH username for Windows power actions",
         ));
     }
     let username =
         power_ssh_user(requested_user.or_else(|| saved.as_ref().map(|(user, _)| user.as_str())))
-            .map_err(|message| power_credentials_error(StatusCode::BAD_REQUEST, message))?;
+            .map_err(|message| ErrorResponse::reply(StatusCode::BAD_REQUEST, message))?;
     let password = requested_password.or_else(|| {
         saved.and_then(|(user, password)| (user == username).then_some(password).flatten())
     });
@@ -651,17 +415,6 @@ async fn resolve_power_credentials(
         password,
         windows_ssh,
     })
-}
-
-fn power_credentials_error(status: StatusCode, error: String) -> (StatusCode, Json<ErrorResponse>) {
-    (
-        status,
-        Json(ErrorResponse {
-            status: status.as_u16(),
-            error,
-            details: None,
-        }),
-    )
 }
 
 async fn run_immediate_power(
@@ -782,20 +535,25 @@ pub(super) fn build_power_command(
 async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_secs: u64) {
     tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
 
-    // Bail out if the operation was cancelled while we were waiting.
-    let pending = match scheduled_operation::pending_result(&pool, &op.operation_id).await {
-        Ok(Some(result)) => {
-            let result = result.unwrap_or_default();
-            result.is_empty() || result == "pending"
+    // Claim the operation atomically so a concurrent cancellation either
+    // wins before this point or is refused; never run an unclaimed action.
+    match scheduled_operation::claim_pending(&pool, &op.operation_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!(
+                "Scheduled operation {} skipped (no longer pending)",
+                op.operation_id
+            );
+            return;
         }
-        _ => true,
-    };
-    if !pending {
-        debug!(
-            "Scheduled operation {} skipped (no longer pending)",
-            op.operation_id
-        );
-        return;
+        Err(error) => {
+            error!(
+                operation_id = %op.operation_id,
+                %error,
+                "could not claim scheduled operation; not running it"
+            );
+            return;
+        }
     }
 
     let os_label = if op.master_os.contains("linux") {
@@ -867,7 +625,7 @@ async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_se
         operation_mode: if op.force { "force" } else { "graceful" }.to_string(),
         delay_minutes: Some((delay_secs / 60) as u32),
         timestamp: Utc::now(),
-        administrator: "system".to_string(),
+        administrator: op.administrator.clone(),
         result: if success {
             OperationResult::Success
         } else {
@@ -931,6 +689,37 @@ impl Serialize for ErrorResponse {
     }
 }
 
+impl ErrorResponse {
+    /// Build a handler error whose HTTP status and body status always agree.
+    pub(crate) fn reply(status: StatusCode, error: impl Into<String>) -> (StatusCode, Json<Self>) {
+        Self::reply_with_optional_details(status, error, None)
+    }
+
+    /// Like [`ErrorResponse::reply`], adding `details.reason` to the body.
+    pub(crate) fn reply_with_details(
+        status: StatusCode,
+        error: impl Into<String>,
+        details: impl Into<String>,
+    ) -> (StatusCode, Json<Self>) {
+        Self::reply_with_optional_details(status, error, Some(details.into()))
+    }
+
+    fn reply_with_optional_details(
+        status: StatusCode,
+        error: impl Into<String>,
+        details: Option<String>,
+    ) -> (StatusCode, Json<Self>) {
+        (
+            status,
+            Json(Self {
+                status: status.as_u16(),
+                error: error.into(),
+                details,
+            }),
+        )
+    }
+}
+
 impl IntoResponse for ErrorResponse {
     fn into_response(self) -> Response {
         (
@@ -961,23 +750,15 @@ async fn load_control_client(
         .await
         .map_err(|e| {
             error!("Failed to get client {}: {}", client_id, e);
-            (
+            ErrorResponse::reply(
                 StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: StatusCode::NOT_FOUND.as_u16(),
-                    error: format!("Client not found: {}", client_id),
-                    details: None,
-                }),
+                format!("Client not found: {}", client_id),
             )
         })?
         .ok_or_else(|| {
-            (
+            ErrorResponse::reply(
                 StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: StatusCode::NOT_FOUND.as_u16(),
-                    error: format!("Client not found: {}", client_id),
-                    details: None,
-                }),
+                format!("Client not found: {}", client_id),
             )
         })?;
 
@@ -989,201 +770,39 @@ async fn load_control_client(
     })
 }
 
+/// Power operation requested through the client control endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerAction {
+    Shutdown,
+    Reboot,
+}
+
+impl PowerAction {
+    /// Identifier stored in scheduled operations and audit records.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Reboot => "reboot",
+        }
+    }
+
+    /// Capitalized name used at the start of log and response messages.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Shutdown => "Shutdown",
+            Self::Reboot => "Reboot",
+        }
+    }
+}
+
 /// Handle shutdown request for a client
 pub async fn shutdown_client(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(client_id): Path<String>,
-    Json(request): Json<ShutdownRequest>,
+    Json(request): Json<PowerRequest>,
 ) -> Result<Json<ControlOperationResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let force = request.force.unwrap_or(false);
-    let delay_minutes = request.delay_minutes;
-
-    info!(
-        "Shutdown request for client {} (force={}, delay={:?})",
-        client_id, force, delay_minutes
-    );
-
-    let client = load_control_client(&state, &client_id).await?;
-
-    let ip = &client.ip;
-    if ip.is_empty() {
-        let error_msg = format!("IP address not found for '{}'", client.name);
-        error!("{}", error_msg);
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: error_msg,
-                details: None,
-            }),
-        ));
-    }
-
-    let master_os = resolve_master_os(&state.db_pool, &client.master)
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error,
-                    details: None,
-                }),
-            )
-        })?;
-
-    validate_power_password(request.ssh_password.as_deref(), &master_os, delay_minutes)?;
-    let credentials = resolve_power_credentials(
-        &state.db_pool,
-        &claims,
-        &client,
-        &master_os,
-        delay_minutes,
-        request.ssh_username.as_deref(),
-        request.ssh_password,
-    )
-    .await?;
-
-    if let Some(delay_minutes) = delay_minutes {
-        if delay_minutes > 0 {
-            let operation_id = uuid::Uuid::new_v4().to_string();
-            let now = Utc::now();
-            let scheduled_time = now + chrono::Duration::minutes(i64::from(delay_minutes));
-            let op_mode = if force { "force" } else { "graceful" };
-
-            scheduled_operation::insert(
-                &state.db_pool,
-                scheduled_operation::NewScheduledOperation {
-                    id: &operation_id,
-                    client_id: &client.id,
-                    operation_type: "shutdown",
-                    mode: op_mode,
-                    scheduled_time: &scheduled_time.to_rfc3339(),
-                    created_at: &now.to_rfc3339(),
-                },
-            )
-            .await
-            .map_err(|e| {
-                error!(
-                    "Failed to schedule shutdown operation for {}: {}",
-                    client.name, e
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: "Failed to schedule shutdown operation".to_string(),
-                        details: Some(e.to_string()),
-                    }),
-                )
-            })?;
-
-            let pool = state.db_pool.clone();
-            let op = ScheduledPowerOp {
-                operation_id: operation_id.clone(),
-                client_id: client.id.clone(),
-                client_name: client.name.clone(),
-                client_ip: client.ip.clone(),
-                operation_type: "shutdown".to_string(),
-                master_os: master_os.clone(),
-                force,
-                ssh_username: credentials.username.clone(),
-            };
-            let delay_secs = u64::from(delay_minutes) * 60;
-            tokio::spawn(async move {
-                run_scheduled_power_op(pool, op, delay_secs).await;
-            });
-
-            let message = format!(
-                "Shutdown for {} ({}) scheduled for {}",
-                client.name,
-                client.ip,
-                scheduled_time.format("%Y-%m-%d %H:%M:%S")
-            );
-            info!("{}", message);
-            return Ok(Json(ControlOperationResponse {
-                success: true,
-                message,
-                operation_id: Some(operation_id),
-                timestamp: now.to_rfc3339(),
-            }));
-        }
-    }
-
-    let (success, message) =
-        match run_immediate_power("shutdown", ip, &master_os, force, credentials).await {
-            Ok((true, _)) => {
-                let msg = format!("Shutdown command sent to {} ({})", client.name, ip);
-                info!("{}", msg);
-                (true, msg)
-            }
-            Ok((false, stderr)) => {
-                let msg = format!(
-                    "Failed to shutdown {} client ({}): {}",
-                    if master_os.contains("linux") {
-                        "Linux"
-                    } else {
-                        "Windows"
-                    },
-                    ip,
-                    stderr
-                );
-                error!("{}", msg);
-                (false, msg)
-            }
-            Err(e) => {
-                error!("Failed to execute SSH: {}", e);
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to execute SSH: {}", e),
-                        details: None,
-                    }),
-                ));
-            }
-        };
-
-    // Log the operation
-    let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));
-    let operation = ControlOperation {
-        client_id: client.id.clone(),
-        client_name: client.name.clone(),
-        client_ip: client.ip.clone(),
-        os_type: master_os.clone(),
-        operation_type: "shutdown".to_string(),
-        operation_mode: if force { "force" } else { "graceful" }.to_string(),
-        delay_minutes,
-        timestamp: Utc::now(),
-        administrator: "system".to_string(),
-        result: if success {
-            OperationResult::Success
-        } else {
-            OperationResult::Failed(message.clone())
-        },
-    };
-
-    if let Err(e) = audit_logger.log_operation(&operation).await {
-        error!("Failed to log shutdown operation: {}", e);
-    }
-
-    if !success {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                status: 502,
-                error: message,
-                details: None,
-            }),
-        ));
-    }
-    Ok(Json(ControlOperationResponse {
-        success,
-        message,
-        operation_id: None,
-        timestamp: chrono::Utc::now().to_rfc3339(),
-    }))
+    run_power_request(state, claims, client_id, request, PowerAction::Shutdown).await
 }
 
 /// Handle reboot request for a client
@@ -1191,14 +810,28 @@ pub async fn reboot_client(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(client_id): Path<String>,
-    Json(request): Json<RebootRequest>,
+    Json(request): Json<PowerRequest>,
+) -> Result<Json<ControlOperationResponse>, (StatusCode, Json<ErrorResponse>)> {
+    run_power_request(state, claims, client_id, request, PowerAction::Reboot).await
+}
+
+/// Run or schedule a power action for a client and audit immediate attempts.
+async fn run_power_request(
+    state: AppState,
+    claims: Claims,
+    client_id: String,
+    request: PowerRequest,
+    action: PowerAction,
 ) -> Result<Json<ControlOperationResponse>, (StatusCode, Json<ErrorResponse>)> {
     let force = request.force.unwrap_or(false);
     let delay_minutes = request.delay_minutes;
 
     info!(
-        "Reboot request for client {} (force={}, delay={:?})",
-        client_id, force, delay_minutes
+        "{} request for client {} (force={}, delay={:?})",
+        action.label(),
+        client_id,
+        force,
+        delay_minutes
     );
 
     let client = load_control_client(&state, &client_id).await?;
@@ -1207,28 +840,15 @@ pub async fn reboot_client(
     if ip.is_empty() {
         let error_msg = format!("IP address not found for '{}'", client.name);
         error!("{}", error_msg);
-        return Err((
+        return Err(ErrorResponse::reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: error_msg,
-                details: None,
-            }),
+            error_msg,
         ));
     }
 
     let master_os = resolve_master_os(&state.db_pool, &client.master)
         .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error,
-                    details: None,
-                }),
-            )
-        })?;
+        .map_err(|error| ErrorResponse::reply(StatusCode::BAD_REQUEST, error))?;
 
     validate_power_password(request.ssh_password.as_deref(), &master_os, delay_minutes)?;
     let credentials = resolve_power_credentials(
@@ -1254,7 +874,7 @@ pub async fn reboot_client(
                 scheduled_operation::NewScheduledOperation {
                     id: &operation_id,
                     client_id: &client.id,
-                    operation_type: "reboot",
+                    operation_type: action.as_str(),
                     mode: op_mode,
                     scheduled_time: &scheduled_time.to_rfc3339(),
                     created_at: &now.to_rfc3339(),
@@ -1263,16 +883,15 @@ pub async fn reboot_client(
             .await
             .map_err(|e| {
                 error!(
-                    "Failed to schedule reboot operation for {}: {}",
-                    client.name, e
+                    "Failed to schedule {} operation for {}: {}",
+                    action.as_str(),
+                    client.name,
+                    e
                 );
-                (
+                ErrorResponse::reply_with_details(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: "Failed to schedule reboot operation".to_string(),
-                        details: Some(e.to_string()),
-                    }),
+                    format!("Failed to schedule {} operation", action.as_str()),
+                    e.to_string(),
                 )
             })?;
 
@@ -1282,10 +901,11 @@ pub async fn reboot_client(
                 client_id: client.id.clone(),
                 client_name: client.name.clone(),
                 client_ip: client.ip.clone(),
-                operation_type: "reboot".to_string(),
+                operation_type: action.as_str().to_string(),
                 master_os: master_os.clone(),
                 force,
                 ssh_username: credentials.username.clone(),
+                administrator: claims.username.clone(),
             };
             let delay_secs = u64::from(delay_minutes) * 60;
             tokio::spawn(async move {
@@ -1293,7 +913,8 @@ pub async fn reboot_client(
             });
 
             let message = format!(
-                "Reboot for {} ({}) scheduled for {}",
+                "{} for {} ({}) scheduled for {}",
+                action.label(),
                 client.name,
                 client.ip,
                 scheduled_time.format("%Y-%m-%d %H:%M:%S")
@@ -1309,15 +930,21 @@ pub async fn reboot_client(
     }
 
     let (success, message) =
-        match run_immediate_power("reboot", ip, &master_os, force, credentials).await {
+        match run_immediate_power(action.as_str(), ip, &master_os, force, credentials).await {
             Ok((true, _)) => {
-                let msg = format!("Reboot command sent to {} ({})", client.name, ip);
+                let msg = format!(
+                    "{} command sent to {} ({})",
+                    action.label(),
+                    client.name,
+                    ip
+                );
                 info!("{}", msg);
                 (true, msg)
             }
             Ok((false, stderr)) => {
                 let msg = format!(
-                    "Failed to reboot {} client ({}): {}",
+                    "Failed to {} {} client ({}): {}",
+                    action.as_str(),
                     if master_os.contains("linux") {
                         "Linux"
                     } else {
@@ -1331,13 +958,9 @@ pub async fn reboot_client(
             }
             Err(e) => {
                 error!("Failed to execute SSH: {}", e);
-                return Err((
+                return Err(ErrorResponse::reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to execute SSH: {}", e),
-                        details: None,
-                    }),
+                    format!("Failed to execute SSH: {}", e),
                 ));
             }
         };
@@ -1349,11 +972,11 @@ pub async fn reboot_client(
         client_name: client.name.clone(),
         client_ip: client.ip.clone(),
         os_type: master_os.clone(),
-        operation_type: "reboot".to_string(),
+        operation_type: action.as_str().to_string(),
         operation_mode: if force { "force" } else { "graceful" }.to_string(),
         delay_minutes,
         timestamp: Utc::now(),
-        administrator: "system".to_string(),
+        administrator: claims.username.clone(),
         result: if success {
             OperationResult::Success
         } else {
@@ -1362,18 +985,11 @@ pub async fn reboot_client(
     };
 
     if let Err(e) = audit_logger.log_operation(&operation).await {
-        error!("Failed to log reboot operation: {}", e);
+        error!("Failed to log {} operation: {}", action.as_str(), e);
     }
 
     if !success {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                status: 502,
-                error: message,
-                details: None,
-            }),
-        ));
+        return Err(ErrorResponse::reply(StatusCode::BAD_GATEWAY, message));
     }
     Ok(Json(ControlOperationResponse {
         success,
@@ -1383,527 +999,10 @@ pub async fn reboot_client(
     }))
 }
 
-fn rdp_arguments(ip: &str, port: u16, username: &str, os: &str) -> Vec<String> {
-    let endpoint = if ip.contains(':') {
-        format!("[{ip}]:{port}")
-    } else {
-        format!("{ip}:{port}")
-    };
-    let mut args = vec![
-        format!("/v:{endpoint}"),
-        format!("/u:{username}"),
-        "/d:".into(),
-        "/from-stdin:force".into(),
-        "/cert:tofu".into(),
-        "/w:1920".into(),
-        "/h:1080".into(),
-        "/dynamic-resolution".into(),
-        "/network:lan".into(),
-        "/timeout:20000".into(),
-    ];
-    if os == "windows" {
-        args.push("/sec:nla".into());
-    }
-    args
-}
-
-fn configure_rdp_process(cmd: &mut RdpCommand) {
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-}
-
-fn build_rdp_command(program: &str, ip: &str, port: u16, username: &str, os: &str) -> RdpCommand {
-    let mut cmd = RdpCommand::new(program);
-    cmd.args(rdp_arguments(ip, port, username, os));
-    configure_rdp_process(&mut cmd);
-    cmd
-}
-
-/// Detect failures that stop the viewer before it can open a window.
-async fn check_rdp_startup(process: &mut Child) -> Result<(), String> {
-    match tokio::time::timeout(std::time::Duration::from_secs(1), process.wait()).await {
-        Ok(Ok(status)) => Err(format!("FreeRDP exited during startup ({status})")),
-        Ok(Err(error)) => Err(format!("Could not check FreeRDP startup: {error}")),
-        Err(_) => Ok(()),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RdpDisplay {
-    Wayland {
-        runtime_dir: PathBuf,
-        display: String,
-        x11_display: Option<String>,
-        x11_authority: Option<PathBuf>,
-    },
-    X11 {
-        display: String,
-        x11_authority: Option<PathBuf>,
-    },
-}
-
-impl RdpDisplay {
-    fn label(&self) -> &'static str {
-        match self {
-            RdpDisplay::Wayland { .. } => "Wayland",
-            RdpDisplay::X11 { .. } => "X11",
-        }
-    }
-
-    fn programs(&self) -> &'static [&'static str] {
-        match self {
-            RdpDisplay::Wayland {
-                x11_display: Some(_),
-                ..
-            } => &["wlfreerdp3", "wlfreerdp", "xfreerdp3", "xfreerdp"],
-            RdpDisplay::Wayland { .. } => &["wlfreerdp3", "wlfreerdp"],
-            RdpDisplay::X11 { .. } => &["xfreerdp3", "xfreerdp"],
-        }
-    }
-
-    fn environment(&self) -> Vec<(&'static str, String)> {
-        match self {
-            RdpDisplay::Wayland {
-                runtime_dir,
-                display,
-                x11_display,
-                x11_authority,
-            } => {
-                let mut environment = vec![
-                    (
-                        "XDG_RUNTIME_DIR",
-                        runtime_dir.to_string_lossy().into_owned(),
-                    ),
-                    ("WAYLAND_DISPLAY", display.clone()),
-                ];
-                if let Some(x11_display) = x11_display {
-                    environment.push(("DISPLAY", x11_display.clone()));
-                    if let Some(x11_authority) = x11_authority {
-                        environment
-                            .push(("XAUTHORITY", x11_authority.to_string_lossy().into_owned()));
-                    }
-                }
-                environment
-            }
-            RdpDisplay::X11 {
-                display,
-                x11_authority,
-            } => {
-                let mut environment = vec![("DISPLAY", display.clone())];
-                if let Some(x11_authority) = x11_authority {
-                    environment.push(("XAUTHORITY", x11_authority.to_string_lossy().into_owned()));
-                }
-                environment
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RdpSession {
-    user: Option<String>,
-    uid: u32,
-    display: RdpDisplay,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LogindSession {
-    id: String,
-    user: String,
-    uid: u32,
-    kind: String,
-    display: String,
-    active: bool,
-    remote: bool,
-    class: String,
-    state: String,
-}
-
-fn parse_logind_properties(output: &str) -> HashMap<String, String> {
-    output
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect()
-}
-
-fn logind_session(id: String, properties: &HashMap<String, String>) -> Option<LogindSession> {
-    Some(LogindSession {
-        id,
-        user: properties.get("Name")?.clone(),
-        uid: properties.get("User")?.parse().ok()?,
-        kind: properties.get("Type")?.clone(),
-        display: properties.get("Display").cloned().unwrap_or_default(),
-        active: properties.get("Active").is_some_and(|value| value == "yes"),
-        remote: properties.get("Remote").is_some_and(|value| value == "yes"),
-        class: properties.get("Class")?.clone(),
-        state: properties.get("State").cloned().unwrap_or_default(),
-    })
-}
-
-fn graphical_sessions(sessions: Vec<LogindSession>) -> Vec<LogindSession> {
-    let mut sessions: Vec<_> = sessions
-        .into_iter()
-        .filter(|session| {
-            session.active
-                && !session.remote
-                && session.class == "user"
-                && session.state == "active"
-                && matches!(session.kind.as_str(), "wayland" | "x11")
-        })
-        .collect();
-    sessions.sort_by_key(|session| session.kind != "wayland");
-    sessions
-}
-
-#[cfg(test)]
-fn select_graphical_session(sessions: Vec<LogindSession>) -> Option<LogindSession> {
-    graphical_sessions(sessions).into_iter().next()
-}
-
-fn effective_uid() -> Option<u32> {
-    std::fs::metadata("/proc/self")
-        .ok()
-        .map(|metadata| metadata.uid())
-}
-
-fn wayland_socket_available(display: &StdPath, runtime_dir: Option<&StdPath>) -> bool {
-    let socket = if display.is_absolute() {
-        display.to_owned()
-    } else if let Some(runtime_dir) = runtime_dir.filter(|path| path.is_absolute()) {
-        runtime_dir.join(display)
-    } else {
-        return false;
-    };
-    std::fs::metadata(socket).is_ok_and(|metadata| metadata.file_type().is_socket())
-}
-
-fn preferred_wayland_socket(runtime_dir: &StdPath, preferred: Option<&str>) -> Option<String> {
-    if let Some(preferred) = preferred {
-        if wayland_socket_available(StdPath::new(preferred), Some(runtime_dir)) {
-            return Some(preferred.to_owned());
-        }
-    }
-    let mut sockets: Vec<(SystemTime, String)> = std::fs::read_dir(runtime_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            if !name.starts_with("wayland-") || name.ends_with(".lock") {
-                return None;
-            }
-            let metadata = entry.metadata().ok()?;
-            if !metadata.file_type().is_socket() {
-                return None;
-            }
-            Some((metadata.modified().ok()?, name))
-        })
-        .collect();
-    sockets.sort_by_key(|entry| Reverse(entry.0));
-    sockets.into_iter().next().map(|(_, name)| name)
-}
-
-fn newest_xauth(runtime_dir: &StdPath) -> Option<PathBuf> {
-    let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(runtime_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            if !name.starts_with("xauth_") {
-                return None;
-            }
-            let metadata = entry.metadata().ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            Some((metadata.modified().ok()?, entry.path()))
-        })
-        .collect();
-    files.sort_by_key(|entry| Reverse(entry.0));
-    files.into_iter().next().map(|(_, path)| path)
-}
-
-fn x11_authority(runtime_dir: &StdPath, home: Option<&StdPath>) -> Option<PathBuf> {
-    if let Some(home) = home {
-        let path = home.join(".Xauthority");
-        if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0) {
-            return Some(path);
-        }
-    }
-    let gdm = runtime_dir.join("gdm").join("Xauthority");
-    if gdm.is_file() {
-        return Some(gdm);
-    }
-    newest_xauth(runtime_dir)
-}
-
-fn x11_display_from_sockets() -> Option<String> {
-    let mut sockets: Vec<(SystemTime, u32)> = std::fs::read_dir("/tmp/.X11-unix")
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let number = name.strip_prefix('X')?.parse::<u32>().ok()?;
-            let metadata = entry.metadata().ok()?;
-            if !metadata.file_type().is_socket() {
-                return None;
-            }
-            Some((metadata.modified().ok()?, number))
-        })
-        .collect();
-    sockets.sort_by_key(|entry| Reverse(entry.0));
-    sockets
-        .into_iter()
-        .next()
-        .map(|(_, number)| format!(":{number}"))
-}
-
-fn current_rdp_display() -> Option<RdpDisplay> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let wayland_display = std::env::var_os("WAYLAND_DISPLAY").map(PathBuf::from);
-    let x11_display = std::env::var("DISPLAY")
-        .ok()
-        .filter(|display| !display.is_empty());
-    let x11_authority = std::env::var_os("XAUTHORITY").map(PathBuf::from);
-
-    if let Some(wayland_display) = wayland_display.as_deref() {
-        if wayland_socket_available(wayland_display, runtime_dir.as_deref()) {
-            let runtime_dir = if wayland_display.is_absolute() {
-                wayland_display.parent()?.to_path_buf()
-            } else {
-                runtime_dir?
-            };
-            let display = wayland_display.file_name()?.to_string_lossy().into_owned();
-            return Some(RdpDisplay::Wayland {
-                runtime_dir,
-                display,
-                x11_display,
-                x11_authority,
-            });
-        }
-    }
-
-    x11_display.map(|display| RdpDisplay::X11 {
-        display,
-        x11_authority,
-    })
-}
-
-async fn logind_graphical_sessions() -> Vec<LogindSession> {
-    let output = match RdpCommand::new("loginctl")
-        .args(["list-sessions", "--no-legend"])
-        .output()
-        .await
-    {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-    let ids: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
-        .collect();
-    let mut sessions = Vec::new();
-    for id in ids {
-        let output = match RdpCommand::new("loginctl")
-            .args(["show-session", &id])
-            .output()
-            .await
-        {
-            Ok(output) if output.status.success() => output,
-            _ => continue,
-        };
-        let properties = parse_logind_properties(&String::from_utf8_lossy(&output.stdout));
-        if let Some(session) = logind_session(id, &properties) {
-            sessions.push(session);
-        }
-    }
-    sessions
-}
-
-async fn detected_rdp_session() -> Option<RdpSession> {
-    if let Some(display) = current_rdp_display() {
-        return Some(RdpSession {
-            user: None,
-            uid: effective_uid().unwrap_or(0),
-            display,
-        });
-    }
-
-    for session in graphical_sessions(logind_graphical_sessions().await) {
-        let runtime_dir = PathBuf::from(format!("/run/user/{}", session.uid));
-        let home = user_home(session.uid);
-        let x11_authority = x11_authority(&runtime_dir, home.as_deref());
-        let display = match session.kind.as_str() {
-            "wayland" => {
-                let Some(display) = preferred_wayland_socket(
-                    &runtime_dir,
-                    std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
-                ) else {
-                    continue;
-                };
-                RdpDisplay::Wayland {
-                    runtime_dir,
-                    display,
-                    x11_display: x11_display_from_sockets(),
-                    x11_authority,
-                }
-            }
-            "x11" => {
-                let display = if session.display.is_empty() {
-                    let Some(display) = x11_display_from_sockets() else {
-                        continue;
-                    };
-                    display
-                } else {
-                    session.display.clone()
-                };
-                RdpDisplay::X11 {
-                    display,
-                    x11_authority,
-                }
-            }
-            _ => continue,
-        };
-        info!(
-            session = %session.id,
-            kind = %session.kind,
-            user = %session.user,
-            "Using desktop session for FreeRDP"
-        );
-        return Some(RdpSession {
-            user: Some(session.user),
-            uid: session.uid,
-            display,
-        });
-    }
-    None
-}
-
-fn user_home(uid: u32) -> Option<PathBuf> {
-    std::fs::read_to_string("/etc/passwd")
-        .ok()?
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split(':');
-            let _name = fields.next()?;
-            let _password = fields.next()?;
-            let id = fields.next()?.parse::<u32>().ok()?;
-            let _gid = fields.next()?;
-            let _gecos = fields.next()?;
-            let home = fields.next()?;
-            (id == uid).then(|| PathBuf::from(home))
-        })
-}
-
-fn program_available(program: &str) -> bool {
-    let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).collect())
-        .unwrap_or_default();
-    directories
-        .extend(["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
-    directories
-        .iter()
-        .any(|directory| directory.join(program).is_file())
-}
-
-fn build_rdp_session_command(
-    program: &str,
-    session: &RdpSession,
-    ip: &str,
-    port: u16,
-    username: &str,
-    os: &str,
-) -> RdpCommand {
-    let run_as_user = match (session.user.as_deref(), effective_uid()) {
-        (Some(user), Some(0)) if session.uid != 0 => Some(user),
-        _ => None,
-    };
-    let cmd = if let Some(user) = run_as_user {
-        let mut cmd = RdpCommand::new("runuser");
-        cmd.arg("-u").arg(user).arg("--").arg("env");
-        if let Some(home) = user_home(session.uid) {
-            cmd.arg(format!("HOME={}", home.to_string_lossy()));
-            cmd.arg(format!(
-                "XDG_CONFIG_HOME={}",
-                home.join(".config").to_string_lossy()
-            ));
-        }
-        for (key, value) in session.display.environment() {
-            cmd.arg(format!("{key}={value}"));
-        }
-        cmd.arg(program);
-        cmd.args(rdp_arguments(ip, port, username, os));
-        configure_rdp_process(&mut cmd);
-        cmd
-    } else {
-        let mut cmd = build_rdp_command(program, ip, port, username, os);
-        for (key, value) in session.display.environment() {
-            cmd.env(key, value);
-        }
-        cmd
-    };
-    cmd
-}
-
-async fn launch_rdp_viewer(
-    ip: &str,
-    port: u16,
-    username: &str,
-    password: &str,
-    os: &str,
-) -> Result<String, String> {
-    let session = detected_rdp_session().await.ok_or_else(|| {
-        "Diskless Manager could not find an active Wayland or X11 desktop session on the server. Log in to the server desktop and try again.".to_string()
-    })?;
-    if session.user.is_some() && !program_available("runuser") {
-        return Err(
-            "The Diskless Manager service needs runuser to open FreeRDP in the desktop session."
-                .into(),
-        );
-    }
-    let programs = session.display.programs();
-    for &program in programs {
-        if !program_available(program) {
-            continue;
-        }
-        let mut process =
-            match build_rdp_session_command(program, &session, ip, port, username, os).spawn() {
-                Ok(process) => process,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("Could not start FreeRDP: {error}")),
-            };
-        let mut stdin = process
-            .stdin
-            .take()
-            .ok_or("FreeRDP password pipe unavailable")?;
-        stdin
-            .write_all(format!("{password}\n").as_bytes())
-            .await
-            .map_err(|_| "FreeRDP closed the password pipe during startup")?;
-        drop(stdin);
-
-        check_rdp_startup(&mut process).await?;
-        tokio::spawn(async move {
-            match process.wait().await {
-                Ok(status) if !status.success() => error!(%status, "FreeRDP viewer exited"),
-                Err(error) => error!(%error, "Failed to wait for FreeRDP viewer"),
-                _ => {}
-            }
-        });
-        return Ok(format!("{program} on {}", session.display.label()));
-    }
-    Err(format!(
-        "No FreeRDP viewer for the server's {} session is installed. Tried {}.",
-        session.display.label(),
-        programs.join(", ")
-    ))
-}
-
 /// Start the FreeRDP viewer on the Diskless Manager server's desktop.
 pub async fn remote_desktop_client(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(client_id): Path<String>,
     Json(request): Json<RemoteDesktopRequest>,
 ) -> Result<Json<RemoteDesktopResponse>, (StatusCode, Json<ErrorResponse>)> {
@@ -1915,28 +1014,15 @@ pub async fn remote_desktop_client(
     if ip.is_empty() {
         let error_msg = format!("IP address not found for '{}'", client.name);
         error!("{}", error_msg);
-        return Err((
+        return Err(ErrorResponse::reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: error_msg,
-                details: None,
-            }),
+            error_msg,
         ));
     }
 
     let master_os = resolve_master_os(&state.db_pool, &client.master)
         .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error,
-                    details: None,
-                }),
-            )
-        })?;
+        .map_err(|error| ErrorResponse::reply(StatusCode::BAD_REQUEST, error))?;
     let username = request.username.unwrap_or_else(|| {
         if master_os == "linux" {
             "diskless".into()
@@ -1954,19 +1040,16 @@ pub async fn remote_desktop_client(
         || password.contains(['\r', '\n', '\0'])
         || port == 0
     {
-        return Err((
+        return Err(ErrorResponse::reply(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error:
-                    "Enter an RDP username and password (password must not contain line breaks)."
-                        .into(),
-                details: None,
-            }),
+            "Enter an RDP username and password (password must not contain line breaks).",
         ));
     }
     let protocol_used = "RDP".to_string();
-    let result = launch_rdp_viewer(&ip, port, &username, &password, &master_os).await;
+    let result = crate::infrastructure::remote_desktop::launch_rdp_viewer(
+        &ip, port, &username, &password, &master_os,
+    )
+    .await;
     let success = result.is_ok();
     let message = match result {
         Ok(program) => format!(
@@ -1987,7 +1070,7 @@ pub async fn remote_desktop_client(
         operation_mode: "interactive".to_string(),
         delay_minutes: None,
         timestamp: Utc::now(),
-        administrator: "system".to_string(),
+        administrator: claims.username.clone(),
         result: if success {
             OperationResult::Success
         } else {
@@ -2000,14 +1083,7 @@ pub async fn remote_desktop_client(
     }
 
     if !success {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                status: 502,
-                error: message,
-                details: None,
-            }),
-        ));
+        return Err(ErrorResponse::reply(StatusCode::BAD_GATEWAY, message));
     }
     Ok(Json(RemoteDesktopResponse {
         success,
@@ -2030,74 +1106,43 @@ pub async fn cancel_operation(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let existing = scheduled_operation::result_for_cancellation(&state.db_pool, &operation_id)
-        .await
-        .map_err(|e| {
-            error!(
-                "Failed to query scheduled operation {}: {}",
-                operation_id, e
-            );
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to query scheduled operation".to_string(),
-                    details: Some(e.to_string()),
-                }),
-            )
-        })?;
-
-    let Some((current_result,)) = existing else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                status: StatusCode::NOT_FOUND.as_u16(),
-                error: format!("Scheduled operation {} not found", operation_id),
-                details: None,
-            }),
-        ));
-    };
-
-    if current_result
-        .as_deref()
-        .is_some_and(|result| result != "pending")
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: StatusCode::CONFLICT.as_u16(),
-
-                error: format!(
-                    "Scheduled operation {} is already finalized and cannot be cancelled",
-                    operation_id
-                ),
-                details: None,
-            }),
-        ));
-    }
-
     let now = Utc::now().to_rfc3339();
     let result_value = reason
         .as_ref()
         .map(|r| format!("cancelled: {}", r))
         .unwrap_or_else(|| "cancelled".to_string());
 
-    scheduled_operation::cancel(&state.db_pool, &operation_id, &result_value, &now)
+    let outcome = scheduled_operation::cancel(&state.db_pool, &operation_id, &result_value, &now)
         .await
         .map_err(|e| {
             error!(
                 "Failed to cancel scheduled operation {} in database: {}",
                 operation_id, e
             );
-            (
+            ErrorResponse::reply_with_details(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to cancel scheduled operation".to_string(),
-                    details: Some(e.to_string()),
-                }),
+                "Failed to cancel scheduled operation",
+                e.to_string(),
             )
         })?;
+    match outcome {
+        scheduled_operation::Cancellation::Cancelled => {}
+        scheduled_operation::Cancellation::NotFound => {
+            return Err(ErrorResponse::reply(
+                StatusCode::NOT_FOUND,
+                format!("Scheduled operation {} not found", operation_id),
+            ));
+        }
+        scheduled_operation::Cancellation::Finalized => {
+            return Err(ErrorResponse::reply(
+                StatusCode::CONFLICT,
+                format!(
+                    "Scheduled operation {} has already started or finished and cannot be cancelled",
+                    operation_id
+                ),
+            ));
+        }
+    }
 
     Ok(Json(ControlOperationResponse {
         success: true,
@@ -2126,25 +1171,19 @@ pub async fn get_audit_logs(
     let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));
     let logs = audit_logger.query_logs(&filter).await.map_err(|e| {
         error!("Failed to query audit logs: {}", e);
-        (
+        ErrorResponse::reply_with_details(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to query audit logs".to_string(),
-                details: Some(e.to_string()),
-            }),
+            "Failed to query audit logs",
+            e.to_string(),
         )
     })?;
 
     let total = audit_logger.count_logs(&filter).await.map_err(|e| {
         error!("Failed to count audit logs: {}", e);
-        (
+        ErrorResponse::reply_with_details(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to count audit logs".to_string(),
-                details: Some(e.to_string()),
-            }),
+            "Failed to count audit logs",
+            e.to_string(),
         )
     })?;
 
@@ -2173,13 +1212,10 @@ pub async fn get_audit_events(
     let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));
     let events = audit_logger.query_events(&filter).await.map_err(|e| {
         error!("Failed to query audit events: {}", e);
-        (
+        ErrorResponse::reply_with_details(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to query audit events".to_string(),
-                details: Some(e.to_string()),
-            }),
+            "Failed to query audit events",
+            e.to_string(),
         )
     })?;
 
@@ -2200,13 +1236,10 @@ pub async fn get_scheduled_operations(
         .await
         .map_err(|e| {
             error!("Failed to query scheduled operations: {}", e);
-            (
+            ErrorResponse::reply_with_details(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to query scheduled operations".to_string(),
-                    details: Some(e.to_string()),
-                }),
+                "Failed to query scheduled operations",
+                e.to_string(),
             )
         })?;
 
@@ -2254,4 +1287,109 @@ pub async fn get_scheduled_operations(
     operations = operations.into_iter().skip(offset).take(limit).collect();
 
     Ok(Json(ScheduledOperationsResponse { operations, total }))
+}
+
+#[cfg(test)]
+mod power_request_tests {
+    use super::*;
+
+    async fn state_with_linux_client() -> AppState {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('client-1', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/linux', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        AppState::for_tests(pool)
+    }
+
+    fn admin() -> Claims {
+        Claims {
+            sub: "admin".into(),
+            username: "admin".into(),
+            role: "admin".into(),
+            exp: i64::MAX,
+            iat: 0,
+            session_version: 0,
+        }
+    }
+
+    fn delayed(force: bool, with_password: bool) -> PowerRequest {
+        PowerRequest {
+            force: Some(force),
+            // Long enough that the detached job never runs during the test.
+            delay_minutes: Some(600),
+            ssh_username: None,
+            ssh_password: with_password.then(|| uuid::Uuid::new_v4().to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_shutdown_and_reboot_record_their_own_operation() {
+        let state = state_with_linux_client().await;
+        let shutdown = shutdown_client(
+            State(state.clone()),
+            Extension(admin()),
+            Path("client-1".into()),
+            Json(delayed(true, false)),
+        )
+        .await
+        .unwrap()
+        .0;
+        let reboot = reboot_client(
+            State(state.clone()),
+            Extension(admin()),
+            Path("client-1".into()),
+            Json(delayed(false, false)),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert!(shutdown
+            .message
+            .starts_with("Shutdown for PC001 (192.0.2.10)"));
+        assert!(reboot.message.starts_with("Reboot for PC001 (192.0.2.10)"));
+        for (response, operation, mode) in [
+            (&shutdown, "shutdown", "force"),
+            (&reboot, "reboot", "graceful"),
+        ] {
+            let stored: (String, String, String) = sqlx::query_as(
+                "SELECT client_id, operation_type, operation_mode FROM scheduled_operations WHERE id = ?",
+            )
+            .bind(response.operation_id.as_deref().unwrap())
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, ("client-1".into(), operation.into(), mode.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn both_actions_reject_passwords_for_delayed_operations() {
+        let state = state_with_linux_client().await;
+        let shutdown = shutdown_client(
+            State(state.clone()),
+            Extension(admin()),
+            Path("client-1".into()),
+            Json(delayed(false, true)),
+        )
+        .await;
+        let reboot = reboot_client(
+            State(state.clone()),
+            Extension(admin()),
+            Path("client-1".into()),
+            Json(delayed(false, true)),
+        )
+        .await;
+
+        for result in [shutdown, reboot] {
+            let (status, _) = result.err().unwrap();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let scheduled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_operations")
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(scheduled, 0);
+    }
 }

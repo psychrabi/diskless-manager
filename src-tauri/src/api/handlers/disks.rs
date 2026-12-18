@@ -7,7 +7,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::error::api_error;
+use crate::api::error::{api_error, internal_status};
 use crate::state::AppState;
 use crate::types::disk::DatasetOperationResponse;
 
@@ -51,17 +51,17 @@ async fn persist_pool_name(pool: &sqlx::SqlitePool, name: &str) -> Result<(), St
     configuration::upsert_configuration(
         pool,
         "zpool_name",
-        &serde_json::to_string(name).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        &serde_json::to_string(name).map_err(internal_status("Failed to encode the pool name"))?,
     )
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(internal_status("Failed to persist the pool name"))?;
     Ok(())
 }
 
 pub async fn list_disks(State(_state): State<AppState>) -> Result<Json<Vec<String>>, StatusCode> {
     match crate::disks::list_block_devices() {
         Ok(devices) => Ok(Json(devices)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(error) => Err(internal_status("Failed to list block devices")(error)),
     }
 }
 
@@ -86,7 +86,9 @@ pub async fn rename_disk(
         .images
         .super_reserves_dataset(&name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(internal_status(
+            "Failed to check Super reservations for the dataset",
+        ))?
     {
         return Err(StatusCode::CONFLICT);
     }
@@ -96,7 +98,7 @@ pub async fn rename_disk(
         crate::disks::rename_zfs_dataset(&request.old_name, &request.new_name)
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(internal_status("Dataset rename task failed"))?;
     match result {
         Ok(message) => Ok(Json(DatasetOperationResponse::success(
             &message,
@@ -269,11 +271,7 @@ mod setup_tests {
 
     #[tokio::test]
     async fn created_pool_selection_is_persisted_for_setup_and_storage() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query("CREATE TABLE app_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             .execute(&pool)
             .await

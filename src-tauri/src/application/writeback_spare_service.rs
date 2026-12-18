@@ -1048,12 +1048,7 @@ mod tests {
     use chrono::Utc;
 
     async fn pool() -> sqlx::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id, name, mac, ip, master, snapshot, writeback, block_device, block_store, target_iqn, keep_writeback, use_game_disk, enabled, created_at, updated_at) VALUES ('client', 'pc001', '00:11:22:33:44:55', '192.0.2.10', 'pool/master', 'pool/master@ready', 'pool/clients/pc001', '/dev/zvol/pool/clients/pc001', 'block_pc001', 'iqn.test:pc001', 0, 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
             .execute(&pool)
             .await
@@ -1330,7 +1325,6 @@ mod tests {
     use crate::application::ApplicationServices;
     use crate::infrastructure::image::ImageBackendInfo;
     use crate::infrastructure::iscsi::{IscsiLunState, IscsiProvisioner, IscsiTargetSpec};
-    use crate::state::ClientMutationLocks;
     use anyhow::bail;
     use sqlx::SqlitePool;
     use std::path::Path;
@@ -1532,15 +1526,9 @@ mod tests {
         let mut settings = crate::core::config::Settings::default();
         settings.storage.spare_prewarm.enabled = enabled;
         let state = AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: ClientMutationLocks::default(),
             settings: Arc::new(tokio::sync::RwLock::new(settings)),
-            db_pool: pool,
-            config_path: std::path::PathBuf::new(),
-            client_ips: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
             application,
+            ..AppState::for_tests(pool)
         };
         (state, disks, iscsi)
     }

@@ -129,11 +129,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_and_managed_servicing_share_the_selected_iscsi_provisioner() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         let services = ApplicationServices::with_iscsi_backend(
             pool,
             IscsiBackend::Targetcli,

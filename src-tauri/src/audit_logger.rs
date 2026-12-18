@@ -431,12 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_events_are_recorded_and_filtered_without_request_bodies() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         let logger = AuditLogger::new(Arc::new(pool));
 
         logger
@@ -494,12 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn operation_logs_are_paginated_by_default_and_counted_independently() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         let logger = AuditLogger::new(Arc::new(pool));
         sqlx::query(
             "INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('client', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'diskless/linux', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",

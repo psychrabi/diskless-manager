@@ -7,6 +7,7 @@ use axum::{
 };
 use serde_json::Value;
 
+use crate::api::error::internal_status;
 use crate::services::{write_with_sudo_tee, ServiceManager};
 use crate::state::AppState;
 
@@ -125,7 +126,7 @@ pub async fn get_service_status(
     let status = service_manager
         .status(&name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status("Failed to read service status"))?;
 
     // Convert the new service status to the format expected by the frontend
     let converted_status = crate::core::service::ServiceStatus {
@@ -259,7 +260,7 @@ pub async fn start_all_services(State(state): State<AppState>) -> Result<Json<St
     service_manager
         .start_all()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status("Failed to start services"))?;
     Ok(Json("All services started successfully".to_string()))
 }
 
@@ -269,7 +270,7 @@ pub async fn stop_all_services(State(state): State<AppState>) -> Result<Json<Str
     service_manager
         .stop_all()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status("Failed to stop services"))?;
     Ok(Json("All services stopped successfully".to_string()))
 }
 
@@ -282,7 +283,7 @@ pub async fn restart_all_services(
     service_manager
         .restart_all()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status("Failed to restart services"))?;
     Ok(Json("All services restarted successfully".to_string()))
 }
 
@@ -307,7 +308,11 @@ pub async fn get_service_config(
                 // File doesn't exist yet, return empty content
                 return Ok(Json(json!({ "text": "", "path": path })));
             }
-            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            Err(error) => {
+                return Err(internal_status("Failed to read service configuration")(
+                    error,
+                ))
+            }
         }
     }
 
@@ -419,7 +424,9 @@ pub async fn configure_service(
             &receipt.to_string(),
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status(
+            "Failed to record the service setup receipt",
+        ))?;
     }
 
     Ok(Json(format!("Service {} configured successfully", name)))

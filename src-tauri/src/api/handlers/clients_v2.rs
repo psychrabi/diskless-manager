@@ -1,24 +1,14 @@
+use crate::api::error::{api_error, ApiResult};
 use crate::persistence::repositories::client;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{domain::ClientId, state::AppState};
-
-#[derive(Debug, Serialize)]
-pub struct ClientApiError {
-    pub error: String,
-}
-
-impl IntoResponse for ClientApiError {
-    fn into_response(self) -> axum::response::Response {
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(self)).into_response()
-    }
-}
 
 #[derive(Debug, Deserialize)]
 pub struct BootHistoryQuery {
@@ -87,14 +77,16 @@ async fn with_legacy_super_state(
 /// legacy mutation path until their infrastructure adapters are migrated.
 pub async fn list_clients(
     State(state): State<AppState>,
-) -> Result<Json<Vec<serde_json::Value>>, ClientApiError> {
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
     match state.application.clients.list().await {
         Ok(clients) => {
             let mut states = legacy_super_states(&state, None).await.map_err(|error| {
                 tracing::error!(%error, "failed to classify legacy Super clients");
-                ClientApiError {
-                    error: "Failed to load clients".into(),
-                }
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to load clients",
+                    Value::Null,
+                )
             })?;
             let mut result = Vec::with_capacity(clients.len());
             for client in clients {
@@ -106,8 +98,12 @@ pub async fn list_clients(
                         legacy_super_state,
                         legacy_super_snapshot,
                     })
-                    .map_err(|error| ClientApiError {
-                        error: format!("Failed to serialize clients: {error}"),
+                    .map_err(|error| {
+                        api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed to serialize clients: {error}"),
+                            Value::Null,
+                        )
                     })?,
                 );
             }
@@ -122,15 +118,21 @@ pub async fn list_clients(
                 .await
                 .map_err(|error| {
                     tracing::error!(error = %error, "failed to read raw client rows");
-                    ClientApiError {
-                        error: "Failed to load clients".to_string(),
-                    }
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to load clients".to_string(),
+                        Value::Null,
+                    )
                 })?;
             let clients = rows
                 .into_iter()
                 .map(|row| {
-                    serde_json::from_str(&row).map_err(|error| ClientApiError {
-                        error: format!("Failed to decode client rows: {error}"),
+                    serde_json::from_str(&row).map_err(|error| {
+                        api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed to decode client rows: {error}"),
+                            Value::Null,
+                        )
                     })
                 })
                 .collect::<Result<Vec<serde_json::Value>, _>>()?;
@@ -145,32 +147,39 @@ pub async fn list_clients(
 pub async fn get_client(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<ClientWithLegacySuperState>, ClientApiError> {
-    let client_id = ClientId::from_string(id).map_err(|error| ClientApiError {
-        error: error.to_string(),
-    })?;
+) -> ApiResult<Json<ClientWithLegacySuperState>> {
+    let client_id = ClientId::from_string(id)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string(), Value::Null))?;
 
     match state
         .application
         .clients
         .get(&client_id)
         .await
-        .map_err(|error| ClientApiError {
-            error: error.to_string(),
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+                Value::Null,
+            )
         })? {
         Some(client) => with_legacy_super_state(&state, client)
             .await
             .map(Json)
             .map_err(|error| {
                 tracing::error!(%error, "failed to classify legacy Super client");
-                ClientApiError {
-                    error: "Failed to load client".into(),
-                }
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to load client",
+                    Value::Null,
+                )
             }),
 
-        None => Err(ClientApiError {
-            error: "Client not found".to_string(),
-        }),
+        None => Err(api_error(
+            StatusCode::NOT_FOUND,
+            "Client not found",
+            Value::Null,
+        )),
     }
 }
 
@@ -182,7 +191,7 @@ pub async fn get_client_boot_history(
     State(state): State<AppState>,
     Path(client_id): Path<String>,
     Query(params): Query<BootHistoryQuery>,
-) -> Result<Json<Vec<crate::domain::BootLogEntry>>, ClientApiError> {
+) -> ApiResult<Json<Vec<crate::domain::BootLogEntry>>> {
     let limit = params.limit.unwrap_or(50);
 
     state
@@ -193,9 +202,11 @@ pub async fn get_client_boot_history(
         .map(Json)
         .map_err(|error| {
             tracing::error!(client_id = %client_id, %error, "failed to load client boot history");
-            ClientApiError {
-                error: "Failed to load client boot history".to_string(),
-            }
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to load client boot history".to_string(),
+                Value::Null,
+            )
         })
 }
 
@@ -225,23 +236,28 @@ pub struct BootHandoffView {
 pub async fn get_client_boot_handoff(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Option<BootHandoffView>>, ClientApiError> {
-    let client_id = ClientId::from_string(id).map_err(|error| ClientApiError {
-        error: error.to_string(),
-    })?;
+) -> ApiResult<Json<Option<BootHandoffView>>> {
+    let client_id = ClientId::from_string(id)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string(), Value::Null))?;
     let exists = state
         .application
         .clients
         .get(&client_id)
         .await
-        .map_err(|error| ClientApiError {
-            error: error.to_string(),
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+                Value::Null,
+            )
         })?
         .is_some();
     if !exists {
-        return Err(ClientApiError {
-            error: "Client not found".to_string(),
-        });
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "Client not found",
+            Value::Null,
+        ));
     }
     let now = chrono::Utc::now().timestamp();
     let handoff =
@@ -249,9 +265,11 @@ pub async fn get_client_boot_handoff(
             .await
             .map_err(|error| {
                 tracing::error!(client_id = %client_id, %error, "failed to load boot handoff");
-                ClientApiError {
-                    error: "Failed to load boot handoff".to_string(),
-                }
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to load boot handoff".to_string(),
+                    Value::Null,
+                )
             })?;
     Ok(Json(handoff.map(|handoff| {
         let active = handoff.is_live_at(now);
@@ -273,17 +291,10 @@ pub async fn get_client_boot_handoff(
 mod tests {
     use super::*;
     use crate::state::AppState;
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     #[tokio::test]
     async fn client_response_exposes_legacy_and_pending_exit_state() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients(id, name, mac, ip, master, mode, created_at, updated_at) VALUES ('legacy', 'Legacy', '00:11:22:33:44:55', '192.0.2.1', 'pool/master', 'super', '2026-10-16T00:00:00Z', '2026-10-16T00:00:00Z'), ('normal', 'Normal', '00:11:22:33:44:56', '192.0.2.2', 'pool/master', NULL, '2026-10-16T00:00:00Z', '2026-10-16T00:00:00Z')")
             .execute(&pool)
             .await
@@ -298,24 +309,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let state = crate::state::AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::core::config::Settings::default(),
-            )),
-            db_pool: pool,
-            config_path: std::path::PathBuf::new(),
-            client_ips: std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            metrics_collector: std::sync::Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: std::sync::Arc::new(crate::ssh_executor::SshExecutor::new()),
+        let state = AppState {
             application: std::sync::Arc::new(crate::application::ApplicationServices::new(
-                sqlx::sqlite::SqlitePoolOptions::new()
-                    .max_connections(1)
-                    .connect("sqlite::memory:")
-                    .await
-                    .unwrap(),
+                crate::test_support::memory_pool().await,
             )),
+            ..AppState::for_tests(pool.clone())
         };
         let response = with_legacy_super_state(&state, client).await.unwrap();
         assert_eq!(
@@ -341,30 +339,12 @@ mod tests {
 
     #[tokio::test]
     async fn list_keeps_legacy_clients_with_invalid_network_metadata_visible() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("database should migrate");
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id,name,mac,ip,master,enabled,created_at,updated_at) VALUES ('legacy','PC-legacy','unknown','invalid','pending',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
             .execute(&pool)
             .await
             .expect("legacy client should be inserted");
-        let state = AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: Arc::new(RwLock::new(crate::core::config::Settings::default())),
-            db_pool: pool.clone(),
-            config_path: std::path::PathBuf::new(),
-            client_ips: Arc::new(RwLock::new(Vec::new())),
-            metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
-            application: Arc::new(crate::application::ApplicationServices::new(pool)),
-        };
+        let state = AppState::for_tests(pool);
 
         let response = list_clients(State(state)).await;
         assert!(response.is_ok(), "legacy client should remain visible");
@@ -377,15 +357,7 @@ mod tests {
 
     #[tokio::test]
     async fn boot_handoff_view_reports_the_live_window_and_its_expiry() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("database should migrate");
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id,name,mac,ip,master,enabled,created_at,updated_at) VALUES ('client','PC001','02:00:00:00:00:01','192.0.2.10','pool/master',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
             .execute(&pool)
             .await
@@ -398,17 +370,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("handoff should be inserted");
-        let state = AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: Arc::new(RwLock::new(crate::core::config::Settings::default())),
-            db_pool: pool.clone(),
-            config_path: std::path::PathBuf::new(),
-            client_ips: Arc::new(RwLock::new(Vec::new())),
-            metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
-            application: Arc::new(crate::application::ApplicationServices::new(pool.clone())),
-        };
+        let state = AppState::for_tests(pool);
 
         let Json(view) = get_client_boot_handoff(State(state.clone()), Path("client".into()))
             .await
@@ -437,5 +399,19 @@ mod tests {
         let view = view.expect("the expired attempt should still be reported");
         assert!(!view.active);
         assert_eq!(view.expires_in_seconds, 0);
+    }
+
+    #[tokio::test]
+    async fn reading_an_unknown_client_is_not_found_rather_than_a_server_error() {
+        let state = AppState::for_tests(crate::test_support::migrated_memory_pool().await);
+
+        let client = get_client(State(state.clone()), Path("missing".into())).await;
+        let handoff = get_client_boot_handoff(State(state), Path("missing".into())).await;
+
+        for result in [client.err(), handoff.err()] {
+            let (status, axum::Json(body)) = result.expect("unknown client must fail");
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body["code"], "not_found");
+        }
     }
 }

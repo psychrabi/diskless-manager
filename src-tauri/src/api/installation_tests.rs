@@ -449,15 +449,7 @@ impl Fixture {
 
 async fn fixture() -> Fixture {
     let root = tempfile::tempdir().expect("media root");
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .expect("database");
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await
-        .expect("schema");
+    let pool = crate::test_support::migrated_memory_pool().await;
 
     let password_hash = bcrypt::hash("StrongPass1", 4).expect("hash");
     sqlx::query("INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES ('admin', 'admin', ?, 'admin', '', '')")
@@ -638,15 +630,10 @@ async fn fixture() -> Fixture {
     settings.dhcp.next_server_ip = "192.0.2.1".into();
 
     let state = AppState {
-        config: crate::config::RuntimeConfig::default(),
-        client_mutations: crate::state::ClientMutationLocks::default(),
         settings: Arc::new(tokio::sync::RwLock::new(settings)),
-        db_pool: pool,
         config_path: root.path().join("config.json"),
-        client_ips: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-        metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-        ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
         application,
+        ..AppState::for_tests(pool)
     };
     let app = crate::api::routes::create_app(state.clone());
     let boot_app = crate::api::enroll::enroll_router(state.clone());

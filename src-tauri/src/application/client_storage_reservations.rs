@@ -18,7 +18,7 @@ mod tests {
 
     #[tokio::test]
     async fn unfinished_installs_and_any_identity_cache_reserve_storage() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql(
             "CREATE TABLE installation_sessions(client_id TEXT, state TEXT, closed_at TEXT); CREATE TABLE client_identity_caches(client_id TEXT);",
         )

@@ -82,6 +82,43 @@ pub struct UpdateClientRequest {
 }
 
 impl Client {
+    /// Map a legacy row, falling back to the current time for unparseable
+    /// timestamps and to UEFI only when no boot firmware is stored.
+    fn from_legacy_row(row: ClientRow) -> Self {
+        let timestamp = |value: &str| {
+            DateTime::parse_from_rfc3339(value)
+                .map(Into::into)
+                .unwrap_or_else(|_| Utc::now())
+        };
+        Self {
+            id: row.id,
+            name: row.name,
+            mac: row.mac,
+            ip: row.ip,
+            master: row.master,
+            enabled: row.enabled,
+            created_at: timestamp(&row.created_at),
+            updated_at: timestamp(&row.updated_at),
+            snapshot: row.snapshot,
+            block_store: row.block_store,
+            target_iqn: row.target_iqn,
+            writeback: row.writeback,
+            last_modified: row.last_modified,
+            block_device: row.block_device,
+            status: row.status,
+            mode: row.mode,
+            // Updates write every column back, so the stored mode must
+            // survive the round trip or BIOS clients flip to UEFI.
+            pxe_mode: row.pxe_mode.or_else(|| Some("uefi".to_string())),
+            keep_writeback: row.keep_writeback,
+            use_game_disk: row.use_game_disk,
+            chap_user: row.chap_user,
+            chap_secret: row.chap_secret,
+            chap_enabled: row.chap_enabled,
+            installer_media_id: row.installer_media_id,
+        }
+    }
+
     pub fn new(req: CreateClientRequest) -> anyhow::Result<Self> {
         let mac = normalize_mac(&req.mac)?;
 
@@ -142,6 +179,41 @@ fn normalize_mac(mac: &str) -> anyhow::Result<String> {
     Ok(crate::domain::client::MacAddress::parse(mac)?.to_string())
 }
 
+/// Columns decoded into [`ClientRow`] by the legacy client manager. Casts and
+/// `typeof` guards normalize loosely typed legacy rows.
+macro_rules! legacy_client_columns {
+    () => {
+        "
+            CAST(id AS TEXT) AS id,
+            CAST(name AS TEXT) AS name,
+            CAST(mac AS TEXT) AS mac,
+            CAST(ip AS TEXT) AS ip,
+            CAST(master AS TEXT) AS master,
+            CASE WHEN enabled <> 0 THEN 1 ELSE 0 END AS enabled,
+            CAST(created_at AS TEXT) AS created_at,
+            CAST(updated_at AS TEXT) AS updated_at,
+            CAST(snapshot AS TEXT) AS snapshot,
+            CAST(block_store AS TEXT) AS block_store,
+            CAST(target_iqn AS TEXT) AS target_iqn,
+            CAST(writeback AS TEXT) AS writeback,
+            CAST(last_modified AS TEXT) AS last_modified,
+            CAST(block_device AS TEXT) AS block_device,
+            CAST(status AS TEXT) AS status,
+            CAST(mode AS TEXT) AS mode,
+            CAST(pxe_mode AS TEXT) AS pxe_mode,
+            CASE WHEN keep_writeback IS NULL THEN NULL
+                 WHEN keep_writeback <> 0 THEN 1 ELSE 0 END AS keep_writeback,
+            CASE WHEN use_game_disk IS NULL THEN NULL
+                 WHEN use_game_disk <> 0 THEN 1 ELSE 0 END AS use_game_disk,
+            CASE WHEN typeof(chap_user) = 'text' THEN chap_user END AS chap_user,
+            CASE WHEN typeof(chap_secret) = 'text' THEN chap_secret END AS chap_secret,
+            CASE WHEN chap_enabled IS NULL THEN NULL
+                 WHEN chap_enabled <> 0 THEN 1 ELSE 0 END AS chap_enabled,
+            CAST(installer_media_id AS TEXT) AS installer_media_id
+        "
+    };
+}
+
 pub struct ClientManager {
     pool: SqlitePool,
 }
@@ -164,6 +236,7 @@ struct ClientRow {
     block_device: Option<String>,
     status: Option<String>,
     mode: Option<String>,
+    pxe_mode: Option<String>,
     keep_writeback: Option<bool>,
     use_game_disk: Option<bool>,
     chap_user: Option<String>,
@@ -232,118 +305,25 @@ impl ClientManager {
     }
 
     pub async fn list(&self) -> anyhow::Result<Vec<Client>> {
-        let rows = sqlx::query_as::<_, ClientRow>(
-            r#"
-            SELECT
-                CAST(id AS TEXT) AS id,
-                CAST(name AS TEXT) AS name,
-                CAST(mac AS TEXT) AS mac,
-                CAST(ip AS TEXT) AS ip,
-                CAST(master AS TEXT) AS master,
-                CASE WHEN enabled <> 0 THEN 1 ELSE 0 END AS enabled,
-                CAST(created_at AS TEXT) AS created_at,
-                CAST(updated_at AS TEXT) AS updated_at,
-                CAST(snapshot AS TEXT) AS snapshot,
-                CAST(block_store AS TEXT) AS block_store,
-                CAST(target_iqn AS TEXT) AS target_iqn,
-                CAST(writeback AS TEXT) AS writeback,
-                CAST(last_modified AS TEXT) AS last_modified,
-                CAST(block_device AS TEXT) AS block_device,
-                CAST(status AS TEXT) AS status,
-                CAST(mode AS TEXT) AS mode,
-                CAST(pxe_mode AS TEXT) AS pxe_mode,
-                CASE WHEN keep_writeback IS NULL THEN NULL
-                     WHEN keep_writeback <> 0 THEN 1 ELSE 0 END AS keep_writeback,
-                CASE WHEN use_game_disk IS NULL THEN NULL
-                     WHEN use_game_disk <> 0 THEN 1 ELSE 0 END AS use_game_disk,
-                CASE WHEN typeof(chap_user) = 'text' THEN chap_user END AS chap_user,
-                CASE WHEN typeof(chap_secret) = 'text' THEN chap_secret END AS chap_secret,
-                CASE WHEN chap_enabled IS NULL THEN NULL
-                     WHEN chap_enabled <> 0 THEN 1 ELSE 0 END AS chap_enabled,
-                CAST(installer_media_id AS TEXT) AS installer_media_id
-            FROM clients
-            ORDER BY name
-            "#,
-        )
+        let rows = sqlx::query_as::<_, ClientRow>(concat!(
+            "SELECT ",
+            legacy_client_columns!(),
+            " FROM clients ORDER BY name"
+        ))
         .fetch_all(&self.pool)
         .await?;
 
-        let clients: Vec<Client> = rows
-            .into_iter()
-            .map(|row| Client {
-                id: row.id,
-                name: row.name,
-                mac: row.mac,
-                ip: row.ip,
-                master: row.master,
-                enabled: row.enabled,
-                created_at: DateTime::parse_from_rfc3339(&row.created_at)
-                    .unwrap_or_else(|_| {
-                        // If parsing fails, use current time as fallback
-                        chrono::Utc::now().into()
-                    })
-                    .into(),
-                updated_at: DateTime::parse_from_rfc3339(&row.updated_at)
-                    .unwrap_or_else(|_| {
-                        // If parsing fails, use current time as fallback
-                        chrono::Utc::now().into()
-                    })
-                    .into(),
-                snapshot: row.snapshot,
-                block_store: row.block_store,
-                target_iqn: row.target_iqn,
-                writeback: row.writeback,
-                last_modified: row.last_modified,
-                block_device: row.block_device,
-                status: row.status,
-                mode: row.mode,
-                pxe_mode: Some("uefi".to_string()), // Default to UEFI
-                keep_writeback: row.keep_writeback,
-                use_game_disk: row.use_game_disk,
-                chap_user: row.chap_user,
-                chap_secret: row.chap_secret,
-                chap_enabled: row.chap_enabled,
-                installer_media_id: row.installer_media_id,
-            })
-            .collect();
+        let clients: Vec<Client> = rows.into_iter().map(Client::from_legacy_row).collect();
 
         Ok(clients)
     }
 
     pub async fn get(&self, id: &str) -> anyhow::Result<Client> {
-        let row = sqlx::query_as::<_, ClientRow>(
-            r#"
-            SELECT
-                CAST(id AS TEXT) AS id,
-                CAST(name AS TEXT) AS name,
-                CAST(mac AS TEXT) AS mac,
-                CAST(ip AS TEXT) AS ip,
-                CAST(master AS TEXT) AS master,
-                CASE WHEN enabled <> 0 THEN 1 ELSE 0 END AS enabled,
-                CAST(created_at AS TEXT) AS created_at,
-                CAST(updated_at AS TEXT) AS updated_at,
-                CAST(snapshot AS TEXT) AS snapshot,
-                CAST(block_store AS TEXT) AS block_store,
-                CAST(target_iqn AS TEXT) AS target_iqn,
-                CAST(writeback AS TEXT) AS writeback,
-                CAST(last_modified AS TEXT) AS last_modified,
-                CAST(block_device AS TEXT) AS block_device,
-                CAST(status AS TEXT) AS status,
-                CAST(mode AS TEXT) AS mode,
-                CAST(pxe_mode AS TEXT) AS pxe_mode,
-                CASE WHEN keep_writeback IS NULL THEN NULL
-                     WHEN keep_writeback <> 0 THEN 1 ELSE 0 END AS keep_writeback,
-                CASE WHEN use_game_disk IS NULL THEN NULL
-                     WHEN use_game_disk <> 0 THEN 1 ELSE 0 END AS use_game_disk,
-                CASE WHEN typeof(chap_user) = 'text' THEN chap_user END AS chap_user,
-                CASE WHEN typeof(chap_secret) = 'text' THEN chap_secret END AS chap_secret,
-                CASE WHEN chap_enabled IS NULL THEN NULL
-                     WHEN chap_enabled <> 0 THEN 1 ELSE 0 END AS chap_enabled,
-                CAST(installer_media_id AS TEXT) AS installer_media_id
-            FROM clients
-            WHERE id = ? OR name = ? OR mac = ?
-            "#,
-        )
+        let row = sqlx::query_as::<_, ClientRow>(concat!(
+            "SELECT ",
+            legacy_client_columns!(),
+            " FROM clients WHERE id = ? OR name = ? OR mac = ?"
+        ))
         .bind(id)
         .bind(id)
         .bind(id)
@@ -351,42 +331,7 @@ impl ClientManager {
         .await?
         .ok_or_else(|| anyhow::anyhow!("Client not found: {}", id))?;
 
-        Ok(Client {
-            id: row.id,
-            name: row.name,
-            mac: row.mac,
-            ip: row.ip,
-            master: row.master,
-
-            enabled: row.enabled,
-            created_at: DateTime::parse_from_rfc3339(&row.created_at)
-                .unwrap_or_else(|_| {
-                    // If parsing fails, use current time as fallback
-                    chrono::Utc::now().into()
-                })
-                .into(),
-            updated_at: DateTime::parse_from_rfc3339(&row.updated_at)
-                .unwrap_or_else(|_| {
-                    // If parsing fails, use current time as fallback
-                    chrono::Utc::now().into()
-                })
-                .into(),
-            snapshot: row.snapshot,
-            block_store: row.block_store,
-            target_iqn: row.target_iqn,
-            writeback: row.writeback,
-            last_modified: row.last_modified,
-            block_device: row.block_device,
-            status: row.status,
-            mode: row.mode,
-            pxe_mode: Some("uefi".to_string()), // Default to UEFI
-            keep_writeback: row.keep_writeback,
-            use_game_disk: row.use_game_disk,
-            chap_user: row.chap_user,
-            chap_secret: row.chap_secret,
-            chap_enabled: row.chap_enabled,
-            installer_media_id: row.installer_media_id,
-        })
+        Ok(Client::from_legacy_row(row))
     }
 
     pub async fn create(&self, req: CreateClientRequest) -> anyhow::Result<Client> {
@@ -472,6 +417,49 @@ mod response_tests {
     use super::{Client, ClientManager};
     use chrono::Utc;
 
+    #[tokio::test]
+    async fn legacy_updates_keep_the_stored_boot_firmware() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at, pxe_mode) VALUES ('bios', 'PC-BIOS', '02:00:00:00:00:21', '192.0.2.21', 'pool/master', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'bios'), ('unset', 'PC-UNSET', '02:00:00:00:00:22', '192.0.2.22', 'pool/master', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let manager = ClientManager::new(pool.clone());
+
+        assert_eq!(
+            manager.get("bios").await.unwrap().pxe_mode.as_deref(),
+            Some("bios")
+        );
+        let renamed = manager
+            .update(
+                "bios",
+                super::UpdateClientRequest {
+                    name: Some("PC-BIOS-2".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.pxe_mode.as_deref(), Some("bios"));
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT pxe_mode FROM clients WHERE id = 'bios'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.as_deref(), Some("bios"));
+
+        let listed = manager.list().await.unwrap();
+        let firmware = |id: &str| {
+            listed
+                .iter()
+                .find(|client| client.id == id)
+                .and_then(|client| client.pxe_mode.clone())
+        };
+        assert_eq!(firmware("bios").as_deref(), Some("bios"));
+        // Rows without a stored mode still report the UEFI default.
+        assert_eq!(firmware("unset").as_deref(), Some("uefi"));
+    }
+
     #[test]
     fn super_detection_normalizes_snapshot_and_pending() {
         let mut client = Client::new(
@@ -523,15 +511,7 @@ mod response_tests {
 
     #[tokio::test]
     async fn lookup_handles_non_text_legacy_chap_values() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("database should migrate");
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id, name, mac, ip, master, created_at, updated_at, chap_secret) VALUES ('legacy-id', 'PC001', '00:11:22:33:44:55', '192.168.1.10', 'pool/master', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', X'FF')")
             .execute(&pool)
             .await

@@ -1,41 +1,33 @@
+use crate::api::error::{api_error, ApiResult};
 use crate::api::util::spawn_client_locked;
 use crate::persistence::repositories::client::{self, PendingClientRecovery};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
     Json,
 };
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::{
     core::reconciliation::{inspect_storage, repair_client_storage, ReconciliationEntry},
     state::AppState,
 };
 
-#[derive(Debug, Serialize)]
-pub struct ReconciliationApiError {
-    pub error: String,
-}
-
-impl IntoResponse for ReconciliationApiError {
-    fn into_response(self) -> axum::response::Response {
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(self)).into_response()
-    }
-}
-
 /// Inspect all enabled clients without changing infrastructure.
 ///
 /// GET /api/system/reconciliation/storage
 pub async fn inspect_storage_reconciliation(
     State(state): State<AppState>,
-) -> Result<Json<crate::core::reconciliation::ReconciliationSummary>, ReconciliationApiError> {
+) -> ApiResult<Json<crate::core::reconciliation::ReconciliationSummary>> {
     inspect_storage(&state).await.map(Json).map_err(|error| {
         tracing::error!(error = %error, "storage reconciliation inspection failed");
 
-        ReconciliationApiError {
-            error: error.to_string(),
-        }
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+            Value::Null,
+        )
     })
 }
 
@@ -45,17 +37,23 @@ pub async fn inspect_storage_reconciliation(
 pub async fn repair_storage_reconciliation(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<ReconciliationEntry>, ReconciliationApiError> {
+) -> ApiResult<Json<ReconciliationEntry>> {
     let _client_guard = state.client_mutations.lock_client(&id).await;
     let pending: i64 = client::pending_reset_count(&state.db_pool, &id)
         .await
-        .map_err(|error| ReconciliationApiError {
-            error: error.to_string(),
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+                Value::Null,
+            )
         })?;
     if pending != 0 {
-        return Err(ReconciliationApiError {
-            error: "Automatic storage recovery is pending".into(),
-        });
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "Automatic storage recovery is pending",
+            Value::Null,
+        ));
     }
     repair_client_storage(&state, &id)
         .await
@@ -67,9 +65,11 @@ pub async fn repair_storage_reconciliation(
                 "storage reconciliation repair failed"
             );
 
-            ReconciliationApiError {
-                error: error.to_string(),
-            }
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+                Value::Null,
+            )
         })
 }
 
@@ -81,18 +81,22 @@ pub struct PendingClientRecoveriesResponse {
 /// List interrupted per-client storage recovery journals without exposing their contents.
 pub async fn list_pending_client_recoveries(
     State(state): State<AppState>,
-) -> Result<Json<PendingClientRecoveriesResponse>, ReconciliationApiError> {
+) -> ApiResult<Json<PendingClientRecoveriesResponse>> {
     let recoveries = load_pending_client_recoveries(&state.db_pool).await?;
     Ok(Json(PendingClientRecoveriesResponse { recoveries }))
 }
 
 async fn load_pending_client_recoveries(
     pool: &sqlx::SqlitePool,
-) -> Result<Vec<PendingClientRecovery>, ReconciliationApiError> {
+) -> ApiResult<Vec<PendingClientRecovery>> {
     client::pending_client_recoveries(pool)
         .await
-        .map_err(|error| ReconciliationApiError {
-            error: error.to_string(),
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+                Value::Null,
+            )
         })
 }
 
@@ -100,7 +104,7 @@ async fn load_pending_client_recoveries(
 pub async fn retry_pending_client_recovery(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ReconciliationApiError>)> {
+) -> ApiResult<StatusCode> {
     let recovery_id = id.clone();
     let recovery = spawn_client_locked(
         state.client_mutations.clone(),
@@ -115,11 +119,10 @@ pub async fn retry_pending_client_recovery(
         .map(|result| result.and_then(std::convert::identity))
     {
         Ok(Ok(true)) => Ok(StatusCode::NO_CONTENT),
-        Ok(Ok(false)) => Err((
+        Ok(Ok(false)) => Err(api_error(
             StatusCode::NOT_FOUND,
-            Json(ReconciliationApiError {
-                error: "No pending storage recovery exists for this client".into(),
-            }),
+            "No pending storage recovery exists for this client",
+            Value::Null,
         )),
         Ok(Err(error)) => {
             tracing::error!(client_id = %id, error = %error, "manual client storage recovery failed");
@@ -131,18 +134,12 @@ pub async fn retry_pending_client_recovery(
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
-            Err((
-                status,
-                Json(ReconciliationApiError {
-                    error: error.to_string(),
-                }),
-            ))
+            Err(api_error(status, error.to_string(), Value::Null))
         }
-        Err(error) => Err((
+        Err(error) => Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ReconciliationApiError {
-                error: format!("manual client storage recovery task failed: {error}"),
-            }),
+            format!("manual client storage recovery task failed: {error}"),
+            Value::Null,
         )),
     }
 }
@@ -176,12 +173,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_list_includes_boot_failures_separately_from_storage_recovery() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id, name, mac, ip, master, created_at, updated_at) VALUES ('client', 'client-one', '02:00:00:00:00:01', '192.0.2.1', 'pool/master', 'now', 'now')")
             .execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO client_boot_failures (client_id, failures, last_failed_at, last_error) VALUES ('client', 2, 123, 'PXE target unavailable')")
@@ -196,5 +188,29 @@ mod tests {
             recoveries[0].last_error.as_deref(),
             Some("PXE target unavailable")
         );
+    }
+
+    #[tokio::test]
+    async fn storage_repair_during_pending_recovery_is_a_conflict() {
+        let state =
+            crate::state::AppState::for_tests(crate::test_support::migrated_memory_pool().await);
+        sqlx::raw_sql(
+            "INSERT INTO clients (id, name, mac, ip, master, created_at, updated_at) VALUES ('pc', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'tank/img', '', '');
+             INSERT INTO client_offline_resets (client_id, fingerprint, operation) VALUES ('pc', '', 'reset');",
+        )
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        let Err((status, _)) = super::repair_storage_reconciliation(
+            axum::extract::State(state),
+            axum::extract::Path("pc".into()),
+        )
+        .await
+        else {
+            panic!("repair must be refused while recovery is pending");
+        };
+
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
     }
 }

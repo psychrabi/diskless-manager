@@ -25,6 +25,25 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// State over `pool` with default settings and production service wiring.
+    ///
+    /// Tests override individual fields with struct update syntax when they
+    /// need custom settings, paths, or fake storage backends.
+    #[cfg(test)]
+    pub(crate) fn for_tests(pool: SqlitePool) -> Self {
+        Self {
+            config: crate::config::RuntimeConfig::default(),
+            client_mutations: ClientMutationLocks::default(),
+            settings: Arc::new(RwLock::new(Settings::default())),
+            db_pool: pool.clone(),
+            config_path: PathBuf::new(),
+            client_ips: Arc::new(RwLock::new(Vec::new())),
+            metrics_collector: Arc::new(MetricsCollector::default()),
+            ssh_executor: Arc::new(SshExecutor::new()),
+            application: Arc::new(ApplicationServices::new(pool)),
+        }
+    }
+
     pub fn hardware_identity_service(
         &self,
     ) -> crate::application::hardware_identity_service::HardwareIdentityService {
@@ -224,6 +243,17 @@ impl AppState {
         if interrupted > 0 {
             warn!("Abandoned {interrupted} interrupted Windows driver revision(s)");
         }
+        let unscheduled =
+            crate::persistence::repositories::scheduled_operation::fail_interrupted(&state.db_pool)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "failed to fail scheduled operations interrupted by a restart: {error}"
+                    )
+                })?;
+        if unscheduled > 0 {
+            warn!("Failed {unscheduled} scheduled power operation(s) interrupted by a restart");
+        }
         Ok(state)
     }
 
@@ -342,14 +372,9 @@ impl AppState {
 #[cfg(test)]
 mod migration_tests {
     use super::AppState;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn memory_pool() -> sqlx::SqlitePool {
-        SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open")
+        crate::test_support::memory_pool().await
     }
 
     #[tokio::test]

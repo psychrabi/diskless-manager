@@ -167,10 +167,12 @@ impl InstallationRepository {
     }
     pub async fn record_published_cleanup_error(&self, id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE installation_sessions SET error='Published image cleanup failed; resources remain reserved. Retry cleanup after the client is powered off.',updated_at=? WHERE id=? AND state='published' AND closed_at IS NULL")
-            .bind(&now).bind(id).execute(&self.pool).await?;
+            .bind(&now).bind(id).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) SELECT id,state,progress,'Published cleanup step failed; session ownership remains reserved','server',? FROM installation_sessions WHERE id=? AND state='published' AND closed_at IS NULL")
-            .bind(now).bind(id).execute(&self.pool).await?;
+            .bind(now).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     /// Record a cleanup failure on a stopped session without changing its
@@ -287,13 +289,18 @@ impl InstallationRepository {
         let now = Utc::now();
         let deadline = (now + chrono::Duration::minutes(30)).to_rfc3339();
         let now = now.to_rfc3339();
+        // The snapshot claim and its event commit together: a failed event
+        // insert must not leave the session claiming a snapshot whose save
+        // step reported failure.
+        let mut tx = self.pool.begin().await?;
         let changed = sqlx::query("UPDATE installation_sessions SET verification_snapshot=?,attempt=attempt+1,phase_deadline=?,updated_at=? WHERE id=? AND state='saving' AND updated_at=?")
-            .bind(snapshot).bind(&deadline).bind(&now).bind(&s.id).bind(&s.updated_at).execute(&self.pool).await?.rows_affected();
+            .bind(snapshot).bind(&deadline).bind(&now).bind(&s.id).bind(&s.updated_at).execute(&mut *tx).await?.rows_affected();
         if changed != 1 {
             bail!("installation save changed before verification snapshot was recorded");
         }
         sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'saving',90,'Draft verification snapshot created','server',?)")
-            .bind(&s.id).bind(now).execute(&self.pool).await?;
+            .bind(&s.id).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     pub async fn record_verification_candidate(
@@ -462,11 +469,7 @@ pub(crate) async fn has_revision_in_configuration(
 mod tests {
     use super::*;
     async fn database() -> InstallationRepository {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE clients(id TEXT PRIMARY KEY,installer_media_id TEXT); CREATE TABLE images(id TEXT PRIMARY KEY); CREATE TABLE installer_media(id TEXT PRIMARY KEY); INSERT INTO clients(id) VALUES ('client-a'),('client-b'); INSERT INTO images VALUES('image-a'); INSERT INTO installer_media VALUES('media-a');").execute(&pool).await.unwrap();
         sqlx::raw_sql(include_str!(
             "../../../migrations/0023_installer_sessions.sql"
@@ -484,11 +487,7 @@ mod tests {
     }
 
     async fn legacy_database() -> sqlx::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE clients(id TEXT PRIMARY KEY,installer_media_id TEXT); CREATE TABLE images(id TEXT PRIMARY KEY); CREATE TABLE installer_media(id TEXT PRIMARY KEY); INSERT INTO clients(id,installer_media_id) VALUES ('client-a','media-a'),('client-b',NULL); INSERT INTO images VALUES('image-a'); INSERT INTO installer_media VALUES('media-a');")
             .execute(&pool)
             .await
@@ -795,5 +794,28 @@ mod tests {
         assert!(!value.contains("secret-token"));
         assert!(!value.contains("secret-hash"));
         assert!(!value.contains("config_json"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_event_insert_leaves_the_verification_snapshot_unrecorded() {
+        let r = database().await;
+        let mut saving = session();
+        saving.state = "saving".into();
+        r.insert(&saving).await.unwrap();
+        let stored = r.get(&saving.id).await.unwrap().unwrap();
+        sqlx::query("DROP TABLE installation_events")
+            .execute(&r.pool)
+            .await
+            .unwrap();
+
+        assert!(r
+            .record_verification_snapshot(&stored, "verify-1")
+            .await
+            .is_err());
+
+        let after = r.get(&saving.id).await.unwrap().unwrap();
+        assert_eq!(after.verification_snapshot, None);
+        assert_eq!(after.attempt, stored.attempt);
+        assert_eq!(after.updated_at, stored.updated_at);
     }
 }

@@ -88,7 +88,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn observation_invalidates_cache_atomically_and_separates_clients() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE clients(id TEXT PRIMARY KEY); INSERT INTO clients VALUES('one'),('two');").execute(&pool).await.unwrap();
         sqlx::raw_sql(include_str!(
             "../../../migrations/0024_hardware_identity.sql"

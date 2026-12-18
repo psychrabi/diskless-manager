@@ -141,21 +141,31 @@ async fn await_request(timeout: Duration, task: tokio::task::JoinHandle<Response
     }
 }
 
-async fn apply_request_timeout(request: Request<Body>, next: Next) -> Response {
-    let path = request.uri().path();
-    let timeout = request_timeout_for(path);
-    // These legacy prefixes still call synchronous ZFS/system integration code.
-    // The disk, service, and reconciliation handlers already use Tokio process
-    // and async repositories, so they stay on the async worker.
-    let legacy_storage = ["/api/clients", "/api/zfs", "/api/system"]
+/// Whether a request's handlers call synchronous ZFS/system integration code
+/// directly and must therefore run on the blocking pool.
+///
+/// Client, ZFS, and system handlers still call the storage backend inline.
+/// Image handlers (`/api/images`, `/api/masters`) deliberately stay on the
+/// async worker: `ImageService` already moves its ZFS work onto the blocking
+/// pool through `run_blocking`, and running the request there too would
+/// occupy two blocking threads per image operation, the nesting
+/// `run_blocking` warns can starve the pool. The disk, service, and
+/// reconciliation handlers use Tokio processes and async repositories.
+fn runs_on_blocking_pool(path: &str) -> bool {
+    ["/api/clients", "/api/zfs", "/api/system"]
         .iter()
         .any(|prefix| {
             path == *prefix
                 || path
                     .strip_prefix(prefix)
                     .is_some_and(|tail| tail.starts_with('/'))
-        });
-    let task = if legacy_storage {
+        })
+}
+
+async fn apply_request_timeout(request: Request<Body>, next: Next) -> Response {
+    let path = request.uri().path();
+    let timeout = request_timeout_for(path);
+    let task = if runs_on_blocking_pool(path) {
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || runtime.block_on(next.run(request)))
     } else {
@@ -729,6 +739,30 @@ mod tests {
             Duration::from_secs(3900)
         );
     }
+    #[test]
+    fn only_inline_storage_requests_run_on_the_blocking_pool() {
+        for path in [
+            "/api/clients",
+            "/api/clients/pc/identity",
+            "/api/zfs/pools",
+            "/api/system/settings",
+        ] {
+            assert!(super::runs_on_blocking_pool(path), "{path}");
+        }
+        // ImageService schedules its own blocking work; see runs_on_blocking_pool.
+        for path in [
+            "/api/clientsx",
+            "/api/images",
+            "/api/images/img/rename",
+            "/api/masters",
+            "/api/disks",
+            "/api/services",
+            "/api/logs",
+        ] {
+            assert!(!super::runs_on_blocking_pool(path), "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn request_timeout_keeps_the_mutation_lock_until_work_finishes() {
         let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));

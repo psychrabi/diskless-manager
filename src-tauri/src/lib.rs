@@ -25,6 +25,9 @@ pub mod validation;
 
 pub mod api;
 
+#[cfg(test)]
+mod test_support;
+
 use log::{info, warn};
 
 use state::AppState;

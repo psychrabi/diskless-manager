@@ -112,6 +112,20 @@ pub async fn normalize_api_errors(
     axum::response::Response::from_parts(parts, axum::body::Body::from(body))
 }
 
+/// Log a handler failure with its cause, then report it as a bare 500.
+///
+/// Handlers that return a bare `StatusCode` rely on the error middleware for
+/// the JSON body, so the cause is otherwise lost. Do not use this where the
+/// error can carry secrets: bcrypt errors, for example, include the hash.
+pub fn internal_status<E: std::fmt::Display>(
+    context: &'static str,
+) -> impl FnOnce(E) -> StatusCode {
+    move |error| {
+        tracing::error!(%error, "{context}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 /// Shared result shape for handlers that return the common JSON error body.
 pub type ApiResult<T> = Result<T, (StatusCode, axum::Json<Value>)>;
 
@@ -206,5 +220,12 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn internal_status_reports_a_bare_server_error() {
+        let status =
+            super::internal_status("Failed to read fixture")(std::io::Error::other("disk gone"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

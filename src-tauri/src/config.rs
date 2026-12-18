@@ -135,12 +135,7 @@ mod runtime_tests {
     }
     #[tokio::test]
     async fn settings_saves_do_not_replay_stale_clients() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         let client = |name: &str, mac: &str, ip: &str| {
             crate::core::client::Client::new(
                 serde_json::from_value(

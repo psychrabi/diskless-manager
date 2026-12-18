@@ -105,6 +105,10 @@ pub async fn activate_license_http(state: AppState, key: &str) -> Result<String,
         )
     };
 
+    // Settings handlers read, merge, and publish the configuration under the
+    // fleet-wide mutation lock. Take it for this read-modify-write too, but
+    // only after the remote check, so a slow license server cannot stall them.
+    let _settings_guard = state.client_mutations.lock().await;
     let mut config = config::read_config_db(&state.db_pool)
         .await
         .map_err(|error| format!("failed to read config: {error}"))?;
@@ -128,6 +132,25 @@ pub async fn activate_license_http(state: AppState, key: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::LicenseInfo;
+
+    #[tokio::test]
+    async fn activation_waits_for_settings_writers_before_touching_the_config() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let state = crate::state::AppState::for_tests(pool);
+        let settings_writer = state.client_mutations.lock().await;
+
+        let activation = tokio::spawn(super::activate_license_http(state.clone(), "trial"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !activation.is_finished(),
+            "activation changed the config while a settings write held the lock"
+        );
+
+        drop(settings_writer);
+        activation.await.unwrap().unwrap();
+        let config = crate::config::get_config(&state.config);
+        assert_eq!(config.settings["license_status"], "valid");
+    }
 
     #[test]
     fn license_api_response_does_not_include_the_key() {

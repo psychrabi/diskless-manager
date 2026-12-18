@@ -149,11 +149,16 @@ it("explains why each disabled action is unavailable", async () => {
 it("brings a new preparation result into view", async () => {
   const scrollIntoView = vi.fn();
   window.HTMLElement.prototype.scrollIntoView = scrollIntoView;
-  render(<WindowsServicingModal isOpen/>);
-  await fillForm();
-  fireEvent.click(screen.getByRole("button",{name:"Dry Run"}));
-  const heading = await screen.findByRole("heading",{name:"Committed result"});
-  expect(scrollIntoView).toHaveBeenCalled();
-  expect(scrollIntoView.mock.contexts.at(-1)).toContainElement(heading);
-  delete window.HTMLElement.prototype.scrollIntoView;
+  try {
+    render(<WindowsServicingModal isOpen/>);
+    await fillForm();
+    fireEvent.click(screen.getByRole("button",{name:"Dry Run"}));
+    const heading = await screen.findByRole("heading",{name:"Committed result"});
+    // The scroll runs in a passive effect, which can flush after the heading
+    // is already in the DOM.
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+    expect(scrollIntoView.mock.contexts.at(-1)).toContainElement(heading);
+  } finally {
+    delete window.HTMLElement.prototype.scrollIntoView;
+  }
 });
