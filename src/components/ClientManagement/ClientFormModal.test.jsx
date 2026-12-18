@@ -11,6 +11,8 @@ import {
   getClientNvmeOfStatus,
   getClientBootDiagnostics,
   getClientPersonalization,
+  prepareClientNvmeOf,
+  removeClientNvmeOf,
   rotateChapSecret,
   saveClientPersonalization,
   updateClient,
@@ -36,6 +38,8 @@ vi.mock("@/api/modules/clients", async (original) => ({
   updateClient: vi.fn(),
   enterSuper: vi.fn(),
   getClientNvmeOfStatus: vi.fn(),
+  prepareClientNvmeOf: vi.fn(),
+  removeClientNvmeOf: vi.fn(),
   rotateChapSecret: vi.fn(),
   deleteClientWriteback: vi.fn(),
   getClientBootDiagnostics: vi.fn(),
@@ -338,6 +342,35 @@ it("ignores an earlier client's status response after switching clients", async 
   expect(screen.getByText("second-client")).toBeInTheDocument();
   expect(screen.queryByText("first-client")).not.toBeInTheDocument();
   expect(screen.getByDisplayValue("PC002")).toBeInTheDocument();
+});
+
+it("prepares and removes an NVMe export through the client dialog", async () => {
+  const user = userEvent.setup();
+  useAppStore.setState({
+    appConfig: {
+      settings: {
+        client_features: { enable_experimental_nvme_target: true },
+        dhcp: { next_server_ip: "192.0.2.10" },
+      },
+    },
+  });
+  getClientNvmeOfStatus.mockReset().mockResolvedValue(null);
+  prepareClientNvmeOf.mockResolvedValue({
+    export: { subsystem_present: true, namespace_enabled: true, port_attached: true },
+  });
+  removeClientNvmeOf.mockResolvedValue(undefined);
+
+  const client = { id: "nvme-client", name: "PC001" };
+  render(<ClientFormModal client={client} masters={[]} isOpen onClose={() => {}} />);
+  await screen.findByText("Not ready");
+  await user.click(screen.getByRole("button", { name: "Prepare NVMe/TCP Target" }));
+  await screen.findByText("Ready");
+  expect(prepareClientNvmeOf).toHaveBeenCalledWith("nvme-client", "192.0.2.10");
+
+  await user.click(screen.getByRole("button", { name: "Remove NVMe Target" }));
+  await screen.findByText("Not ready");
+  expect(removeClientNvmeOf).toHaveBeenCalledWith("nvme-client");
+  expect(getClientNvmeOfStatus).toHaveBeenCalledTimes(2);
 });
 
 it("shows a link to Disks when the game switch is on but no game disks exist", async () => {

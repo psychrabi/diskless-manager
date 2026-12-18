@@ -17,8 +17,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from "@/contexts/auth";
 import { useConfirm } from "@/contexts/confirmDialog";
 import ChangePasswordModal from './ChangePasswordModal';
-import CreateUserModal from './CreateUserModal';
-import EditUserModal from './EditUserModal';
+import UserFormModal from './UserFormModal';
 
 export default function UserManagement() {
   const { user: currentUser } = useAuth();
@@ -197,14 +196,14 @@ export default function UserManagement() {
       </Card>
 
       {showCreateModal && (
-        <CreateUserModal
+        <UserFormModal
           isOpen={showCreateModal}
           onClose={handleModalClose}
         />
       )}
 
       {showEditModal && selectedUser && (
-        <EditUserModal
+        <UserFormModal
           isOpen={showEditModal}
           onClose={handleModalClose}
           user={selectedUser}
