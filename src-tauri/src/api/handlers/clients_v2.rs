@@ -273,8 +273,6 @@ pub async fn get_client_boot_handoff(
 mod tests {
     use super::*;
     use crate::state::AppState;
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     #[tokio::test]
     async fn client_response_exposes_legacy_and_pending_exit_state() {
@@ -298,17 +296,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let state = crate::state::AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::core::config::Settings::default(),
-            )),
-            db_pool: pool,
-            config_path: std::path::PathBuf::new(),
-            client_ips: std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            metrics_collector: std::sync::Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: std::sync::Arc::new(crate::ssh_executor::SshExecutor::new()),
+        let state = AppState {
             application: std::sync::Arc::new(crate::application::ApplicationServices::new(
                 sqlx::sqlite::SqlitePoolOptions::new()
                     .max_connections(1)
@@ -316,6 +304,7 @@ mod tests {
                     .await
                     .unwrap(),
             )),
+            ..AppState::for_tests(pool.clone())
         };
         let response = with_legacy_super_state(&state, client).await.unwrap();
         assert_eq!(
@@ -354,17 +343,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("legacy client should be inserted");
-        let state = AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: Arc::new(RwLock::new(crate::core::config::Settings::default())),
-            db_pool: pool.clone(),
-            config_path: std::path::PathBuf::new(),
-            client_ips: Arc::new(RwLock::new(Vec::new())),
-            metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
-            application: Arc::new(crate::application::ApplicationServices::new(pool)),
-        };
+        let state = AppState::for_tests(pool);
 
         let response = list_clients(State(state)).await;
         assert!(response.is_ok(), "legacy client should remain visible");
@@ -398,17 +377,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("handoff should be inserted");
-        let state = AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: Arc::new(RwLock::new(crate::core::config::Settings::default())),
-            db_pool: pool.clone(),
-            config_path: std::path::PathBuf::new(),
-            client_ips: Arc::new(RwLock::new(Vec::new())),
-            metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
-            application: Arc::new(crate::application::ApplicationServices::new(pool.clone())),
-        };
+        let state = AppState::for_tests(pool);
 
         let Json(view) = get_client_boot_handoff(State(state.clone()), Path("client".into()))
             .await

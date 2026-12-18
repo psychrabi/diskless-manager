@@ -313,19 +313,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::core::config::Settings::default(),
-            )),
-            db_pool: pool.clone(),
-            config_path: std::path::PathBuf::new(),
-            client_ips: std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            metrics_collector: std::sync::Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: std::sync::Arc::new(crate::ssh_executor::SshExecutor::new()),
-            application: std::sync::Arc::new(crate::application::ApplicationServices::new(pool)),
-        }
+        AppState::for_tests(pool)
     }
 
     fn claims(role: &str) -> Claims {

@@ -1330,7 +1330,6 @@ mod tests {
     use crate::application::ApplicationServices;
     use crate::infrastructure::image::ImageBackendInfo;
     use crate::infrastructure::iscsi::{IscsiLunState, IscsiProvisioner, IscsiTargetSpec};
-    use crate::state::ClientMutationLocks;
     use anyhow::bail;
     use sqlx::SqlitePool;
     use std::path::Path;
@@ -1532,15 +1531,9 @@ mod tests {
         let mut settings = crate::core::config::Settings::default();
         settings.storage.spare_prewarm.enabled = enabled;
         let state = AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: ClientMutationLocks::default(),
             settings: Arc::new(tokio::sync::RwLock::new(settings)),
-            db_pool: pool,
-            config_path: std::path::PathBuf::new(),
-            client_ips: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
             application,
+            ..AppState::for_tests(pool)
         };
         (state, disks, iscsi)
     }
