@@ -222,7 +222,9 @@ pub async fn authenticate_user(
     }
 
     // Update last login timestamp
-    let _ = update_last_login(pool, &user.id).await;
+    if let Err(error) = update_last_login(pool, &user.id).await {
+        tracing::warn!(user_id = %user.id, %error, "failed to record last login");
+    }
 
     // Generate JWT token
     let expiration = Utc::now()
