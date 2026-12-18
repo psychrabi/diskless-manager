@@ -1,6 +1,8 @@
 #!/bin/sh
 # Universal installer for diskless-manager (x86_64).
-# Layout expected next to this script: diskless-manager, dist/, diskless-manager.service
+# Run from the bundle built by packaging/package-linux.sh: diskless-manager,
+# dist/, diskless-manager.service, diskless-proxy-dhcp.service and
+# diskless-manager.logrotate next to this script.
 # Usage: sudo ./install.sh
 set -e
 
