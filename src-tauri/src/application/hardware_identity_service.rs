@@ -18,6 +18,11 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
+/// The requested client does not exist; handlers report it as 404.
+#[derive(Debug, thiserror::Error)]
+#[error("client does not exist")]
+pub struct ClientNotFound;
+
 #[derive(Clone)]
 pub struct HardwareIdentityService {
     deps: Arc<HardwareIdentityDeps>,
@@ -151,7 +156,7 @@ impl HardwareIdentityService {
             .clients
             .find_by_id(&ClientId::from_string(id.to_owned())?)
             .await?
-            .context("client does not exist")
+            .ok_or_else(|| ClientNotFound.into())
     }
     /// Return a replacement origin only while the immutable source/profile bindings still match.
     pub async fn resolved_source(&self, client_id: &str) -> Result<Option<String>> {
