@@ -17,7 +17,8 @@ import {
 import { useAppStore } from "@/store/useAppStore";
 import { useToastStore } from "@/store/useToastStore";
 import { Copy, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useRefreshableData } from "@/hooks/useRefreshableData";
 
 const STATE_LABEL = {
   running: "Copying",
@@ -30,6 +31,17 @@ function percent(job) {
   if (job.state === "completed") return 100;
   if (!job.total_bytes) return 0;
   return Math.min(100, Math.round((job.bytes_copied / job.total_bytes) * 100));
+}
+
+const EMPTY_JOBS = [];
+
+async function loadJobs() {
+  const jobs = await listImageCopies();
+  return Array.isArray(jobs) ? jobs : EMPTY_JOBS;
+}
+
+function hasRunningJob(jobs) {
+  return jobs?.some((job) => job.state === "running") ?? false;
 }
 
 /**
@@ -48,51 +60,29 @@ export default function CopyImageModal({
   const { success, error } = useToastStore();
   const [name, setName] = useState("");
   const [starting, setStarting] = useState(false);
-  const [jobs, setJobs] = useState([]);
-  const [jobsError, setJobsError] = useState("");
-  const running = jobs.some((job) => job.state === "running");
+  const { data, error: jobsError, loading, reload } = useRefreshableData(loadJobs, {
+    enabled: openCopyModal,
+    pollIntervalMs: 2000,
+    shouldPoll: hasRunningJob,
+  });
+  const jobs = data ?? EMPTY_JOBS;
+  const running = hasRunningJob(jobs);
+  const canStart = data !== null && !loading && !jobsError && !running
+    && selectedImage?.status === "ready";
+  const seenCompletions = useRef(new Set());
 
   useEffect(() => {
-    if (!openCopyModal) {
-      return undefined;
-    }
-    let cancelled = false;
-    let completed = new Set();
-
-    const load = async () => {
-      try {
-        const loaded = await listImageCopies();
-        if (cancelled) return;
-        const list = Array.isArray(loaded) ? loaded : [];
-        setJobs(list);
-        setJobsError("");
-        for (const job of list) {
-          if (job.state === "completed" && !completed.has(job.id)) {
-            completed.add(job.id);
-            await fetchMasters();
-          }
-        }
-      } catch (cause) {
-        if (!cancelled) {
-          setJobsError(cause?.message || String(cause));
-        }
+    if (!openCopyModal) return;
+    const seen = seenCompletions.current;
+    let refresh = false;
+    for (const job of jobs) {
+      if (job.state === "completed" && !seen.has(job.id)) {
+        seen.add(job.id);
+        refresh = true;
       }
-    };
-
-    load();
-    // Poll only while a copy is actually running; an idle dialog must not
-    // issue a request every two seconds.
-    if (!running) {
-      return () => {
-        cancelled = true;
-      };
     }
-    const timer = setInterval(load, 2000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [openCopyModal, fetchMasters, running]);
+    if (refresh) void fetchMasters();
+  }, [openCopyModal, fetchMasters, jobs]);
 
   const selectedId = selectedImage?.id ?? "";
   const visibleJobs = selectedId
@@ -106,8 +96,7 @@ export default function CopyImageModal({
       const job = await copyImage(selectedImage.id, name.trim() || null);
       success("Image copy", `Copy to ${job.destination_name} started.`);
       setName("");
-      const refreshed = await listImageCopies();
-      setJobs(Array.isArray(refreshed) ? refreshed : []);
+      await reload();
     } catch (cause) {
       error(`Failed to start the copy: ${cause?.message || cause}`);
     } finally {
@@ -164,7 +153,7 @@ export default function CopyImageModal({
               variant="primary"
               icon={Copy}
               onClick={handleStart}
-              disabled={starting || running || selectedImage?.status !== "ready"}
+              disabled={starting || !canStart}
             >
               {starting ? "Starting…" : "Start copy"}
             </Button>
@@ -178,7 +167,12 @@ export default function CopyImageModal({
 
           {jobsError ? (
             <p role="alert" className="text-sm text-destructive">
-              {jobsError}
+              {jobsError.message || String(jobsError)}{" "}
+              <Button variant="outline" size="sm" onClick={() => reload()}>Retry</Button>
+            </p>
+          ) : data === null ? (
+            <p role="status" className="py-4 text-center text-sm text-muted-foreground">
+              Loading copy jobs…
             </p>
           ) : visibleJobs.length === 0 ? (
             <p className="py-4 text-center text-sm text-muted-foreground">
