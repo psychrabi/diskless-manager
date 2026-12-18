@@ -607,6 +607,29 @@ async fn listing_checks_volumes_and_snapshot_names_without_removing_records() {
 }
 
 #[tokio::test]
+async fn listing_checks_identically_named_snapshots_against_their_own_parents() {
+    let service = service(&["pool/first", "pool/second", "pool/second@stable"], false).await;
+    for record in [
+        image("first", "pool/first", None),
+        image("second", "pool/second", None),
+        image("first-stable", "stable", Some("first")),
+        image("second-stable", "stable", Some("second")),
+    ] {
+        service.repository.insert(&record).await.unwrap();
+    }
+    let by_id: HashMap<_, _> = service
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|image| (image.id, image.status))
+        .collect();
+    assert_eq!(by_id["first-stable"], "missing");
+    assert_eq!(by_id["second-stable"], "ready");
+    assert_eq!(service.get("first-stable").await.unwrap().status, "ready");
+}
+
+#[tokio::test]
 async fn rollback_requires_approval_before_pruning_newer_snapshots() {
     let service = service(&[], false).await;
     let now = Utc::now();

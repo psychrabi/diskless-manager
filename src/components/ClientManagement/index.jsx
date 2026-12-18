@@ -8,9 +8,9 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader, StatCard } from "@/components/ui";
 import { LoadingSkeleton } from "@/components/ui/LoadingSkeleton";
-import { ContextMenu } from "../ui/ContextMenu";
+import ClientActionsMenu from "./ClientActionsMenu";
 import { HardDrive, PlusCircle, Users, Wifi, WifiOff, History, Clock, ChevronDown } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../store/useAppStore";
@@ -24,15 +24,10 @@ import PowerActionModal from "./PowerActionModal";
 import AuditLogViewer from "./AuditLogViewer";
 import ScheduledOperationsList from "./ScheduledOperationsList";
 import LegacySuperExitDialog from "./LegacySuperExitDialog";
-import { getSuperStatus } from "@/api/modules/clients";
-import { getPendingClientRecoveries } from "@/api/modules/reconciliation";
-import { useAuth } from "@/contexts/auth";
 
 const MemoizedClientTable = memo(ClientTable);
-const MemoizedContextMenu = memo(ContextMenu);
 
 const ClientManagement = () => {
-  const { user } = useAuth();
   const {
     clients,
     clientsError,
@@ -72,7 +67,6 @@ const ClientManagement = () => {
     client: null,
   });
   const contextMenuRequestId = useRef(0);
-  const [superData, setSuperData] = useState(null);
 
   // `?client=<id>` deep links from an alarm to the one client it names.
   const [searchParams] = useSearchParams();
@@ -84,27 +78,6 @@ const ClientManagement = () => {
         : null,
     [clients, focusClientId],
   );
-
-  useEffect(() => {
-    const target = contextMenu.client;
-    if (!contextMenu.isOpen || !target || user?.role !== "admin") return;
-    let current = true;
-    Promise.all([getSuperStatus(target.id), getPendingClientRecoveries()])
-      .then(([status, recoveryResponse]) => {
-        if (!current) return;
-        const storageRecovery = (recoveryResponse.recoveries || []).some(
-          (recovery) => recovery.client_id === target.id && recovery.kind !== "boot_failure",
-        );
-        setSuperData({ requestId: contextMenu.requestId, status: { ...status, storage_recovery: storageRecovery } });
-      })
-      .catch(() => {
-        if (!current) return;
-        setSuperData({ requestId: contextMenu.requestId, status: null, error: true });
-      });
-    return () => { current = false; };
-  }, [contextMenu.client, contextMenu.isOpen, contextMenu.requestId, user?.role]);
-
-  const currentSuperData = superData?.requestId === contextMenu.requestId ? superData : null;
 
   const handleClientContextMenu = useCallback((event, client) => {
     event.preventDefault();
@@ -126,14 +99,19 @@ const ClientManagement = () => {
     await Promise.all([fetchClients(), fetchImages()]);
   }, [fetchClients, fetchImages]);
 
-  const contextActions = useClientActions(
-    refreshData,
-    closeContextMenu,
-    setClient,
-    setIsModalOpen,
-    () => setIsRemoteModalOpen(true),
-    setPowerAction,
-  );
+  const openEdit = useCallback((client) => {
+    setClient(client);
+    setIsModalOpen(true);
+  }, []);
+  const openRemote = useCallback((client) => {
+    setClient(client);
+    setIsRemoteModalOpen(true);
+  }, []);
+  const openPower = useCallback((client, operation) => {
+    setClient(client);
+    setPowerAction(operation);
+  }, []);
+  const contextActions = useClientActions({ refresh: refreshData, openEdit, openRemote, openPower });
 
   const handleClientFormModalOpen = useCallback(() => {
     const { name: newName, ip: newIp } = getNextClientIdentity(clients);
@@ -276,19 +254,18 @@ const ClientManagement = () => {
           focusClient={focusClient}
         />
       )}
-      <MemoizedContextMenu
-        isOpen={contextMenu.isOpen}
-        xPos={contextMenu.x}
-        yPos={contextMenu.y}
-        targetClient={contextMenu.client}
-        onClose={closeContextMenu}
-        actions={contextActions}
-        onExitLegacySuper={setLegacySuperClient}
-        superStatus={currentSuperData?.status}
-        superLoading={!currentSuperData}
-        superError={currentSuperData?.error}
-        targetImage={masters.find((image) => image.name === contextMenu.client?.master || image.id === contextMenu.client?.master)}
-      />
+      {contextMenu.isOpen && contextMenu.client && (
+        <ClientActionsMenu
+          key={contextMenu.requestId}
+          xPos={contextMenu.x}
+          yPos={contextMenu.y}
+          targetClient={contextMenu.client}
+          onClose={closeContextMenu}
+          actions={contextActions}
+          onExitLegacySuper={setLegacySuperClient}
+          targetImage={masters.find((image) => image.name === contextMenu.client.master || image.id === contextMenu.client.master)}
+        />
+      )}
       {legacySuperClient && (
         <LegacySuperExitDialog
           client={clients.find((item) => item.id === legacySuperClient.id) || legacySuperClient}

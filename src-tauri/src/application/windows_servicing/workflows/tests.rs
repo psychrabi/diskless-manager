@@ -80,11 +80,12 @@ fn planned_revision(
 /// test client's own PCI location is in the image.
 fn image_with_donor_adapter() -> WindowsBootInventory {
     let donor = "ven_10ec&dev_8125&subsys_b0021f4c&rev_05";
+    let instance = format!("{donor}\\4&d1e2f3a4&0&30");
     let mut enum_pci_services = std::collections::BTreeMap::new();
-    enum_pci_services.insert(donor.to_string(), ["rt640x64".to_string()].into());
+    enum_pci_services.insert(instance.clone(), ["rt640x64".to_string()].into());
     let mut enum_pci_driver_classes = std::collections::BTreeMap::new();
     enum_pci_driver_classes.insert(
-        donor.to_string(),
+        instance.clone(),
         "{4d36e972-e325-11ce-bfc1-08002be10318}\\0001".to_string(),
     );
     WindowsBootInventory {
@@ -101,7 +102,7 @@ fn image_with_donor_adapter() -> WindowsBootInventory {
         enum_pci_devices: vec![donor.into()],
         // The capture machine's PCI location, which is neither test
         // client's own instance.
-        enum_pci_instance_paths: vec![format!("{donor}\\4&D1E2F3A4&0&30")],
+        enum_pci_instance_paths: vec![instance],
         enum_pci_services,
         enum_pci_driver_classes,
         critical_device_database: Vec::new(),
@@ -295,6 +296,7 @@ fn offline_dism_refuses_an_image_without_a_driver_binding_for_the_instance() {
         WindowsDriverInstallStrategy::OfflineDism,
     )
     .unwrap();
+    assert!(scope.boot_arm.require_boot_nic_identity);
     let error = build_windows_boot_arm_plan(&image, &scope.boot_arm).unwrap_err();
     assert!(
         format!("{error:#}").contains("no installed rt640x64 adapter"),
@@ -309,6 +311,8 @@ fn offline_dism_refuses_an_image_without_a_driver_binding_for_the_instance() {
         WindowsDriverInstallStrategy::NexbootBootTime,
     )
     .unwrap();
+    assert!(!scope.boot_arm.require_boot_nic_identity);
+    assert!(scope.boot_arm.require_boot_nic_binding);
     assert!(build_windows_boot_arm_plan(&image, &scope.boot_arm).is_ok());
 }
 

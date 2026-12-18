@@ -119,32 +119,35 @@ impl ImageService {
             .filter(|image| matches!(image.status.as_str(), "draft" | "verifying"))
             .map(|image| image.id.clone())
             .collect();
-        images.retain(|image| !matches!(image.status.as_str(), "draft" | "verifying"));
         images.retain(|image| {
-            image
-                .parent_id
-                .as_ref()
-                .map_or(true, |parent| !hidden.contains(parent))
+            !hidden.contains(image.id.as_str())
+                && image
+                    .parent_id
+                    .as_deref()
+                    .map_or(true, |parent| !hidden.contains(parent))
         });
         if images.is_empty() {
             return Ok(images);
         }
-        let names: Vec<String> = images
+
+        let names_by_id: HashMap<&str, &str> = images
+            .iter()
+            .map(|image| (image.id.as_str(), image.name.as_str()))
+            .collect();
+        let names = images
             .iter()
             .map(|image| {
-                if image.kind == ImageKind::Snapshot {
-                    let parent = images
-                        .iter()
-                        .find(|parent| Some(&parent.id) == image.parent_id.as_ref())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("snapshot '{}' has no parent image", image.name)
-                        })?;
-                    Ok(format!("{}@{}", parent.name, image.name))
-                } else {
-                    Ok(image.name.clone())
+                if image.kind != ImageKind::Snapshot {
+                    return Ok(image.name.clone());
                 }
+                let parent = image
+                    .parent_id
+                    .as_deref()
+                    .and_then(|id| names_by_id.get(id))
+                    .with_context(|| format!("snapshot '{}' has no parent image", image.name))?;
+                Ok(format!("{parent}@{}", image.name))
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
         let backend = self.backend.clone();
         let present = tokio::task::spawn_blocking(move || backend.check_presence(&names))
             .await

@@ -41,7 +41,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { useCallback, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import CreateSnapshotModal from "./CreateSnapshotModal";
 import ImageHealthDialog from "./ImageHealthDialog";
 import ImageSshModal from "./ImageSshModal";
@@ -67,29 +67,64 @@ const FILTERS = [
   { id: "linux", label: "Linux" },
 ];
 
+function ImageActionDialog({ action, masters, onClose }) {
+  const { kind, image } = action;
+  const onOpenChange = (open) => {
+    if (!open) onClose();
+  };
+
+  switch (kind) {
+    case "snapshots": {
+      // Snapshot operations refresh the catalog while this dialog is open.
+      const current = masters.find((master) => master.name === image.name);
+      return (
+        <Dialog open onOpenChange={onOpenChange}>
+          <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
+            <DialogHeader>
+              <DialogTitle>Snapshots{current ? ` · ${current.name}` : ""}</DialogTitle>
+              <DialogDescription>
+                Review the snapshot chain and restore this image to an earlier point.
+              </DialogDescription>
+            </DialogHeader>
+            {current?.snapshots?.length ? (
+              <SnapshotsList master={current} />
+            ) : (
+              <p className="py-6 text-center text-sm text-muted-foreground">
+                No snapshots are available for this image.
+              </p>
+            )}
+          </DialogContent>
+        </Dialog>
+      );
+    }
+    case "createSnapshot":
+      return <CreateSnapshotModal openSnapshotCreateModal setOpenSnapshotCreateModal={onOpenChange} selectedImage={image} />;
+    case "ssh":
+      return <ImageSshModal image={image} onClose={onClose} />;
+    case "rename":
+      return <RenameImageModal openRenameModal setOpenRenameModal={onOpenChange} selectedImage={image} />;
+    case "resize":
+      return <ResizeImageModal openResizeModal setOpenResizeModal={onOpenChange} selectedImage={image} />;
+    case "copy":
+      return <CopyImageModal openCopyModal setOpenCopyModal={onOpenChange} selectedImage={image} />;
+    case "versions":
+      return <ImageVersionModal openVersionModal setOpenVersionModal={onOpenChange} selectedImage={image} />;
+    case "health":
+      return <ImageHealthDialog open onOpenChange={onOpenChange} image={image} />;
+    default:
+      return null;
+  }
+}
+
 export const ImagesList = ({ masters, canManageSsh }) => {
   const { setDefaultMaster, handleDeleteImage } = useMasterManager();
-  const [openSnapshotCreateModal, setOpenSnapshotCreateModal] = useState(false);
-  const [selectedImage, setSelectedImage] = useState("");
-  const [openRenameModal, setOpenRenameModal] = useState(false);
-  const [resizeTarget, setResizeTarget] = useState(null);
-  const [recoveryImageName, setRecoveryImageName] = useState(null);
-  const [sshImage, setSshImage] = useState(null);
-  const [healthImage, setHealthImage] = useState(null);
-  const [openVersionModal, setOpenVersionModal] = useState(false);
-  const [openCopyModal, setOpenCopyModal] = useState(false);
+  const [activeAction, setActiveAction] = useState(null);
   const [query, setQuery] = useState("");
   const [osFilter, setOsFilter] = useState("all");
 
-  const handleCreateSnapshot = useCallback((image) => {
-    setSelectedImage(image);
-    setOpenSnapshotCreateModal(true);
-  }, []);
-
-  const handleRenameImage = useCallback((image) => {
-    setSelectedImage(image);
-    setOpenRenameModal(true);
-  }, []);
+  const openAction = (kind, image) => setActiveAction({ kind, image });
+  // A delayed completion may only dismiss the dialog that launched it.
+  const closeAction = () => setActiveAction((current) => current === activeAction ? null : current);
 
   const filteredMasters = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -100,10 +135,6 @@ export const ImagesList = ({ masters, canManageSsh }) => {
       return `${master.name} ${master.path} ${master.clone_origin ?? ""}`.toLowerCase().includes(needle);
     });
   }, [masters, osFilter, query]);
-
-  const recoveryImage = masters.find(
-    (master) => master.name === recoveryImageName
-  );
 
   return (
     <>
@@ -207,7 +238,7 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                           size="sm"
                           icon={History}
                           className="hidden md:inline-flex"
-                          onClick={() => setRecoveryImageName(master.name)}
+                          onClick={() => openAction("snapshots", master)}
                           title={`Snapshots for ${master.name}`}
                         >
                           Snapshots ({master.snapshots?.length ?? 0})
@@ -216,10 +247,7 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                           variant="outline"
                           size="sm"
                           icon={Boxes}
-                          onClick={() => {
-                            setSelectedImage(master);
-                            setOpenVersionModal(true);
-                          }}
+                          onClick={() => openAction("versions", master)}
                           title={`Published versions of ${master.name}`}
                         >
                           Versions
@@ -238,7 +266,7 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                             <span className="md:hidden">Snapshots ({master.snapshots?.length ?? 0}) &amp; more</span><span className="hidden md:inline">More actions</span>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end" className="min-w-44">
-                            <DropdownMenuItem className="md:hidden" onClick={() => setRecoveryImageName(master.name)}>
+                            <DropdownMenuItem className="md:hidden" onClick={() => openAction("snapshots", master)}>
                               <History /> Snapshots ({master.snapshots?.length ?? 0})
                             </DropdownMenuItem>
                             <DropdownMenuItem
@@ -248,39 +276,36 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                               <Star />
                               {master.is_default ? "Default image" : "Set as default"}
                             </DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => setHealthImage(master)}>
+                            <DropdownMenuItem onClick={() => openAction("health", master)}>
                               <ShieldCheck />
                               Check health
                             </DropdownMenuItem>
                             <DropdownMenuItem
-                              onClick={() => handleCreateSnapshot(master)}
+                              onClick={() => openAction("createSnapshot", master)}
                               disabled={master.status !== "ready"}
                             >
                               <PlusCircle />
                               New snapshot
                             </DropdownMenuItem>
                             {canManageSsh && master.status === "ready" && (
-                              <DropdownMenuItem onClick={() => setSshImage(master)}>
+                              <DropdownMenuItem onClick={() => openAction("ssh", master)}>
                                 <Terminal />
                                 SSH settings
                               </DropdownMenuItem>
                             )}
-                            <DropdownMenuItem onClick={() => handleRenameImage(master)}>
+                            <DropdownMenuItem onClick={() => openAction("rename", master)}>
                               <Edit />
                               Rename image
                             </DropdownMenuItem>
                             <DropdownMenuItem
-                              onClick={() => setResizeTarget(master)}
+                              onClick={() => openAction("resize", master)}
                               disabled={master.status !== "ready"}
                             >
                               <Maximize2 />
                               Increase size
                             </DropdownMenuItem>
                             <DropdownMenuItem
-                              onClick={() => {
-                                setSelectedImage(master);
-                                setOpenCopyModal(true);
-                              }}
+                              onClick={() => openAction("copy", master)}
                               disabled={master.status !== "ready"}
                             >
                               <Copy />
@@ -307,72 +332,14 @@ export const ImagesList = ({ masters, canManageSsh }) => {
         )}
       </div>
 
-      <Dialog
-        open={Boolean(recoveryImageName)}
-        onOpenChange={(open) => !open && setRecoveryImageName(null)}
-      >
-        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
-          <DialogHeader>
-            <DialogTitle>
-              Snapshots{recoveryImage ? ` · ${recoveryImage.name}` : ""}
-            </DialogTitle>
-            <DialogDescription>
-              Review the snapshot chain and restore this image to an earlier point.
-            </DialogDescription>
-          </DialogHeader>
-          {recoveryImage?.snapshots?.length ? (
-            <SnapshotsList master={recoveryImage} />
-          ) : (
-            <p className="py-6 text-center text-sm text-muted-foreground">
-              No snapshots are available for this image.
-            </p>
-          )}
-        </DialogContent>
-      </Dialog>
-
-      {openSnapshotCreateModal && (
-        <CreateSnapshotModal
-          openSnapshotCreateModal={openSnapshotCreateModal}
-          setOpenSnapshotCreateModal={setOpenSnapshotCreateModal}
-          selectedImage={selectedImage}
+      {activeAction && (
+        <ImageActionDialog
+          key={`${activeAction.kind}:${activeAction.image.id}`}
+          action={activeAction}
+          masters={masters}
+          onClose={closeAction}
         />
       )}
-      {sshImage && <ImageSshModal image={sshImage} onClose={() => setSshImage(null)} />}
-      {openRenameModal && (
-        <RenameImageModal
-          openRenameModal={openRenameModal}
-          setOpenRenameModal={setOpenRenameModal}
-          selectedImage={selectedImage}
-        />
-      )}
-      {resizeTarget && (
-        <ResizeImageModal
-          openResizeModal={Boolean(resizeTarget)}
-          setOpenResizeModal={(open) => {
-            if (!open) setResizeTarget(null);
-          }}
-          selectedImage={resizeTarget}
-        />
-      )}
-      {openCopyModal && (
-        <CopyImageModal
-          openCopyModal={openCopyModal}
-          setOpenCopyModal={setOpenCopyModal}
-          selectedImage={selectedImage}
-        />
-      )}
-      {openVersionModal && (
-        <ImageVersionModal
-          openVersionModal={openVersionModal}
-          setOpenVersionModal={setOpenVersionModal}
-          selectedImage={selectedImage}
-        />
-      )}
-      <ImageHealthDialog
-        open={Boolean(healthImage)}
-        onOpenChange={(nextOpen) => !nextOpen && setHealthImage(null)}
-        image={healthImage}
-      />
     </>
   );
 };

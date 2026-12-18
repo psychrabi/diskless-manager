@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { useMasterManager } from "./useMasterManager";
 
@@ -27,7 +27,6 @@ beforeEach(() => {
 it("shows success after deleting snapshot even when API has no message", async () => {
   const { result } = renderHook(() => useMasterManager());
   await act(() => result.current.handleDeleteSnapshot("ready", "diskless/windows"));
-  await act(async () => {});
   expect(mocks.deleteSnapshot).toHaveBeenCalledWith("diskless/windows", "ready");
   expect(mocks.fetchMasters).toHaveBeenCalledOnce();
   expect(mocks.success).toHaveBeenCalledWith("Image Management", "Snapshot deleted successfully");
@@ -37,7 +36,6 @@ it("requires the snapshot name and skips deletion when canceled", async () => {
   mocks.confirm.mockResolvedValue(false);
   const { result } = renderHook(() => useMasterManager());
   await act(() => result.current.handleDeleteSnapshot("ready", "diskless/windows"));
-  await act(async () => {});
 
   expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
     confirmVariant: "destructive",
@@ -51,7 +49,6 @@ it("requires the snapshot name and skips deletion when canceled", async () => {
 it("requires the image name to be retyped before an image is deleted", async () => {
   const { result } = renderHook(() => useMasterManager());
   await act(() => result.current.handleDeleteImage({ id: "img-1", name: "diskless/windows", snapshots: [{ name: "a" }, { name: "b" }] }));
-  await act(async () => {});
 
   expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
     confirmVariant: "destructive",
@@ -66,7 +63,6 @@ it("shows an error when snapshot deletion fails", async () => {
   mocks.deleteSnapshot.mockRejectedValue(new Error("delete denied"));
   const { result } = renderHook(() => useMasterManager());
   await act(() => result.current.handleDeleteSnapshot("ready", "diskless/windows"));
-  await act(async () => {});
   expect(mocks.error).toHaveBeenCalledWith("delete denied");
 });
 
@@ -114,7 +110,6 @@ it("applies a snapshot to a new image and refreshes the list", async () => {
   const { result } = renderHook(() => useMasterManager());
 
   await act(() => result.current.handleApplySnapshot("stable", "pool/windows"));
-  await act(async () => {});
 
   expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
     showInput: true,
@@ -163,5 +158,34 @@ it("shows an error when applying a snapshot fails", async () => {
   await act(() => result.current.handleApplySnapshot("stable", "pool/windows"));
 
   expect(mocks.error).toHaveBeenCalledWith("image already exists");
+  expect(mocks.fetchMasters).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["set default", "setDefaultImage", (manager) => manager.setDefaultMaster("pool/windows")],
+  ["delete image", "deleteImage", (manager) => manager.handleDeleteImage({ id: "img-1", name: "pool/windows" })],
+])("waits for the catalog refresh after %s", async (_label, endpoint, perform) => {
+  const refresh = Promise.withResolvers();
+  mocks[endpoint].mockResolvedValue({ message: "Saved" });
+  mocks.fetchMasters.mockReturnValue(refresh.promise);
+  const { result } = renderHook(() => useMasterManager());
+  const finished = vi.fn();
+  const action = perform(result.current).then(finished);
+  await waitFor(() => expect(mocks.fetchMasters).toHaveBeenCalledOnce());
+  expect(finished).not.toHaveBeenCalled();
+  expect(mocks.success).not.toHaveBeenCalled();
+  await act(async () => {
+    refresh.resolve();
+    await action;
+  });
+  expect(finished).toHaveBeenCalledOnce();
+  expect(mocks.success).toHaveBeenCalledOnce();
+});
+
+it("does not mutate or refresh if image deletion is canceled", async () => {
+  mocks.confirm.mockResolvedValue(false);
+  const { result } = renderHook(() => useMasterManager());
+  await act(() => result.current.handleDeleteImage({ id: "img-1", name: "pool/windows" }));
+  expect(mocks.deleteImage).not.toHaveBeenCalled();
   expect(mocks.fetchMasters).not.toHaveBeenCalled();
 });

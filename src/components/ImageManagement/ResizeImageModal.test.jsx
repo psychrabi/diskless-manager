@@ -64,3 +64,22 @@ it("rejects a size that is not larger than the current size", async () => {
   ).toBeInTheDocument();
   expect(mocks.resizeImage).not.toHaveBeenCalled();
 });
+
+it("keeps the form and entered size on failure, then allows retry", async () => {
+  mocks.resizeImage.mockRejectedValueOnce(new Error("Storage unavailable"))
+    .mockResolvedValueOnce({ ...image, size_gb: 100 });
+  const setOpenResizeModal = vi.fn();
+  render(<ResizeImageModal openResizeModal setOpenResizeModal={setOpenResizeModal} selectedImage={image} />);
+  const input = screen.getByLabelText("New size (GB)");
+  fireEvent.change(input, { target: { value: "100" } });
+  fireEvent.click(screen.getByRole("button", { name: "Increase Size" }));
+  await waitFor(() => expect(mocks.error).toHaveBeenCalledWith("Image Management", "Failed to resize image: Storage unavailable"));
+  expect(input).toHaveValue(100);
+  expect(mocks.fetchMasters).not.toHaveBeenCalled();
+  expect(setOpenResizeModal).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Increase Size" }));
+  await waitFor(() => expect(setOpenResizeModal).toHaveBeenCalledWith(false));
+  expect(mocks.resizeImage.mock.calls).toEqual([["image-1", 100], ["image-1", 100]]);
+  expect(mocks.fetchMasters).toHaveBeenCalledOnce();
+});

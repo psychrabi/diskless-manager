@@ -1,30 +1,27 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { useClientActions } from "./useClientActions.js";
 
 const mocks = vi.hoisted(() => ({
   confirm: vi.fn(), success: vi.fn(), error: vi.fn(), info: vi.fn(),
-  updateClient: vi.fn(), deleteClient: vi.fn(), createSnapshot: vi.fn(),
+  updateClient: vi.fn(), deleteClient: vi.fn(),
   requestInventoryBoot: vi.fn(),
   enterSuper: vi.fn(), saveSuper: vi.fn(), discardSuper: vi.fn(),
 }));
 vi.mock("@/contexts/confirmDialog", () => ({ useConfirm: () => mocks.confirm }));
 vi.mock("@/store/useToastStore", () => ({ useToastStore: () => ({ success: mocks.success, error: mocks.error, info: mocks.info }) }));
 vi.mock("../api/modules/clients", () => ({ updateClient: mocks.updateClient, deleteClient: mocks.deleteClient, enterSuper: mocks.enterSuper, saveSuper: mocks.saveSuper, discardSuper: mocks.discardSuper }));
-vi.mock("../api/modules/images", () => ({ createSnapshot: mocks.createSnapshot }));
-vi.mock("../api/modules/networkDrivers", () => ({ requestInventoryBoot: mocks.requestInventoryBoot }));
+vi.mock("@/api/modules/clientProvisioning", () => ({ requestInventoryBoot: mocks.requestInventoryBoot }));
 
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.confirm.mockResolvedValue("save-now");
-  mocks.createSnapshot.mockResolvedValue({ message: "Snapshot created" });
   mocks.updateClient.mockResolvedValue({});
 });
 
 it("saves an active managed Super session through the lifecycle API", async () => {
   const fetchData = vi.fn();
-  const closeContextMenu = vi.fn();
-  const { result } = renderHook(() => useClientActions(fetchData, closeContextMenu));
+  const { result } = renderHook(() => useClientActions({ refresh: fetchData }));
 
   await act(() => result.current.saveSuper(
     { id: "client-1", name: "PC001", status: "Offline" },
@@ -33,7 +30,6 @@ it("saves an active managed Super session through the lifecycle API", async () =
 
   expect(mocks.saveSuper).toHaveBeenCalledWith("client-1");
   expect(fetchData).toHaveBeenCalledOnce();
-  expect(closeContextMenu).toHaveBeenCalledOnce();
 });
 
 it("retries the recorded save without allowing it to be discarded", async () => {
@@ -93,28 +89,26 @@ it("requests an inventory boot after confirmation", async () => {
   mocks.confirm.mockResolvedValue(true);
   mocks.requestInventoryBoot.mockResolvedValue({ message: "Inventory boot requested for 'PC009'" });
   const fetchData = vi.fn();
-  const closeContextMenu = vi.fn();
-  const { result } = renderHook(() => useClientActions(fetchData, closeContextMenu));
+  const { result } = renderHook(() => useClientActions({ refresh: fetchData }));
 
   await act(() => result.current.inventoryBoot({ id: "client-9", name: "PC009" }));
 
   expect(mocks.requestInventoryBoot).toHaveBeenCalledWith("client-9");
   expect(mocks.success).toHaveBeenCalledWith("Client Management", "Inventory boot requested for 'PC009'");
   expect(fetchData).toHaveBeenCalledOnce();
-  expect(closeContextMenu).toHaveBeenCalledOnce();
 });
 
 it("surfaces inventory boot failures without refreshing", async () => {
   mocks.confirm.mockResolvedValue(true);
   mocks.requestInventoryBoot.mockRejectedValue(new Error("already provisioned"));
   const fetchData = vi.fn();
-  const { result } = renderHook(() => useClientActions(fetchData, vi.fn()));
+  const { result } = renderHook(() => useClientActions({ refresh: fetchData }));
 
   await act(() => result.current.inventoryBoot({ id: "client-9", name: "PC009" }));
 
   expect(mocks.error).toHaveBeenCalledWith(
     "Client Management",
-    "Failed to execute inventoryBoot: already provisioned"
+    "Failed to request inventory boot: already provisioned"
   );
   expect(fetchData).not.toHaveBeenCalled();
 });
@@ -122,14 +116,12 @@ it("surfaces inventory boot failures without refreshing", async () => {
 it("starts a confirmed disposable verification session through the Super API", async () => {
   mocks.confirm.mockResolvedValue(true);
   const fetchData = vi.fn();
-  const closeContextMenu = vi.fn();
-  const { result } = renderHook(() => useClientActions(fetchData, closeContextMenu));
+  const { result } = renderHook(() => useClientActions({ refresh: fetchData }));
 
   await act(() => result.current.startSuper({ id: "client-1", name: "PC001", status: "Offline" }, true));
 
   expect(mocks.enterSuper).toHaveBeenCalledWith("client-1", { verification_only: true, confirmed: true });
   expect(fetchData).toHaveBeenCalledOnce();
-  expect(closeContextMenu).toHaveBeenCalledOnce();
 });
 
 it("does not save a verification-only session", async () => {
@@ -178,7 +170,6 @@ it("requires the client name to be retyped before a client is deleted", async ()
   const { result } = renderHook(() => useClientActions());
 
   await act(() => result.current.delete({ id: "client-1", name: "PC001", status: "Offline" }));
-  await act(async () => {});
 
   expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
     confirmVariant: "destructive",
@@ -190,14 +181,11 @@ it("requires the client name to be retyped before a client is deleted", async ()
 
 it("does not delete a client when the confirmation is declined", async () => {
   mocks.confirm.mockResolvedValue(false);
-  const closeContextMenu = vi.fn();
-  const { result } = renderHook(() => useClientActions(vi.fn(), closeContextMenu));
+  const { result } = renderHook(() => useClientActions());
 
   await act(() => result.current.delete({ id: "client-1", name: "PC001", status: "Offline" }));
-  await act(async () => {});
 
   expect(mocks.deleteClient).not.toHaveBeenCalled();
-  expect(closeContextMenu).toHaveBeenCalled();
 });
 
 it.each([{ direct_master: true }, { isolated: true }])("asks for a release name for snapshot-based Super saves (%o)", async (sessionType) => {
@@ -212,4 +200,51 @@ it.each([{ direct_master: true }, { isolated: true }])("asks for a release name 
     inputLabel: "Snapshot name",
   }));
   expect(mocks.saveSuper).toHaveBeenCalledWith("client-1", "driver-update");
+});
+
+it.each([true, "other name"])("does not accept %j as the typed delete confirmation", async (answer) => {
+  mocks.confirm.mockResolvedValue(answer);
+  const { result } = renderHook(() => useClientActions());
+  await act(() => result.current.delete({ id: "client-1", name: "PC001", status: "Offline" }));
+  expect(mocks.deleteClient).not.toHaveBeenCalled();
+});
+
+it.each([true, "", "  "])("requires a nonempty snapshot name for a new snapshot-based Super save (%j)", async (answer) => {
+  mocks.confirm.mockResolvedValue(answer);
+  const { result } = renderHook(() => useClientActions());
+  await act(() => result.current.saveSuper(
+    { id: "client-1", status: "Offline" },
+    { session: { state: "active", isolated: true } },
+  ));
+  expect(mocks.saveSuper).not.toHaveBeenCalled();
+  expect(mocks.error).toHaveBeenCalledWith("Client Management", "Enter a snapshot name.");
+});
+
+it("retries a pending discard without calling Save or starting a new session", async () => {
+  const { result } = renderHook(() => useClientActions());
+  const client = { id: "client-1", status: "Offline" };
+  const status = { session: { state: "recovery_required", resume_state: "discarding" } };
+  await act(() => result.current.startSuper(client, false, status));
+  await act(() => result.current.saveSuper(client, status));
+  await act(() => result.current.discardSuper(client, status));
+  expect(mocks.confirm).toHaveBeenCalledOnce();
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({ title: "Retry Super Discard" }));
+  expect(mocks.enterSuper).not.toHaveBeenCalled();
+  expect(mocks.saveSuper).not.toHaveBeenCalled();
+  expect(mocks.discardSuper).toHaveBeenCalledWith("client-1");
+});
+
+it("waits for reset-to-clean refresh and reports a refresh failure separately", async () => {
+  const pending = Promise.withResolvers();
+  const refresh = vi.fn(() => pending.promise);
+  const { result } = renderHook(() => useClientActions({ refresh }));
+  const finished = vi.fn();
+  const action = result.current.resetToClean({ id: "client-1", status: "Offline", keep_writeback: false }).then(finished);
+  await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  expect(mocks.updateClient).toHaveBeenCalledWith("client-1", { action: "reset_clean" });
+  expect(finished).not.toHaveBeenCalled();
+  pending.reject(new Error("list unavailable"));
+  await action;
+  expect(mocks.success).toHaveBeenCalledOnce();
+  expect(mocks.error).toHaveBeenCalledWith("Client Management", "Action completed, but client data could not be refreshed: list unavailable");
 });

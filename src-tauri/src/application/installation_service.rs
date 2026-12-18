@@ -1580,6 +1580,7 @@ impl InstallationService {
                 &package_ids,
                 &boot_nic_groups,
                 &boot_nic_instances,
+                crate::infrastructure::pxe::BootNicIdentitySource::LiveWinPe,
             )?;
             let bundle = if package_ids.is_empty() {
                 None

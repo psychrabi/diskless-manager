@@ -1,13 +1,10 @@
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Input as TextInput } from "@/components/ui/input";
-import { useAppStore } from "@/store/useAppStore";
-import { useToastStore } from "@/store/useToastStore";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { Save } from "lucide-react";
-import { useForm } from "react-hook-form";
 import z from "zod";
 import { Button, Modal } from "@/components/ui";
+import { useImageForm } from "./useImageForm";
 import { createSnapshot } from "@/api/modules/images";
 
 const snapshotSchema = z.object({
@@ -19,41 +16,28 @@ const CreateSnapshotModal = ({
   setOpenSnapshotCreateModal,
   selectedImage,
 }) => {
-  const fetchMasters = useAppStore((state) => state.fetchMasters);
-  const { success, error } = useToastStore();
   const {
     register,
-    handleSubmit,
     formState: { errors, isSubmitting },
-    reset
-  } = useForm({
-    resolver: zodResolver(snapshotSchema),
+    submit,
+    close,
+  } = useImageForm({
+    schema: snapshotSchema,
+    defaultValues: { name: "" },
+    save: ({ name }) => createSnapshot(selectedImage.id, name),
+    successMessage: () => "Snapshot created successfully",
+    failurePrefix: "Failed to create snapshot",
+    onClose: () => setOpenSnapshotCreateModal(false),
   });
-
-  const onSubmit = async (data) => {
-    if (!selectedImage) return;
-    try {
-      await createSnapshot(selectedImage.id, data.name)
-      success("Image Management", `Snapshot created successfully`);
-      await fetchMasters();
-      reset();
-      setOpenSnapshotCreateModal(false);
-    } catch (err) {
-      error(
-        `Failed to create snapshot: ${err || "An unknown error occurred"
-        }`
-      );
-    }
-  };
 
   return (
     <Modal
       isOpen={openSnapshotCreateModal}
-      onClose={() => setOpenSnapshotCreateModal(false)}
+      onClose={close}
       title={`Create Snapshot for ${selectedImage.name}`}
       size="2xl"
     >
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-2">
+      <form onSubmit={submit} className="space-y-2">
         <Field>
           <FieldLabel htmlFor="name">
             Snapshot Name
@@ -85,7 +69,7 @@ const CreateSnapshotModal = ({
           <Button
             type="button"
             variant="destructive"
-            onClick={() => setOpenSnapshotCreateModal(false)}
+            onClick={close}
             disabled={isSubmitting}
           >
             Cancel

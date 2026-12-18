@@ -22,9 +22,23 @@ export const useMasterManager = () => {
   const confirm = useConfirm();
   const fetchMasters = useAppStore((state) => state.fetchMasters);
 
+  const runAction = useCallback(async (action) => {
+    try {
+      await action();
+    } catch (err) {
+      error(err?.error || err?.message || String(err));
+    }
+  }, [error]);
+
+  const mutateAndRefresh = useCallback(async (mutate) => {
+    const response = await mutate();
+    await fetchMasters();
+    return response;
+  }, [fetchMasters]);
+
   const handleDeleteSnapshot = useCallback(async (snapshot, image) => {
     if (!snapshot || !image) return;
-    try {
+    return runAction(async () => {
       const ok = await confirm({
         title: "Delete Snapshot",
         description: `This permanently deletes the snapshot "${snapshot}" for image "${image}". Any clone restored from it loses that path back. This cannot be undone.`,
@@ -39,16 +53,13 @@ export const useMasterManager = () => {
       });
       if (!ok) return;
 
-      const response = await deleteSnapshot(image, snapshot);
-      await fetchMasters();
+      const response = await mutateAndRefresh(() => deleteSnapshot(image, snapshot));
       success(
         "Image Management",
-        response.message || "Snapshot deleted successfully"
+        response?.message || "Snapshot deleted successfully"
       );
-    } catch (err) {
-      error(err?.error || err?.message || String(err));
-    }
-  }, [confirm, fetchMasters, success, error]);
+    });
+  }, [confirm, mutateAndRefresh, runAction, success]);
 
   const handleRollbackSnapshot = useCallback(async (snapshot, image, newerSnapshots = []) => {
     if (!snapshot || !image) return;
@@ -58,7 +69,7 @@ export const useMasterManager = () => {
           newerNames.length === 1 ? "" : "s"
         }: ${newerNames.join(", ")}.`
       : "No newer snapshots will be deleted.";
-    try {
+    return runAction(async () => {
       const ok = await confirm({
         title: "Rollback Snapshot",
         description: `Restore image "${image}" to snapshot "${snapshot}"? ${newerSummary} Clients assigned to newer snapshots must be reassigned first. This cannot be undone.`,
@@ -68,17 +79,14 @@ export const useMasterManager = () => {
         size: "2xl",
       });
       if (!ok) return;
-      const response = await rollbackImageSnapshot(image, snapshot, newerNames);
-      await fetchMasters();
-      if (response.message) success(response.message);
-    } catch (err) {
-      error(err?.error || err?.message || String(err));
-    }
-  }, [confirm, fetchMasters, success, error]);
+      const response = await mutateAndRefresh(() => rollbackImageSnapshot(image, snapshot, newerNames));
+      if (response?.message) success(response.message);
+    });
+  }, [confirm, mutateAndRefresh, runAction, success]);
 
   const handleApplySnapshot = useCallback(async (snapshot, image) => {
     if (!snapshot || !image) return;
-    try {
+    return runAction(async () => {
       const answer = await confirm({
         title: "Apply Snapshot",
         description: `Create a new master image from snapshot "${snapshot}" of "${image}"? The current image, newer snapshots, and all client assignments are left unchanged. Assign clients to the new image afterwards.`,
@@ -97,62 +105,45 @@ export const useMasterManager = () => {
         return;
       }
 
-      const created = await applySnapshot(image, snapshot, newName);
-      await fetchMasters();
+      const created = await mutateAndRefresh(() => applySnapshot(image, snapshot, newName));
       success(
         "Image Management",
         `Created ${created?.name || newName} from snapshot "${snapshot}"`
       );
-    } catch (err) {
-      error(err?.error || err?.message || String(err));
-    }
-  }, [confirm, fetchMasters, success, error]);
+    });
+  }, [confirm, error, mutateAndRefresh, runAction, success]);
 
-  const setDefaultMaster = useCallback(async (masterName) => {
-    setDefaultImage(masterName)
-      .then(async (response) => {
-        await fetchMasters();
-        if (response.message) success(response.message);
-      })
-      .catch((err) => {
-        error(err?.error || String(err));
-      });
-  }, [fetchMasters, success, error]);
+  const setDefaultMaster = useCallback((masterName) => runAction(async () => {
+    const response = await mutateAndRefresh(() => setDefaultImage(masterName));
+    if (response?.message) success(response.message);
+  }), [mutateAndRefresh, runAction, success]);
 
   const handleDeleteImage = useCallback(async (image) => {
     if (!image) return;
     const recoveryPoints = image.snapshots?.length ?? 0;
-    confirm({
-      title: "Delete Image",
-      description: `This permanently deletes the image "${image.name}"${
-        recoveryPoints
-          ? ` and its ${recoveryPoints} snapshot${recoveryPoints === 1 ? "" : "s"}`
-          : ""
-      }, including every ZFS dataset behind it. Clients assigned to it must be reassigned before they can boot. This cannot be undone.`,
-      confirmText: "Delete Image",
-      cancelText: "Cancel",
-      confirmVariant: "destructive",
-      size: "2xl",
-      showInput: true,
-      inputLabel: "Image name",
-      requireTyping: true,
-      typingValue: image.name,
-    })
-      .then(async (ok) => {
-        if (!ok) return;
-
-        try {
-          await deleteImage(image.id);
-          success("Image Management", "Image deleted successfully");
-          await fetchMasters();
-        } catch (err) {
-          error(err?.message || err?.error || String(err));
-        }
-      })
-      .catch((err) => {
-        console.error("Confirmation dialog error:", err);
+    return runAction(async () => {
+      const ok = await confirm({
+        title: "Delete Image",
+        description: `This permanently deletes the image "${image.name}"${
+          recoveryPoints
+            ? ` and its ${recoveryPoints} snapshot${recoveryPoints === 1 ? "" : "s"}`
+            : ""
+        }, including every ZFS dataset behind it. Clients assigned to it must be reassigned before they can boot. This cannot be undone.`,
+        confirmText: "Delete Image",
+        cancelText: "Cancel",
+        confirmVariant: "destructive",
+        size: "2xl",
+        showInput: true,
+        inputLabel: "Image name",
+        requireTyping: true,
+        typingValue: image.name,
       });
-  }, [confirm, fetchMasters, success, error]);
+      if (!ok) return;
+
+      await mutateAndRefresh(() => deleteImage(image.id));
+      success("Image Management", "Image deleted successfully");
+    });
+  }, [confirm, mutateAndRefresh, runAction, success]);
 
   return {
     handleDeleteSnapshot,
