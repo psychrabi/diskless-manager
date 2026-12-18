@@ -2,21 +2,16 @@ import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui
 import { DialogFooter } from "@/components/ui/dialog";
 import { Input as TextInput } from "@/components/ui/input";
 import { resizeImage } from "@/api/modules/images";
-import { useAppStore } from "@/store/useAppStore";
-import { useToastStore } from "@/store/useToastStore";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { Maximize2 } from "lucide-react";
-import { useForm } from "react-hook-form";
 import z from "zod";
 import { Button, Modal } from "@/components/ui";
+import { useImageForm } from "./useImageForm";
 
 const ResizeImageModal = ({
   openResizeModal,
   setOpenResizeModal,
   selectedImage,
 }) => {
-  const fetchMasters = useAppStore((state) => state.fetchMasters);
-  const { success, error } = useToastStore();
   const currentSize = Number(selectedImage?.size_gb) || 0;
 
   const resizeImageSchema = z.object({
@@ -31,48 +26,26 @@ const ResizeImageModal = ({
 
   const {
     register,
-    handleSubmit,
     formState: { errors, isSubmitting },
-    reset,
-  } = useForm({
-    resolver: zodResolver(resizeImageSchema),
-    defaultValues: {
-      newSizeGb: "",
-    },
+    submit,
+    close,
+  } = useImageForm({
+    schema: resizeImageSchema,
+    defaultValues: { newSizeGb: "" },
+    save: ({ newSizeGb }) => resizeImage(selectedImage.id, newSizeGb),
+    successMessage: ({ newSizeGb }) => `${selectedImage.name} increased to ${newSizeGb} GB`,
+    failurePrefix: "Failed to resize image",
+    onClose: () => setOpenResizeModal(false),
   });
-
-  const onSubmit = async (data) => {
-    if (!selectedImage) return;
-    try {
-      await resizeImage(selectedImage.id, data.newSizeGb);
-      success(
-        "Image Management",
-        `${selectedImage.name} increased to ${data.newSizeGb} GB`
-      );
-      await fetchMasters();
-      reset();
-      setOpenResizeModal(false);
-    } catch (err) {
-      error(
-        "Image Management",
-        `Failed to resize image: ${err?.message || err || "An unknown error occurred"}`
-      );
-    }
-  };
-
-  const handleClose = () => {
-    setOpenResizeModal(false);
-    reset();
-  };
 
   return (
     <Modal
       isOpen={openResizeModal}
-      onClose={handleClose}
+      onClose={close}
       title="Increase Image Size"
       size="xl"
     >
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+      <form onSubmit={submit} className="space-y-4">
         <div className="space-y-2">
           <FieldDescription>
             Increase the storage behind &quot;{selectedImage?.name}&quot; from{" "}
@@ -108,7 +81,7 @@ const ResizeImageModal = ({
           <Button
             type="button"
             variant="ghost"
-            onClick={handleClose}
+            onClick={close}
             disabled={isSubmitting}
           >
             Cancel

@@ -2,7 +2,7 @@ import { buttonVariants } from "@/components/ui/button-variants";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Card as ShadcnCard, CardContent, CardDescription, CardTitle } from "@/components/ui/card";
 import { Download, File, PlusCircle, Terminal, Wrench } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/contexts/auth";
 import { Link } from "react-router-dom";
 import { useAppStore } from "../../store/useAppStore";
@@ -17,7 +17,6 @@ import LinuxImageBuilderModal from "./LinuxImageBuilderModal";
 const ADMIN_HINT_ID = "image-admin-actions-hint";
 
 const ImageManagement = () => {
-  // Use a more specific selector to ensure re-renders
   const imageCatalog = useAppStore((state) => state.imageCatalog);
   const mastersError = useAppStore((state) => state.mastersError);
   const mastersLoaded = useAppStore((state) => state.mastersLoaded);
@@ -29,10 +28,14 @@ const ImageManagement = () => {
   const { error, success } = useToastStore();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
-  const [openImageCreateModal, setOpenImageCreateModal] = useState(false);
+  const [activeTool, setActiveTool] = useState(null);
   const [importing, setImporting] = useState(false);
-  const [windowsServicingOpen, setWindowsServicingOpen] = useState(false);
-  const [linuxImageBuilderOpen, setLinuxImageBuilderOpen] = useState(false);
+  const activePool = zpools[0];
+  const refreshCatalog = useCallback(
+    () => Promise.all([fetchMasters(), fetchImages()]),
+    [fetchMasters, fetchImages],
+  );
+  const closeTool = (tool) => setActiveTool((current) => current === tool ? null : current);
 
   // Check if there are any image disks (datasets with org.diskless:type=image)
   const hasImageDisk = datasets.some(
@@ -42,7 +45,7 @@ const ImageManagement = () => {
 
   const handleCreateImage = () => {
     if (hasImageDisk) {
-      setOpenImageCreateModal(true);
+      setActiveTool("create");
     }
   };
 
@@ -50,8 +53,7 @@ const ImageManagement = () => {
     setImporting(true);
     try {
       const result = await scanAndImportImages();
-      await Promise.all([fetchMasters(), fetchImages()]);
-      const activePool = zpools[0];
+      await refreshCatalog();
       if (activePool) {
         await fetchDatasets(activePool);
       }
@@ -68,7 +70,6 @@ const ImageManagement = () => {
     }
   };
 
-  const activePool = zpools[0];
   useEffect(() => {
     if (activePool) {
       fetchDatasets(activePool);
@@ -85,7 +86,7 @@ const ImageManagement = () => {
             <Button
               className="w-full sm:w-auto"
               variant="outline"
-              onClick={() => setWindowsServicingOpen(true)}
+              onClick={() => setActiveTool("windows")}
               icon={Wrench}
               disabled={!isAdmin}
               aria-describedby={isAdmin ? undefined : ADMIN_HINT_ID}
@@ -96,7 +97,7 @@ const ImageManagement = () => {
             <Button
               className="w-full sm:w-auto"
               variant="outline"
-              onClick={() => setLinuxImageBuilderOpen(true)}
+              onClick={() => setActiveTool("linux")}
               icon={Terminal}
               disabled={!isAdmin || !hasImageDisk}
               aria-describedby={isAdmin ? undefined : ADMIN_HINT_ID}
@@ -187,22 +188,22 @@ const ImageManagement = () => {
         ) : null}
         {imageCatalog.length > 0 && <ImagesList masters={imageCatalog} canManageSsh={isAdmin} />}
       </div>
-      {openImageCreateModal && (
+      {activeTool === "create" && (
         <CreateImageModal
-          openImageCreateModal={openImageCreateModal}
-          setOpenImageCreateModal={setOpenImageCreateModal}
+          openImageCreateModal
+          setOpenImageCreateModal={(open) => !open && closeTool("create")}
         />
       )}
       <WindowsServicingModal
-        isOpen={windowsServicingOpen}
-        onClose={() => setWindowsServicingOpen(false)}
-        onPrepared={() => Promise.all([fetchMasters(), fetchImages()])}
+        isOpen={activeTool === "windows"}
+        onClose={() => closeTool("windows")}
+        onPrepared={refreshCatalog}
       />
       {isAdmin && (
         <LinuxImageBuilderModal
-          isOpen={linuxImageBuilderOpen}
-          onClose={() => setLinuxImageBuilderOpen(false)}
-          onChanged={() => Promise.all([fetchMasters(), fetchImages()])}
+          isOpen={activeTool === "linux"}
+          onClose={() => closeTool("linux")}
+          onChanged={refreshCatalog}
         />
       )}
     </div>

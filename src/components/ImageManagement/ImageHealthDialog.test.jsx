@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import ImageHealthDialog from "./ImageHealthDialog";
 
@@ -81,4 +81,19 @@ it("offers a retry after a failed inspection", async () => {
 
   await waitFor(() => expect(mocks.getImageHealth).toHaveBeenCalledTimes(2));
   expect(await screen.findByText("Storage volume")).toBeInTheDocument();
+});
+
+it("ignores a previous image's health result after switching images", async () => {
+  const previous = Promise.withResolvers();
+  mocks.getImageHealth.mockReturnValueOnce(previous.promise).mockResolvedValueOnce({
+    ...health, checks: [{ ...health.checks[0], label: "Current image storage" }],
+  });
+  const onOpenChange = vi.fn();
+  const { rerender } = render(<ImageHealthDialog open onOpenChange={onOpenChange} image={{ id: "old", name: "tank/old" }} />);
+  await waitFor(() => expect(mocks.getImageHealth).toHaveBeenCalledWith("old"));
+  rerender(<ImageHealthDialog open onOpenChange={onOpenChange} image={{ id: "current", name: "tank/current" }} />);
+  expect(await screen.findByText("Current image storage")).toBeInTheDocument();
+  await act(async () => previous.resolve(health));
+  expect(screen.queryByText("Storage volume")).not.toBeInTheDocument();
+  expect(screen.getByText("Current image storage")).toBeInTheDocument();
 });

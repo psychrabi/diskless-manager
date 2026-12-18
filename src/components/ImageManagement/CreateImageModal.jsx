@@ -2,62 +2,39 @@ import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Input as TextInput } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
-import { useAppStore } from "@/store/useAppStore";
-import { useToastStore } from "@/store/useToastStore";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { Save } from "lucide-react";
-import { useForm } from "react-hook-form";
 import { Button, Modal } from "@/components/ui";
+import { useImageForm } from "./useImageForm";
 import { createImage } from "@/api/modules/images";
 import { imageSchema } from "@/schema";
-
-
 
 const CreateImageModal = ({
   openImageCreateModal,
   setOpenImageCreateModal,
 }) => {
-  const fetchMasters = useAppStore((state) => state.fetchMasters);
-  const { success, error } = useToastStore();
 
   const {
     register,
-    handleSubmit,
     formState: { errors, isSubmitting },
-    reset
-  } = useForm({
-    resolver: zodResolver(imageSchema),
-    defaultValues: {
-      name: "",
-      size_gb: 50,
-      os_type: "windows",
-    },
+    submit,
+    close,
+  } = useImageForm({
+    schema: imageSchema,
+    defaultValues: { name: "", size_gb: 50, os_type: "windows" },
+    save: createImage,
+    successMessage: ({ name }) => `Image ${name} created successfully`,
+    failurePrefix: "Failed to create image",
+    onClose: () => setOpenImageCreateModal(false),
   });
-
-  const onSubmit = async (data) => {
-    // Get token from localStorage
-    try {
-      await createImage(data);
-      success("Image Management", `Image ${data.name} created successfully`);
-      await fetchMasters(); // Refresh images
-      reset();
-      setOpenImageCreateModal(false);
-    } catch (err) {
-      error(
-        "Image Management",
-        `Failed to create image: ${err || "An unknown error occurred"}`
-      );
-    }
-  };
 
   return (
     <Modal
       isOpen={openImageCreateModal}
-      onClose={() => setOpenImageCreateModal(false)}
+      onClose={close}
       title="Create Image"
       size="xl"
     >
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+      <form onSubmit={submit} className="space-y-4">
         <Field>
           <FieldLabel htmlFor="name">
             Image Name
@@ -116,7 +93,7 @@ const CreateImageModal = ({
           <Button
             type="button"
             variant="ghost"
-            onClick={() => setOpenImageCreateModal(false)}
+            onClick={close}
             disabled={isSubmitting}
           >
             Cancel

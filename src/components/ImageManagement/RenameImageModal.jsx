@@ -2,13 +2,10 @@ import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui
 import { DialogFooter } from "@/components/ui/dialog";
 import { Input as TextInput } from "@/components/ui/input";
 import { renameImage } from "@/api/modules/images";
-import { useAppStore } from "@/store/useAppStore";
-import { useToastStore } from "@/store/useToastStore";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { Save } from "lucide-react";
-import { useForm } from "react-hook-form";
 import z from "zod";
 import { Button, Modal } from "@/components/ui";
+import { useImageForm } from "./useImageForm";
 
 const renameImageSchema = z.object({
   newName: z
@@ -24,55 +21,30 @@ const RenameImageModal = ({
   openRenameModal,
   setOpenRenameModal,
   selectedImage,
-
 }) => {
-  const fetchMasters = useAppStore((state) => state.fetchMasters);
-  const { success, error } = useToastStore();
 
   const {
     register,
-    handleSubmit,
     formState: { errors, isSubmitting },
-    reset,
-  } = useForm({
-    resolver: zodResolver(renameImageSchema),
-    defaultValues: {
-      newName: "",
-    },
+    submit,
+    close,
+  } = useImageForm({
+    schema: renameImageSchema,
+    defaultValues: { newName: "" },
+    save: ({ newName }) => renameImage(selectedImage.id, newName),
+    successMessage: ({ newName }) => `Image renamed to ${newName}`,
+    failurePrefix: "Failed to rename image",
+    onClose: () => setOpenRenameModal(false),
   });
-
-  const onSubmit = async (data) => {
-    if (!selectedImage) return;
-    console.log(data)
-    // Extract the base name from the full ZFS path (e.g., "diskless/win11-master" -> "win11")
-    try {
-      await renameImage(selectedImage.id, data.newName)
-      success("Image Management", `Image renamed to ${data.newName}`);
-      await fetchMasters();
-      reset();
-      setOpenRenameModal(false);
-    } catch (err) {
-      error(
-        `Failed to rename image: ${err || "An unknown error occurred"
-        }`
-      );
-    }
-  };
-
-  const handleClose = () => {
-    setOpenRenameModal(false);
-    reset();
-  };
-
 
   return (
     <Modal
       isOpen={openRenameModal}
-      onClose={handleClose}
+      onClose={close}
       title="Rename Master Image"
       size="xl"
     >
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+      <form onSubmit={submit} className="space-y-4">
         <div className="space-y-2">
           <FieldDescription>
             Rename master image &quot;{selectedImage.name}&quot; to a new name.
@@ -106,7 +78,7 @@ const RenameImageModal = ({
           <Button
             type="button"
             variant="destructive"
-            onClick={handleClose}
+            onClick={close}
             disabled={isSubmitting}
           >
             Cancel

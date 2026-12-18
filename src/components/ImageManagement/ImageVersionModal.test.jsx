@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import ImageVersionModal from "./ImageVersionModal";
 
@@ -94,4 +94,19 @@ it("closes when openVersionModal switches off", () => {
   );
 
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("hides the previous image's versions as soon as the selection changes", async () => {
+  const pending = Promise.withResolvers();
+  mocks.listImageVersions.mockResolvedValueOnce([
+    { id: "old-v1", name: "tank/old-v1", version: "1" },
+  ]).mockReturnValueOnce(pending.promise);
+  const setOpenVersionModal = vi.fn();
+  const { rerender } = render(<ImageVersionModal openVersionModal setOpenVersionModal={setOpenVersionModal} selectedImage="tank/old" />);
+  expect(await screen.findByText("tank/old-v1")).toBeInTheDocument();
+  rerender(<ImageVersionModal openVersionModal setOpenVersionModal={setOpenVersionModal} selectedImage="tank/new" />);
+  expect(screen.queryByText("tank/old-v1")).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("Loading versions");
+  await act(async () => pending.resolve([{ id: "new-v1", name: "tank/new-v1", version: "1" }]));
+  expect(await screen.findByText("tank/new-v1")).toBeInTheDocument();
 });
