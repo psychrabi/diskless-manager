@@ -3,6 +3,7 @@ use axum::{extract::State, http::StatusCode, Extension, Json};
 use serde::Serialize;
 use std::path::Path;
 
+use crate::api::error::internal_status;
 use crate::{state::AppState, types::Claims};
 
 #[derive(Debug, Serialize)]
@@ -31,7 +32,9 @@ fn completion_marker(path: &Path) -> Result<bool, StatusCode> {
     match std::fs::read_to_string(path) {
         Ok(value) => Ok(value == "1\n"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(error) => Err(internal_status(
+            "Failed to read the setup completion marker",
+        )(error)),
     }
 }
 
@@ -41,18 +44,18 @@ fn persist_completion(path: &Path, mut status: SetupStatus) -> Result<SetupStatu
         return Err(StatusCode::CONFLICT);
     }
     let parent = path.parent().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut marker =
-        tempfile::NamedTempFile::new_in(parent).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    marker
-        .write_all(b"1\n")
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    marker
-        .as_file()
-        .sync_all()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    marker
-        .persist(path)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut marker = tempfile::NamedTempFile::new_in(parent).map_err(internal_status(
+        "Failed to create the setup completion marker",
+    ))?;
+    marker.write_all(b"1\n").map_err(internal_status(
+        "Failed to write the setup completion marker",
+    ))?;
+    marker.as_file().sync_all().map_err(internal_status(
+        "Failed to sync the setup completion marker",
+    ))?;
+    marker.persist(path).map_err(internal_status(
+        "Failed to publish the setup completion marker",
+    ))?;
     status.completed = true;
     Ok(status)
 }
@@ -104,7 +107,9 @@ fn config_snapshot(paths: &[std::path::PathBuf]) -> Result<serde_json::Value, St
     let mut files = Vec::new();
     for path in paths {
         let content = crate::infrastructure::command::read_file_with_sudo(path)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(internal_status(
+                "Failed to read a service configuration file",
+            ))?
             .filter(|content| !content.trim().is_empty())
             .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
         files.push(serde_json::json!({"path": path, "content": content}));
@@ -192,7 +197,7 @@ async fn read_setup_status(state: &AppState) -> Result<SetupStatus, StatusCode> 
     let settings = state.settings.read().await.clone();
     let rows: Vec<(String, String)> = configuration::configuration_rows(&state.db_pool)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status("Failed to read stored configuration"))?;
     let pool_name = rows
         .iter()
         .find(|(key, _)| key == "zpool_name")
@@ -202,10 +207,10 @@ async fn read_setup_status(state: &AppState) -> Result<SetupStatus, StatusCode> 
     let authorization =
         tokio::task::spawn_blocking(crate::commands::system::is_privileged_access_configured)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(internal_status("Privileged access check task failed"))?;
     let dependencies = crate::commands::system::check_dependencies()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_status("Failed to check dependencies"))?;
     let storage = if crate::validation::validate_pool_name(&pool_name).is_ok() {
         tokio::process::Command::new("zpool")
             .args(["list", "-H", "-o", "name", &pool_name])
