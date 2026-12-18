@@ -62,6 +62,12 @@ impl ClientRepository {
         Self { pool }
     }
 
+    /// Load one client for mutation, tolerating loosely typed legacy columns.
+    ///
+    /// Unlike the other lookups, this casts columns and reads non-text CHAP
+    /// values as absent, so a client with a corrupt row can still be loaded
+    /// and updated without rewriting the stored value. Keep the other lookups
+    /// strict: listings must surface corrupt rows instead of hiding them.
     pub async fn find_by_id(&self, id: &ClientId) -> Result<Option<Client>> {
         let row = sqlx::query_as::<_, ClientRow>(
             r#"
@@ -254,6 +260,8 @@ impl ClientRepository {
         row.map(Self::row_to_domain).transpose()
     }
 
+    /// List every client by name. Fails on any row whose stored types do not
+    /// decode strictly; see [`ClientRepository::find_by_id`] for the lenient path.
     pub async fn find_all(&self) -> Result<Vec<Client>> {
         let rows = sqlx::query_as::<_, ClientRow>(
             r#"
