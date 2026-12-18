@@ -276,12 +276,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_response_exposes_legacy_and_pending_exit_state() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients(id, name, mac, ip, master, mode, created_at, updated_at) VALUES ('legacy', 'Legacy', '00:11:22:33:44:55', '192.0.2.1', 'pool/master', 'super', '2026-10-16T00:00:00Z', '2026-10-16T00:00:00Z'), ('normal', 'Normal', '00:11:22:33:44:56', '192.0.2.2', 'pool/master', NULL, '2026-10-16T00:00:00Z', '2026-10-16T00:00:00Z')")
             .execute(&pool)
             .await
@@ -298,11 +293,7 @@ mod tests {
             .unwrap();
         let state = AppState {
             application: std::sync::Arc::new(crate::application::ApplicationServices::new(
-                sqlx::sqlite::SqlitePoolOptions::new()
-                    .max_connections(1)
-                    .connect("sqlite::memory:")
-                    .await
-                    .unwrap(),
+                crate::test_support::memory_pool().await,
             )),
             ..AppState::for_tests(pool.clone())
         };
@@ -330,15 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_keeps_legacy_clients_with_invalid_network_metadata_visible() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("database should migrate");
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id,name,mac,ip,master,enabled,created_at,updated_at) VALUES ('legacy','PC-legacy','unknown','invalid','pending',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
             .execute(&pool)
             .await
@@ -356,15 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn boot_handoff_view_reports_the_live_window_and_its_expiry() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("database should migrate");
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id,name,mac,ip,master,enabled,created_at,updated_at) VALUES ('client','PC001','02:00:00:00:00:01','192.0.2.10','pool/master',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
             .execute(&pool)
             .await

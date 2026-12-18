@@ -966,7 +966,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_game_selection_replacement_preserves_previous_selection() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query(
             "CREATE TABLE client_game_disks (client_id TEXT, master_dataset TEXT, PRIMARY KEY (client_id, master_dataset))",
         )
@@ -990,12 +990,7 @@ mod tests {
 
     #[tokio::test]
     async fn listing_preserves_lookup_decoding_and_order() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         let repository = ClientRepository::new(pool.clone());
         assert!(repository.find_all().await.unwrap().is_empty());
         for (id, name, mac, ip) in [
@@ -1102,12 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn listing_preserves_order_across_batches() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("WITH RECURSIVE n(i) AS (SELECT 300 UNION ALL SELECT i-1 FROM n WHERE i>0) INSERT INTO clients (id,name,mac,ip,master,created_at,updated_at) SELECT 'pc-'||i,printf('PC%06d',i),printf('02:00:00:00:%02x:%02x',(i>>8)&255,i&255),printf('2001:db8::%x',i+1),'pending','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z' FROM n")
             .execute(&pool).await.unwrap();
         let clients = ClientRepository::new(pool).find_all().await.unwrap();
@@ -1177,11 +1167,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_trips_a_client_through_the_mac_lookup() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query(
             r#"
             CREATE TABLE clients (

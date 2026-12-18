@@ -419,12 +419,7 @@ mod response_tests {
 
     #[tokio::test]
     async fn legacy_updates_keep_the_stored_boot_firmware() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at, pxe_mode) VALUES ('bios', 'PC-BIOS', '02:00:00:00:00:21', '192.0.2.21', 'pool/master', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'bios'), ('unset', 'PC-UNSET', '02:00:00:00:00:22', '192.0.2.22', 'pool/master', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)")
             .execute(&pool)
             .await
@@ -516,15 +511,7 @@ mod response_tests {
 
     #[tokio::test]
     async fn lookup_handles_non_text_legacy_chap_values() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("database should migrate");
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id, name, mac, ip, master, created_at, updated_at, chap_secret) VALUES ('legacy-id', 'PC001', '00:11:22:33:44:55', '192.168.1.10', 'pool/master', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', X'FF')")
             .execute(&pool)
             .await

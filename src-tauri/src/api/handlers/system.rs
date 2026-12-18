@@ -652,12 +652,7 @@ mod settings_persistence_tests {
     use super::*;
 
     async fn state_with_pool_named(dir: &std::path::Path, pool_name: &str) -> AppState {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         let state = AppState {
             config_path: dir.join("config.json"),
             ..AppState::for_tests(pool)
@@ -726,7 +721,6 @@ mod tests {
         assert!((usage.percent - 75.0).abs() < f64::EPSILON);
         assert_eq!(parse_meminfo("").percent, 0.0);
     }
-    use sqlx::sqlite::SqlitePoolOptions;
 
     #[tokio::test]
     async fn dashboard_http_count_matches_public_image_library() {
@@ -769,11 +763,7 @@ mod tests {
 
     #[tokio::test]
     async fn available_images_are_public_masters_only() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database");
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query("CREATE TABLE images (kind TEXT NOT NULL, status TEXT NOT NULL)")
             .execute(&pool)
             .await

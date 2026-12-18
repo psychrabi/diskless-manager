@@ -556,7 +556,7 @@ mod tests {
 
     #[tokio::test]
     async fn applied_identity_source_tracks_its_baseline_and_fails_closed_during_recovery() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql("CREATE TABLE client_identity_caches(client_id TEXT,source_revision TEXT,dataset TEXT,snapshot TEXT,replacement TEXT,state TEXT);")
             .execute(&pool).await.unwrap();
         let mut client = crate::domain::Client::create(crate::domain::CreateClient {
@@ -838,12 +838,7 @@ mod operation_tests {
         Arc<FakeIscsi>,
         Client,
     ) {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         let clients = ClientRepository::new(pool.clone());
         sqlx::query("INSERT INTO images(id,name,os_type,size_gb,path,created_at,updated_at) VALUES('image-master','pool/master','windows',50,'/dev/zvol/pool/master',?,?)")
             .bind(chrono::Utc::now().to_rfc3339()).bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await.unwrap();

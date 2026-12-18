@@ -698,7 +698,7 @@ mod tests {
     }
 
     async fn pool() -> sqlx::SqlitePool {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql(
             "CREATE TABLE clients(id TEXT PRIMARY KEY, name TEXT NOT NULL);\
              CREATE TABLE client_writeback_spares(client_id TEXT, dataset TEXT NOT NULL);\

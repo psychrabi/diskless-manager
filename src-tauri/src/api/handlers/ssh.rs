@@ -122,10 +122,7 @@ mod tests {
 
     #[tokio::test]
     async fn command_execution_rejects_non_administrators_with_forbidden_code() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         let state = AppState::for_tests(pool);
         let request = ExecuteCommandRequest {
             host: "192.0.2.10".into(),
