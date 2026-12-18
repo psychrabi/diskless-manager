@@ -1656,6 +1656,46 @@ async fn recover_recorded_writeback(
     Ok(())
 }
 
+/// Applies an assignment change on behalf of a caller that already holds the
+/// client's mutation lock, with the same guards as the HTTP update.
+pub(crate) async fn apply_assignment_locked(
+    state: &AppState,
+    id: &str,
+    request: UpdateClientRequest,
+) -> anyhow::Result<()> {
+    let manager = ClientManager::new(state.db_pool.clone());
+    let existing = manager.get(id).await?;
+    anyhow::ensure!(
+        !crate::application::client_storage_reservations::has_storage_reservation(
+            &state.db_pool,
+            id
+        )
+        .await?,
+        "client storage is reserved by an installer session or hardware profile"
+    );
+    anyhow::ensure!(
+        client::pending_reset_count(&state.db_pool, id).await? == 0,
+        "client storage recovery is pending"
+    );
+    let handler_error =
+        |(_, Json(body)): (StatusCode, Json<ErrorResponse>)| anyhow::anyhow!(body.error);
+    if let Some(master) = request.master.as_deref() {
+        ensure_public_image_assignment(state, master)
+            .await
+            .map_err(handler_error)?;
+    }
+    let runtime = tokio::runtime::Handle::current();
+    let (state, id) = (state.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(update_client_assignment(
+            state, manager, id, existing, request, None,
+        ))
+    })
+    .await?
+    .map(|_| ())
+    .map_err(handler_error)
+}
+
 async fn update_client_assignment(
     state: AppState,
     manager: ClientManager,
@@ -2281,7 +2321,7 @@ pub async fn request_inventory_boot(
             }),
         )
     })?;
-    if active_super || existing.is_super_mode() {
+    if active_super || existing.is_super_client() {
         return Err((
             StatusCode::CONFLICT,
             Json(ErrorResponse {

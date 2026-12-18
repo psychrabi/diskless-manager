@@ -92,8 +92,8 @@ describe("sidebar-07 workspace", () => {
     render(<Workspace />);
     authState.role = "user";
     const nav = within(screen.getByRole("navigation", { name: "Main navigation" }));
-    expect(nav.getAllByRole("link").slice(1, 7).map((link) => link.textContent)).toEqual([
-      "Clients", "Images", "Disks", "Image factory", "Pending Recovery", "Network Drivers",
+    expect(nav.getAllByRole("link").slice(1, 8).map((link) => link.textContent)).toEqual([
+      "Clients", "Groups", "Images", "Disks", "Image factory", "Pending Recovery", "Network Drivers",
     ]);
     expect(nav.getByRole("link", { name: "Network Drivers" })).toHaveAttribute("href", "/network-drivers");
   });

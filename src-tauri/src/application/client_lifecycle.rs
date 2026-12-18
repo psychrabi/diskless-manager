@@ -615,6 +615,16 @@ async fn process(state: &AppState, client: &Client) -> Result<()> {
             }
         }
     }
+    // The working copy of an open game-disk update session must survive the
+    // client's reboots until an administrator saves or discards it. Checked
+    // only for an offline client whose storage would otherwise be deleted.
+    if eligible && client.use_game_disk && connected == Some(false) && !saved.completed {
+        let storage = state.application.storage.clone();
+        let client_id = client.id.to_string();
+        if tokio::task::spawn_blocking(move || storage.client_has_game_update(&client_id)).await?? {
+            return Ok(());
+        }
+    }
     if saved.fingerprint != fingerprint {
         saved = ResetState {
             fingerprint: fingerprint.clone(),
@@ -1093,16 +1103,19 @@ mod tests {
                 master_dataset: "pool/games/a".into(),
                 client_id: "client".into(),
                 clone_dataset: "pool/games/client-a".into(),
+                update_session: false,
             },
             crate::application::storage_service::GameCloneRecord {
                 master_dataset: "pool/games/b".into(),
                 client_id: "client".into(),
                 clone_dataset: "pool/games/client-b".into(),
+                update_session: false,
             },
             crate::application::storage_service::GameCloneRecord {
                 master_dataset: "pool/games/a".into(),
                 client_id: "other".into(),
                 clone_dataset: "pool/games/other-a".into(),
+                update_session: false,
             },
         ];
         let selected =

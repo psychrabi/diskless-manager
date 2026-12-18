@@ -18,6 +18,7 @@ import {
   SettingManagement,
   ServiceManagement,
   DisksManagement,
+  GroupManagement,
   LicenseManagement,
   ApplicationSettings,
   Logs,
@@ -75,6 +76,10 @@ export const router = createBrowserRouter([
       {
         path: "/pending-recovery",
         element: <PendingRecovery />,
+      },
+      {
+        path: "/groups",
+        element: <GroupManagement />,
       },
       {
         path: "/disks",

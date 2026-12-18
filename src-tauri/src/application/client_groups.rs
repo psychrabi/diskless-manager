@@ -1,0 +1,521 @@
+//! Client groups: shared defaults for a set of clients.
+//!
+//! A group records an image release, an IP range, a writeback policy and a
+//! game-disk selection. Saving a group never touches client storage: members
+//! receive those defaults through the ordinary client create/update path,
+//! which owns the mutation locks and safety checks.
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    net::Ipv4Addr,
+};
+
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+
+use crate::{
+    persistence::repositories::image::stored_image_status, validation::validate_dataset_name,
+};
+
+const MAX_NAME_CHARS: usize = 64;
+const MAX_GAME_DISKS: usize = 64;
+/// Largest accepted range (a /16), which bounds the next-free-address scan.
+const MAX_RANGE_ADDRESSES: u32 = 65_536;
+
+#[derive(Debug, thiserror::Error)]
+pub enum GroupError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0} not found")]
+    NotFound(&'static str),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Group settings as submitted by an operator. Blank strings mean "not set".
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GroupInput {
+    pub name: String,
+    #[serde(default)]
+    pub master: Option<String>,
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    #[serde(default)]
+    pub ip_start: Option<String>,
+    #[serde(default)]
+    pub ip_end: Option<String>,
+    #[serde(default)]
+    pub keep_writeback: bool,
+    #[serde(default)]
+    pub use_game_disk: bool,
+    #[serde(default)]
+    pub game_disks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupView {
+    pub id: String,
+    pub name: String,
+    pub master: Option<String>,
+    pub snapshot: Option<String>,
+    pub ip_start: Option<String>,
+    pub ip_end: Option<String>,
+    pub keep_writeback: bool,
+    pub use_game_disk: bool,
+    pub game_disks: Vec<String>,
+    pub client_ids: Vec<String>,
+    /// Members that keep an image of their own instead of the group's.
+    pub overriding_client_ids: Vec<String>,
+    /// First address of the range no client uses, when a range is set and
+    /// not exhausted.
+    pub next_free_ip: Option<String>,
+}
+
+struct ValidGroup {
+    name: String,
+    master: Option<String>,
+    snapshot: Option<String>,
+    range: Option<(Ipv4Addr, Ipv4Addr)>,
+    keep_writeback: bool,
+    use_game_disk: bool,
+    game_disks: BTreeSet<String>,
+}
+
+fn non_blank(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_ip(label: &str, value: &str) -> Result<Ipv4Addr, GroupError> {
+    value
+        .parse()
+        .map_err(|_| GroupError::Invalid(format!("{label} is not a valid IPv4 address")))
+}
+
+fn validate(input: GroupInput) -> Result<ValidGroup, GroupError> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err(GroupError::Invalid(format!(
+            "Group name must be 1 to {MAX_NAME_CHARS} characters"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(GroupError::Invalid(
+            "Group name must not contain control characters".into(),
+        ));
+    }
+
+    let master = non_blank(input.master);
+    let snapshot = non_blank(input.snapshot);
+    match (&master, &snapshot) {
+        (None, Some(_)) => {
+            return Err(GroupError::Invalid(
+                "A snapshot needs its image to be selected".into(),
+            ))
+        }
+        // Clients share a release snapshot. A master without one can only be
+        // booted exclusively, so it is never a group default.
+        (Some(_), None) => {
+            return Err(GroupError::Invalid(
+                "Select a snapshot: group members share a published snapshot of the image".into(),
+            ))
+        }
+        (Some(master), Some(snapshot)) => {
+            // Snapshots are named `<image>@<label>`, where the image part is
+            // either the image name or its full dataset path.
+            let belongs = snapshot.split_once('@').is_some_and(|(image, label)| {
+                !label.is_empty()
+                    && (image == master
+                        || image
+                            .strip_suffix(master.as_str())
+                            .is_some_and(|parent| parent.ends_with('/')))
+            });
+            if !belongs {
+                return Err(GroupError::Invalid(
+                    "The snapshot does not belong to the selected image".into(),
+                ));
+            }
+        }
+        (None, None) => {}
+    }
+
+    let range = match (non_blank(input.ip_start), non_blank(input.ip_end)) {
+        (None, None) => None,
+        (Some(start), Some(end)) => {
+            let start = parse_ip("IP range start", &start)?;
+            let end = parse_ip("IP range end", &end)?;
+            if u32::from(start) > u32::from(end) {
+                return Err(GroupError::Invalid(
+                    "IP range start must not be after its end".into(),
+                ));
+            }
+            if u32::from(end) - u32::from(start) >= MAX_RANGE_ADDRESSES {
+                return Err(GroupError::Invalid(format!(
+                    "IP range must not exceed {MAX_RANGE_ADDRESSES} addresses"
+                )));
+            }
+            Some((start, end))
+        }
+        _ => {
+            return Err(GroupError::Invalid(
+                "Set both the start and the end of the IP range, or neither".into(),
+            ))
+        }
+    };
+
+    let mut game_disks = BTreeSet::new();
+    if input.use_game_disk {
+        for dataset in input.game_disks {
+            let dataset = dataset.trim().to_string();
+            if validate_dataset_name(&dataset).is_err() {
+                return Err(GroupError::Invalid("Invalid game disk dataset".into()));
+            }
+            game_disks.insert(dataset);
+        }
+        if game_disks.len() > MAX_GAME_DISKS {
+            return Err(GroupError::Invalid(format!(
+                "A group can select at most {MAX_GAME_DISKS} game disks"
+            )));
+        }
+    }
+
+    Ok(ValidGroup {
+        name,
+        master,
+        snapshot,
+        range,
+        keep_writeback: input.keep_writeback,
+        use_game_disk: input.use_game_disk,
+        game_disks,
+    })
+}
+
+fn stored_range(start: Option<&str>, end: Option<&str>) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    Some((start?.parse().ok()?, end?.parse().ok()?))
+}
+
+fn next_free_ip(range: (Ipv4Addr, Ipv4Addr), used: &HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
+    (u32::from(range.0)..=u32::from(range.1))
+        .map(Ipv4Addr::from)
+        .find(|candidate| !used.contains(candidate))
+}
+
+/// Rejects a name or IP range already claimed by a different group.
+async fn ensure_no_conflicts(
+    tx: &mut Transaction<'_, Sqlite>,
+    group: &ValidGroup,
+    own_id: Option<&str>,
+) -> Result<(), GroupError> {
+    let rows = sqlx::query("SELECT id, name, ip_start, ip_end FROM client_groups")
+        .fetch_all(&mut **tx)
+        .await?;
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        if own_id == Some(id.as_str()) {
+            continue;
+        }
+        let name: String = row.try_get("name")?;
+        if name.to_lowercase() == group.name.to_lowercase() {
+            return Err(GroupError::Conflict(format!(
+                "A group named '{name}' already exists"
+            )));
+        }
+        let start: Option<String> = row.try_get("ip_start")?;
+        let end: Option<String> = row.try_get("ip_end")?;
+        if let (Some((start, end)), Some((other_start, other_end))) =
+            (group.range, stored_range(start.as_deref(), end.as_deref()))
+        {
+            if start <= other_end && other_start <= end {
+                return Err(GroupError::Conflict(format!(
+                    "The IP range overlaps the range of group '{name}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_assignable_image(pool: &SqlitePool, group: &ValidGroup) -> Result<(), GroupError> {
+    let Some(master) = &group.master else {
+        return Ok(());
+    };
+    // Same rule as a direct client assignment: drafts and other non-ready
+    // images are never assignable.
+    if stored_image_status(pool, master)
+        .await?
+        .is_some_and(|status| status != "ready")
+    {
+        return Err(GroupError::Invalid(
+            "Only published ready images can be assigned".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn write_group(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    group: &ValidGroup,
+    insert: bool,
+) -> Result<(), GroupError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let sql = if insert {
+        "INSERT INTO client_groups (name, master, snapshot, ip_start, ip_end, keep_writeback, use_game_disk, updated_at, created_at, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    } else {
+        "UPDATE client_groups SET name=?, master=?, snapshot=?, ip_start=?, ip_end=?, keep_writeback=?, use_game_disk=?, updated_at=? WHERE id=?"
+    };
+    let mut query = sqlx::query(sql)
+        .bind(&group.name)
+        .bind(&group.master)
+        .bind(&group.snapshot)
+        .bind(group.range.map(|range| range.0.to_string()))
+        .bind(group.range.map(|range| range.1.to_string()))
+        .bind(group.keep_writeback)
+        .bind(group.use_game_disk)
+        .bind(&now);
+    if insert {
+        query = query.bind(&now);
+    }
+    let result = query.bind(id).execute(&mut **tx).await?;
+    if result.rows_affected() == 0 {
+        return Err(GroupError::NotFound("Group"));
+    }
+
+    sqlx::query("DELETE FROM client_group_game_disks WHERE group_id=?")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    for dataset in &group.game_disks {
+        sqlx::query("INSERT INTO client_group_game_disks (group_id, master_dataset) VALUES (?, ?)")
+            .bind(id)
+            .bind(dataset)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
+    let mut game_disks: HashMap<String, Vec<String>> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT group_id, master_dataset FROM client_group_game_disks ORDER BY master_dataset",
+    )
+    .fetch_all(pool)
+    .await?
+    {
+        game_disks
+            .entry(row.try_get("group_id")?)
+            .or_default()
+            .push(row.try_get("master_dataset")?);
+    }
+
+    let mut members: HashMap<String, Vec<String>> = HashMap::new();
+    let mut overriding: HashMap<String, Vec<String>> = HashMap::new();
+    let mut used_ips = HashSet::new();
+    for row in sqlx::query("SELECT id, ip, group_id, follow_group_image FROM clients ORDER BY name")
+        .fetch_all(pool)
+        .await?
+    {
+        let ip: String = row.try_get("ip")?;
+        if let Ok(ip) = ip.parse::<Ipv4Addr>() {
+            used_ips.insert(ip);
+        }
+        if let Some(group_id) = row.try_get::<Option<String>, _>("group_id")? {
+            let id: String = row.try_get("id")?;
+            if !row.try_get::<bool, _>("follow_group_image")? {
+                overriding
+                    .entry(group_id.clone())
+                    .or_default()
+                    .push(id.clone());
+            }
+            members.entry(group_id).or_default().push(id);
+        }
+    }
+
+    sqlx::query(
+        "SELECT id, name, master, snapshot, ip_start, ip_end, keep_writeback, use_game_disk FROM client_groups ORDER BY name COLLATE NOCASE",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let id: String = row.try_get("id")?;
+        let ip_start: Option<String> = row.try_get("ip_start")?;
+        let ip_end: Option<String> = row.try_get("ip_end")?;
+        let next_free_ip = stored_range(ip_start.as_deref(), ip_end.as_deref())
+            .and_then(|range| next_free_ip(range, &used_ips))
+            .map(|ip| ip.to_string());
+        Ok(GroupView {
+            name: row.try_get("name")?,
+            master: row.try_get("master")?,
+            snapshot: row.try_get("snapshot")?,
+            ip_start,
+            ip_end,
+            keep_writeback: row.try_get("keep_writeback")?,
+            use_game_disk: row.try_get("use_game_disk")?,
+            game_disks: game_disks.remove(&id).unwrap_or_default(),
+            client_ids: members.remove(&id).unwrap_or_default(),
+            overriding_client_ids: overriding.remove(&id).unwrap_or_default(),
+            next_free_ip,
+            id,
+        })
+    })
+    .collect()
+}
+
+async fn view(pool: &SqlitePool, id: &str) -> Result<GroupView, GroupError> {
+    list(pool)
+        .await?
+        .into_iter()
+        .find(|group| group.id == id)
+        .ok_or(GroupError::NotFound("Group"))
+}
+
+pub async fn create(pool: &SqlitePool, input: GroupInput) -> Result<GroupView, GroupError> {
+    let group = validate(input)?;
+    ensure_assignable_image(pool, &group).await?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await?;
+    ensure_no_conflicts(&mut tx, &group, None).await?;
+    write_group(&mut tx, &id, &group, true).await?;
+    tx.commit().await?;
+    view(pool, &id).await
+}
+
+pub async fn update(
+    pool: &SqlitePool,
+    id: &str,
+    input: GroupInput,
+) -> Result<GroupView, GroupError> {
+    let group = validate(input)?;
+    ensure_assignable_image(pool, &group).await?;
+    let mut tx = pool.begin().await?;
+    ensure_no_conflicts(&mut tx, &group, Some(id)).await?;
+    write_group(&mut tx, id, &group, false).await?;
+    tx.commit().await?;
+    view(pool, id).await
+}
+
+/// Deletes a group. Its members stay as they are and become ungrouped.
+pub async fn delete(pool: &SqlitePool, id: &str) -> Result<(), GroupError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE clients SET group_id=NULL WHERE group_id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let deleted = sqlx::query("DELETE FROM client_groups WHERE id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    if deleted.rows_affected() == 0 {
+        return Err(GroupError::NotFound("Group"));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Moves a client into a group, or out of any group with `None`.
+///
+/// `follow_group_image` says whether the member boots the group's image
+/// (`true`) or keeps an image of its own. Only the membership is stored here;
+/// the group's settings reach the client through [`member_defaults`].
+pub async fn set_client_group(
+    pool: &SqlitePool,
+    client_id: &str,
+    group_id: Option<&str>,
+    follow_group_image: bool,
+) -> Result<(), GroupError> {
+    let mut tx = pool.begin().await?;
+    if let Some(group_id) = group_id {
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM client_groups WHERE id=?")
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if exists.is_none() {
+            return Err(GroupError::NotFound("Group"));
+        }
+    }
+    let updated = sqlx::query("UPDATE clients SET group_id=?, follow_group_image=? WHERE id=?")
+        .bind(group_id)
+        .bind(follow_group_image)
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Err(GroupError::NotFound("Client"));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The settings a member takes from its group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberDefaults {
+    pub group_name: String,
+    /// The group's image and snapshot, unless the group has none or the
+    /// member keeps an image of its own.
+    pub image: Option<(String, String)>,
+    pub keep_writeback: bool,
+    pub use_game_disk: bool,
+    pub game_disks: Vec<String>,
+    /// A free address in the group's range, when the member's own address
+    /// lies outside that range.
+    pub ip: Option<String>,
+}
+
+/// What `client_id` should take from its group; `None` when ungrouped.
+pub async fn member_defaults(
+    pool: &SqlitePool,
+    client_id: &str,
+) -> Result<Option<MemberDefaults>, GroupError> {
+    let Some(row) = sqlx::query(
+        "SELECT c.ip, c.follow_group_image, g.id, g.name, g.master, g.snapshot, g.ip_start, g.ip_end, g.keep_writeback, g.use_game_disk FROM clients c JOIN client_groups g ON g.id = c.group_id WHERE c.id = ?",
+    )
+    .bind(client_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let group_id: String = row.try_get("id")?;
+    let game_disks: Vec<String> = sqlx::query_scalar(
+        "SELECT master_dataset FROM client_group_game_disks WHERE group_id=? ORDER BY master_dataset",
+    )
+    .bind(&group_id)
+    .fetch_all(pool)
+    .await?;
+
+    let ip_start: Option<String> = row.try_get("ip_start")?;
+    let ip_end: Option<String> = row.try_get("ip_end")?;
+    let own_ip: String = row.try_get("ip")?;
+    let mut ip = None;
+    if let Some(range) = stored_range(ip_start.as_deref(), ip_end.as_deref()) {
+        let inside = own_ip
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|own| range.0 <= own && own <= range.1);
+        if !inside {
+            let used: HashSet<Ipv4Addr> = sqlx::query_scalar::<_, String>("SELECT ip FROM clients")
+                .fetch_all(pool)
+                .await?
+                .iter()
+                .filter_map(|ip| ip.parse().ok())
+                .collect();
+            ip = next_free_ip(range, &used).map(|ip| ip.to_string());
+        }
+    }
+
+    let master: Option<String> = row.try_get("master")?;
+    let snapshot: Option<String> = row.try_get("snapshot")?;
+    let follows: bool = row.try_get("follow_group_image")?;
+    Ok(Some(MemberDefaults {
+        group_name: row.try_get("name")?,
+        image: master.zip(snapshot).filter(|_| follows),
+        keep_writeback: row.try_get("keep_writeback")?,
+        use_game_disk: row.try_get("use_game_disk")?,
+        game_disks,
+        ip,
+    }))
+}

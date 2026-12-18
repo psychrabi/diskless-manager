@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { Activity, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,7 @@ import {
   startMaintenance,
   stopMaintenance,
 } from "@/api/modules/system";
+import { useRefreshableData } from "@/hooks/useRefreshableData";
 import { useToastStore } from "@/store/useToastStore";
 
 const formatPercent = (value) =>
@@ -33,65 +34,22 @@ const MicroLabel = ({ children }) => (
  */
 export default function StorageMaintenanceCard() {
   const { success, error: showError } = useToastStore();
-  const [status, setStatus] = useState(null);
-  const [error, setError] = useState("");
+  const { data: status, error, loading, reload } = useRefreshableData(getMaintenanceStatus, {
+    pollIntervalMs: 60_000,
+  });
   const [busy, setBusy] = useState("");
 
-  const load = useCallback(
-    async (refresh = false) => {
-      try {
-        const next = await getMaintenanceStatus(refresh);
-        setStatus(next);
-        setError("");
-      } catch (cause) {
-        setError(cause?.message || String(cause));
-      }
-    },
-    []
-  );
-
-  // Initial load and polling live in one effect with a cancellation guard so
-  // an unmounted card cannot write state.
-  useEffect(() => {
-    let active = true;
-    const tick = async (refresh = false) => {
-      try {
-        const next = await getMaintenanceStatus(refresh);
-        if (!active) return;
-        setStatus(next);
-        setError("");
-      } catch (cause) {
-        if (!active) return;
-        setError(cause?.message || String(cause));
-      }
-    };
-    void tick();
-    const id = setInterval(() => void tick(), 60000);
-    return () => {
-      active = false;
-      clearInterval(id);
-    };
-  }, []);
-
-  const start = async (operation) => {
+  const runMaintenance = async (operation) => {
     setBusy(operation);
     try {
-      await startMaintenance(operation);
-      success("Storage maintenance", `Started ${operation}.`);
-      await load(true);
-    } catch (cause) {
-      showError("Storage maintenance", cause?.message || String(cause));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const stop = async () => {
-    setBusy("stop");
-    try {
-      await stopMaintenance();
-      success("Storage maintenance", "Stopped the active scan.");
-      await load(true);
+      if (operation === "stop") {
+        await stopMaintenance();
+        success("Storage maintenance", "Stopped the active scan.");
+      } else {
+        await startMaintenance(operation);
+        success("Storage maintenance", `Started ${operation}.`);
+      }
+      await reload(true);
     } catch (cause) {
       showError("Storage maintenance", cause?.message || String(cause));
     } finally {
@@ -115,15 +73,15 @@ export default function StorageMaintenanceCard() {
           <Button
             variant="ghost"
             size="icon-sm"
-            onClick={() => load(true)}
+            onClick={() => reload(true)}
             disabled={Boolean(busy)}
             title="Refresh storage health"
             aria-label="Refresh storage health"
           >
-            <RefreshCw className={busy ? "animate-spin" : undefined} />
+            <RefreshCw className={loading || busy ? "animate-spin" : undefined} />
           </Button>
           {scanActive ? (
-            <Button variant="destructive" size="sm" onClick={stop} disabled={Boolean(busy)}>
+            <Button variant="destructive" size="sm" onClick={() => runMaintenance("stop")} disabled={Boolean(busy)}>
               {busy === "stop" ? <Spinner data-icon="inline-start" /> : null}
               Stop scan
             </Button>
@@ -132,7 +90,7 @@ export default function StorageMaintenanceCard() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => start("scrub")}
+                onClick={() => runMaintenance("scrub")}
                 disabled={Boolean(busy) || !pool}
               >
                 {busy === "scrub" ? <Spinner data-icon="inline-start" /> : null}
@@ -141,7 +99,7 @@ export default function StorageMaintenanceCard() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => start("trim")}
+                onClick={() => runMaintenance("trim")}
                 disabled={Boolean(busy) || !pool}
               >
                 {busy === "trim" ? <Spinner data-icon="inline-start" /> : null}
@@ -154,7 +112,7 @@ export default function StorageMaintenanceCard() {
       <CardContent className="flex flex-col gap-4">
         {error ? (
           <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
-            {error}
+            {error.message || String(error)}
           </p>
         ) : !status ? (
           <p className="py-2 text-sm text-muted-foreground">Loading storage health…</p>

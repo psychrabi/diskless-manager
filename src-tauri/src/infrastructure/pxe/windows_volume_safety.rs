@@ -35,7 +35,8 @@ pub(crate) fn hive_dirty(path: &Path) -> Result<bool> {
     Ok(word(4) != word(8))
 }
 
-fn ensure_not_hibernated(root: &Path) -> Result<()> {
+/// Refuse a volume whose `hiberfil.sys` holds a hibernated session.
+pub(crate) fn ensure_not_hibernated(root: &Path) -> Result<()> {
     let path = root.join("hiberfil.sys");
     if path.exists() {
         anyhow::ensure!(

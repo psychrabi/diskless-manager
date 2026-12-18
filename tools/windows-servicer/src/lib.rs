@@ -36,6 +36,7 @@ mod windows_local_boot;
 mod windows_nexboot_adaptation;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_personalization.rs"]
 mod windows_personalization;
+mod windows_remote_console;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_volume_safety.rs"]
 mod windows_volume_safety;
 #[cfg(any(windows, test))]

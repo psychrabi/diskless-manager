@@ -5,6 +5,7 @@ pub mod middleware;
 pub mod routes;
 pub mod server;
 pub mod util;
+pub mod vnc_relay;
 
 #[cfg(test)]
 pub(crate) mod installation_tests;

@@ -22,6 +22,10 @@ use crate::api::handlers::{
     client_boot_diagnostics::get_boot_diagnostics,
     client_chap::rotate_client_chap,
     client_delete::delete_client,
+    client_groups::{
+        create_client_group, delete_client_group, list_client_groups, set_client_group,
+        update_client_group,
+    },
     client_network_diagnostics,
     client_personalization::{delete_personalization, get_personalization, put_personalization},
     client_storage::delete_client_writeback,
@@ -36,6 +40,10 @@ use crate::api::handlers::{
     dashboard::{get_client_io_metrics, get_client_overview, get_default_image},
     dhcp_reconciliation::{inspect_dhcp_reconciliation, repair_dhcp_reconciliation},
     disks::{create_pool, list_disks, pool_exists, rename_disk},
+    game_disks::{
+        activate_game_disk_version, discard_game_disk_update, save_game_disk_update,
+        start_game_disk_update,
+    },
     image_copy::{cancel_copy, copy_image, list_copies},
     image_versions::image_version_routes,
     images::{
@@ -226,6 +234,20 @@ pub fn create_app(state: AppState) -> Router {
             "/api/pxe/network-drivers/reports",
             post(submit_network_driver_report),
         )
+        // Console registration is bound to the client's live iSCSI session in
+        // the handler, like driver reports. The UltraVNC files hold no secret.
+        .route(
+            "/api/pxe/remote-console/register",
+            post(crate::api::handlers::remote_console::register),
+        )
+        .route(
+            "/api/pxe/remote-console/ultravnc",
+            get(crate::api::handlers::remote_console::ultravnc_manifest),
+        )
+        .route(
+            "/api/pxe/remote-console/ultravnc/{name}",
+            get(crate::api::handlers::remote_console::ultravnc_file),
+        )
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state.clone());
 
@@ -234,6 +256,10 @@ pub fn create_app(state: AppState) -> Router {
         .route(
             "/ws/winpe-console/{id}",
             get(crate::api::handlers::installation::console_socket),
+        )
+        .route(
+            "/ws/client-console/{id}",
+            get(crate::api::handlers::remote_console::socket),
         )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
@@ -272,6 +298,10 @@ pub fn create_app(state: AppState) -> Router {
         .route(
             "/api/installation-sessions/{id}/console",
             get(crate::api::handlers::installation::console_credentials),
+        )
+        .route(
+            "/api/clients/{id}/console",
+            get(crate::api::handlers::remote_console::credentials),
         )
         .merge(client_routes())
         .merge(image_version_routes())
@@ -350,6 +380,15 @@ pub fn create_app(state: AppState) -> Router {
 fn client_routes() -> Router<AppState> {
     Router::new()
         .route("/api/clients", get(list_clients).post(create_client))
+        .route(
+            "/api/groups",
+            get(list_client_groups).post(create_client_group),
+        )
+        .route(
+            "/api/groups/{id}",
+            put(update_client_group).delete(delete_client_group),
+        )
+        .route("/api/clients/{id}/group", put(set_client_group))
         .route(
             "/api/clients/{id}",
             get(get_client).put(update_client).delete(delete_client),
@@ -594,6 +633,10 @@ fn system_routes() -> Router<AppState> {
         .route("/api/zfs/pools/stats", get(get_zpool_stats))
         .route("/api/zfs/datasets", get(list_datasets).post(create_dataset))
         .route("/api/zfs/game-disks", get(list_game_disks))
+        .route("/api/game-disks/update", post(start_game_disk_update))
+        .route("/api/game-disks/save", post(save_game_disk_update))
+        .route("/api/game-disks/discard", post(discard_game_disk_update))
+        .route("/api/game-disks/activate", post(activate_game_disk_version))
         .route("/api/zfs/datasets/{*dataset}", delete(delete_dataset))
         .route("/api/dashboard/clients", get(get_client_overview))
         .route(

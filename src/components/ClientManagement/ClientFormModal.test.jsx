@@ -489,6 +489,9 @@ it("prepares Windows NIC drivers before assigning a Windows image", async () => 
   fireEvent.change(screen.getByLabelText("IP Address"), { target: { value: "192.0.2.11" } });
   fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "windows11" } });
   fireEvent.change(screen.getByLabelText("Select Snapshot"), { target: { value: "windows11@installed" } });
+  fireEvent.click(
+    await screen.findByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
+  );
   await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
@@ -521,14 +524,14 @@ const windowsMasters = [
   { name: "windows11", os_type: "windows", snapshots: [{ name: "windows11@installed" }] },
 ];
 
-it("explains coverage-first preparation when NexBoot mode has no worker", async () => {
+it("explains that driver preparation is optional when NexBoot mode has no worker", async () => {
   useAppStore.setState({
     appConfig: { settings: { windows_servicing: { driver_install_strategy: "nexboot_boot_time" } } },
   });
   render(<ClientFormModal client={null} masters={windowsMasters} isOpen onClose={() => {}} refresh={() => {}} />);
   fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "windows11" } });
   await waitFor(() => expect(screen.getByTestId("windows-driver-hint")).toHaveTextContent(
-    "Saving checks existing Boot NIC driver coverage first. Missing drivers require Windows servicing or WinPE adaptation.",
+    "The image is assigned as it is. Tick the option below if this client's network adapter needs drivers the image does not have.",
   ));
   expect(prepareWindowsAssignment).not.toHaveBeenCalled();
 });
@@ -549,6 +552,9 @@ it("checks existing image drivers in NexBoot mode without a Windows worker", asy
   };
   render(<ClientFormModal client={client} masters={windowsMasters} isOpen onClose={() => {}} refresh={() => {}} />);
   fireEvent.change(screen.getByLabelText("MAC Address"), { target: { value: "02:00:00:00:00:99" } });
+  fireEvent.click(
+    await screen.findByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
+  );
   await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
@@ -561,6 +567,32 @@ it("checks existing image drivers in NexBoot mode without a Windows worker", asy
     expect.stringContaining("matching Boot NIC driver files. A real SAN boot test is still required."),
   ));
   expect(confirm).not.toHaveBeenCalled();
+});
+
+it("assigns a Windows image without preparing drivers unless asked to", async () => {
+  getClientNvmeOfStatus.mockResolvedValue(null);
+  updateClient.mockResolvedValue({});
+  useAppStore.setState(windowsServicingConfigured);
+  const masters = [
+    ...windowsMasters,
+    { name: "windows10", os_type: "windows", snapshots: [{ name: "windows10@installed" }] },
+  ];
+  const client = {
+    id: "pc019", name: "PC019", mac: "02:00:00:00:00:19", ip: "192.0.2.19",
+    master: "windows11", snapshot: "windows11@installed", keep_writeback: false,
+  };
+  render(<ClientFormModal client={client} masters={masters} isOpen onClose={() => {}} refresh={() => {}} />);
+
+  fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "windows10" } });
+  fireEvent.change(screen.getByLabelText("Select Snapshot"), { target: { value: "windows10@installed" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(updateClient).toHaveBeenCalledWith("pc019", {
+    master: "windows10",
+    snapshot: "windows10@installed",
+  }));
+  expect(prepareWindowsAssignment).not.toHaveBeenCalled();
 });
 
 it("renames a Windows client without asking the servicing worker to prepare drivers", async () => {
@@ -604,7 +636,7 @@ it("re-prepares Boot NIC drivers for an unchanged Windows assignment", async () 
 
   expect(prepareWindowsAssignment).not.toHaveBeenCalled();
   fireEvent.click(
-    screen.getByRole("checkbox", { name: /prepare windows boot nic drivers again/i }),
+    screen.getByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
   );
   await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -622,7 +654,7 @@ it("re-prepares Boot NIC drivers for an unchanged Windows assignment", async () 
   // The tick is consumed by this save, so a later unrelated edit must not
   // silently prepare the drivers again.
   expect(
-    screen.getByRole("checkbox", { name: /prepare windows boot nic drivers again/i }),
+    screen.getByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
   ).not.toBeChecked();
 });
 
@@ -662,6 +694,9 @@ it("keeps the prepared image when driver preparation reuses an existing revision
   render(<ClientFormModal client={client} masters={windowsMasters} isOpen onClose={() => {}} refresh={() => {}} />);
 
   fireEvent.change(screen.getByLabelText("MAC Address"), { target: { value: "02:00:00:00:00:98" } });
+  fireEvent.click(
+    await screen.findByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
+  );
   await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
@@ -690,6 +725,9 @@ it("prepares drivers when only the live server settings know the worker", async 
   fireEvent.change(screen.getByLabelText("IP Address"), { target: { value: "192.0.2.15" } });
   fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "windows11" } });
   fireEvent.change(screen.getByLabelText("Select Snapshot"), { target: { value: "windows11@installed" } });
+  fireEvent.click(
+    await screen.findByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
+  );
   await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 

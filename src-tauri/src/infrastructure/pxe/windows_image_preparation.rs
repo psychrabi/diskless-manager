@@ -190,6 +190,21 @@ pub struct WindowsImagePreparer {
     boot_armer: WindowsBootArmer,
 }
 
+/// Check an offline client volume before any driver or registry change.
+///
+/// A hibernated volume is refused: Windows would resume the saved session on
+/// next boot and ignore the drivers and registry values written here.
+fn validate_volume_request(request: &WindowsImagePreparationRequest) -> Result<()> {
+    anyhow::ensure!(
+        request.updates.is_none(),
+        "updates are unavailable for client volumes"
+    );
+    if request.iscsi.is_some() || !request.image_path.is_dir() {
+        bail!("an offline Windows volume is required");
+    }
+    super::windows_volume_safety::ensure_not_hibernated(&request.image_path)
+}
+
 impl WindowsImagePreparer {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -355,13 +370,7 @@ impl WindowsImagePreparer {
         mut request: WindowsImagePreparationRequest,
         allow_empty_drivers: bool,
     ) -> Result<WindowsImagePreparationResult> {
-        anyhow::ensure!(
-            request.updates.is_none(),
-            "updates are unavailable for client volumes"
-        );
-        if request.iscsi.is_some() || !request.image_path.is_dir() {
-            bail!("an offline Windows volume is required");
-        }
+        validate_volume_request(&request)?;
         // A personalization-only run carries no driver folder: the clone keeps
         // its installed drivers and only its identity is edited.
         let has_driver_root = request.driver_root.is_dir()
@@ -1487,5 +1496,30 @@ AddService=WrongArch,0x2,Driver
         };
 
         assert!(validate_request(&request).is_ok());
+    }
+
+    #[test]
+    fn hibernated_client_volume_is_refused_before_servicing() {
+        let root = tempfile::tempdir().unwrap();
+        let request = WindowsImagePreparationRequest {
+            updates: None,
+            image_path: root.path().to_path_buf(),
+            driver_root: root.path().join("drivers"),
+            mount_root: None,
+            image_index: 1,
+            recursive: true,
+            commit: false,
+            boot_arm: WindowsBootArmConfig::default(),
+            iscsi: None,
+            reporter: None,
+            driver_install_strategy: WindowsDriverInstallStrategy::OfflineDism,
+            prefer_installed_boot_drivers: false,
+            personalization: None,
+        };
+        assert!(validate_volume_request(&request).is_ok());
+
+        fs::write(root.path().join("hiberfil.sys"), b"HIBR").unwrap();
+        let error = validate_volume_request(&request).unwrap_err();
+        assert!(error.to_string().contains("hibernated"), "{error:#}");
     }
 }

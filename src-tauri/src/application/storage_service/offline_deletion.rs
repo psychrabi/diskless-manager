@@ -180,13 +180,13 @@ impl StorageService {
                 if owned.get(&clone.clone_dataset) != Some(&clone.master_dataset) {
                     bail!("deletion journal game clone ownership does not match ZFS metadata");
                 }
-                let expected_origin =
-                    format!("{}@{}", clone.master_dataset, Self::GAME_BASE_SNAPSHOT);
-                if self
+                if !self
                     .image_backend
                     .clone_origin(&clone.clone_dataset)?
                     .as_deref()
-                    != Some(expected_origin.as_str())
+                    .is_some_and(|origin| {
+                        super::is_game_version_snapshot(&clone.master_dataset, origin)
+                    })
                 {
                     bail!("game clone origin does not match its recorded master");
                 }

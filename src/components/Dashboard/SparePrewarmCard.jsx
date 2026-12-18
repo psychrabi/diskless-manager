@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/card";
 import { getStorageSpares } from "@/api/modules/system";
 import { Layers, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useRefreshableData } from "@/hooks/useRefreshableData";
 
 const STATUS_VARIANTS = {
   ready: "success",
@@ -44,36 +44,9 @@ const formatBytes = (bytes) => {
  * Non-administrators receive 403 from the endpoint and see no card.
  */
 const SparePrewarmCard = () => {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [forbidden, setForbidden] = useState(false);
+  const { data, error, loading, reload } = useRefreshableData(getStorageSpares);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      setData(await getStorageSpares());
-      setForbidden(false);
-    } catch (err) {
-      if (err?.status === 403) {
-        setForbidden(true);
-      } else {
-        setError(err?.message || "Unable to load prewarmed replacements.");
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const timer = setTimeout(load, 0);
-    return () => clearTimeout(timer);
-  }, [load]);
-
-  if (forbidden) {
-    return null;
-  }
+  if (error?.status === 403) return null;
 
   const spares = data?.spares || [];
   const readyCount = data?.ready_count ?? 0;
@@ -100,7 +73,7 @@ const SparePrewarmCard = () => {
           <Button
             variant="ghost"
             size="icon-sm"
-            onClick={load}
+            onClick={() => reload()}
             disabled={loading}
             title="Refresh prewarmed writebacks"
             aria-label="Refresh prewarmed writebacks"
@@ -115,8 +88,8 @@ const SparePrewarmCard = () => {
             role="alert"
             className="flex flex-col items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-sm"
           >
-            <span>Failed to load prewarmed writebacks: {error}</span>
-            <Button variant="outline" size="sm" onClick={load}>
+            <span>Failed to load prewarmed writebacks: {error.message || "Unable to load prewarmed replacements."}</span>
+            <Button variant="outline" size="sm" onClick={() => reload()}>
               Retry
             </Button>
           </div>

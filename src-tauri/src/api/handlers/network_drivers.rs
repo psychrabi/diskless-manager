@@ -425,7 +425,11 @@ fn peer_authorized(peers: &[IpAddr], peer: IpAddr) -> bool {
     peers.iter().map(|p| normalize(*p)).any(|p| p == peer)
 }
 
-async fn verify_report_session(target_iqn: &str, client_name: &str, peer: IpAddr) -> bool {
+pub(crate) async fn verify_report_session(
+    target_iqn: &str,
+    client_name: &str,
+    peer: IpAddr,
+) -> bool {
     let target = target_iqn.to_string();
     let name = client_name.to_string();
     let peers = tokio::task::spawn_blocking(move || {
@@ -438,7 +442,7 @@ async fn verify_report_session(target_iqn: &str, client_name: &str, peer: IpAddr
     peer_authorized(&peers, peer)
 }
 
-async fn resolve_report_client(
+pub(crate) async fn resolve_report_client(
     state: &AppState,
     client_id: Option<&str>,
     target_iqn: Option<&str>,

@@ -9,26 +9,18 @@ use crate::{
 };
 use axum::{
     body::Body,
-    extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Path, State,
-    },
+    extract::{ws::WebSocketUpgrade, ConnectInfo, Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream},
-    time,
-};
+use tokio::time;
 type ApiError = (StatusCode, Json<Value>);
 fn error(status: StatusCode, message: &str) -> ApiError {
     (
@@ -119,7 +111,7 @@ pub async fn console_socket(
         })?;
     let tcp = time::timeout(
         Duration::from_secs(3),
-        connect_console(source, (target.0, 5900).into()),
+        crate::api::vnc_relay::connect_console(source, (target.0, 5900).into()),
     )
     .await
     .ok()
@@ -152,61 +144,10 @@ pub async fn console_socket(
                 }
             };
             tokio::select! {
-                _ = relay_console(socket, tcp) => {}
+                _ = crate::api::vnc_relay::relay_console(socket, tcp) => {}
                 _ = validate => {}
             }
         }))
-}
-
-async fn connect_console(source: Ipv4Addr, target: SocketAddr) -> std::io::Result<TcpStream> {
-    // UltraVNC accepts only the boot server address, including on multihomed hosts.
-    let socket = TcpSocket::new_v4()?;
-    socket.bind((source, 0).into())?;
-    socket.connect(target).await
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn console_connection_uses_configured_source_address() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let source = Ipv4Addr::new(127, 0, 0, 2);
-    let client = connect_console(source, listener.local_addr().unwrap())
-        .await
-        .unwrap();
-    let (_, peer) = listener.accept().await.unwrap();
-    assert_eq!(peer.ip(), source);
-    drop(client);
-}
-
-async fn relay_console(socket: WebSocket, tcp: TcpStream) {
-    let (mut sender, mut receiver) = socket.split();
-    let (mut read, mut write) = tcp.into_split();
-    let to_client = async {
-        while let Some(Ok(message)) = receiver.next().await {
-            match message {
-                Message::Binary(bytes) if write.write_all(&bytes).await.is_ok() => {}
-                Message::Ping(_) | Message::Pong(_) => {}
-                _ => break,
-            }
-        }
-    };
-    let to_browser = async {
-        let mut buffer = vec![0; 16 * 1024];
-        while let Ok(count) = read.read(&mut buffer).await {
-            if count == 0
-                || sender
-                    .send(Message::Binary(buffer[..count].to_vec().into()))
-                    .await
-                    .is_err()
-            {
-                break;
-            }
-        }
-    };
-    tokio::select! {
-        _ = to_client => {}
-        _ = to_browser => {}
-    }
 }
 
 pub async fn create(

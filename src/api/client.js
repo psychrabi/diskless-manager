@@ -18,19 +18,33 @@ export function getAuthToken() {
   return authToken;
 }
 
-function uploadError(status, statusText, responseText) {
-  let message = `API request failed: ${status} ${statusText}`;
-  try {
-    const errorData = JSON.parse(responseText);
-    if (errorData?.message || errorData?.error) {
-      message = errorData.message || errorData.error;
-    }
-  } catch {
-    // Use fallback message when response body cannot be parsed.
-  }
-  const error = new Error(message);
+function bearerHeaders(token) {
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+function isJson(contentType) {
+  return contentType?.includes("application/json");
+}
+
+function httpError(status, statusText, payload) {
+  const message = [payload?.message, payload?.error].find(
+    (value) => typeof value === "string" && value.length > 0,
+  );
+  const error = new Error(message ?? `API request failed: ${status} ${statusText}`);
   error.status = status;
+  if (typeof payload?.code === "string") error.code = payload.code;
+  if (typeof payload?.operation_id === "string") error.operation_id = payload.operation_id;
+  if (payload && Object.hasOwn(payload, "details")) error.details = payload.details;
   return error;
+}
+
+async function tryErrorPayload(readJson) {
+  try {
+    return await readJson();
+  } catch {
+    // A malformed or non-JSON body must not hide the HTTP status.
+    return undefined;
+  }
 }
 
 /**
@@ -48,9 +62,8 @@ export function apiUpload(endpoint, body, { onProgress } = {}) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${API_BASE_URL}${endpoint}`);
 
-    const token = getAuthToken();
-    if (token) {
-      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    for (const [name, value] of Object.entries(bearerHeaders(getAuthToken()))) {
+      xhr.setRequestHeader(name, value);
     }
 
     if (onProgress) {
@@ -63,10 +76,9 @@ export function apiUpload(endpoint, body, { onProgress } = {}) {
       xhr.upload.onload = () => onProgress(1);
     }
 
-    xhr.onload = () => {
+    xhr.onload = async () => {
       if (xhr.status >= 200 && xhr.status < 300) {
-        const contentType = xhr.getResponseHeader("content-type") || "";
-        if (contentType.includes("application/json")) {
+        if (isJson(xhr.getResponseHeader("content-type"))) {
           try {
             resolve(JSON.parse(xhr.responseText));
           } catch {
@@ -77,7 +89,8 @@ export function apiUpload(endpoint, body, { onProgress } = {}) {
         }
         return;
       }
-      reject(uploadError(xhr.status, xhr.statusText, xhr.responseText));
+      const payload = await tryErrorPayload(() => JSON.parse(xhr.responseText));
+      reject(httpError(xhr.status, xhr.statusText, payload));
     };
     xhr.onerror = () => reject(new Error("Network error during upload."));
     xhr.ontimeout = () => reject(new Error("The upload timed out."));
@@ -86,46 +99,28 @@ export function apiUpload(endpoint, body, { onProgress } = {}) {
   });
 }
 
-export async function apiRequest(endpoint, options = {}) {
+/** Return a successful raw response for callers that need headers or a download body. */
+export async function apiFetch(endpoint, options = {}) {
   const { authToken, ...fetchOptions } = options;
-  const url = `${API_BASE_URL}${endpoint}`;
-  const headers = {
-    ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-    ...options.headers,
-  };
-
-  const token = getAuthToken();
-  const requestToken = authToken === undefined ? token : authToken;
-  if (requestToken) {
-    headers.Authorization = `Bearer ${requestToken}`;
-  }
-
-  const response = await fetch(url, {
+  const token = authToken === undefined ? getAuthToken() : authToken;
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
     ...fetchOptions,
-    headers,
+    headers: { ...fetchOptions.headers, ...bearerHeaders(token) },
   });
-
   if (!response.ok) {
-    let errorMessage = `API request failed: ${response.status} ${response.statusText}`;
-    try {
-      const contentType = response.headers.get("content-type");
-      if (contentType?.includes("application/json")) {
-        const errorData = await response.json();
-        if (errorData?.message || errorData?.error) {
-          errorMessage = errorData.message || errorData.error;
-        }
-      }
-    } catch {
-      // Use fallback message when response body cannot be parsed.
-    }
-    const error = new Error(errorMessage);
-    error.status = response.status;
-    throw error;
+    const payload = await tryErrorPayload(() => response.json());
+    throw httpError(response.status, response.statusText, payload);
   }
+  return response;
+}
 
-  const contentType = response.headers.get("content-type");
-  if (contentType?.includes("application/json")) {
-    return response.json();
-  }
-  return response.text();
+export async function apiRequest(endpoint, options = {}) {
+  const response = await apiFetch(endpoint, {
+    ...options,
+    headers: {
+      ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...options.headers,
+    },
+  });
+  return isJson(response.headers.get("content-type")) ? response.json() : response.text();
 }

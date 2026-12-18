@@ -16,6 +16,7 @@ import {
   validateComputerName,
 } from "@/lib/windowsPersonalization";
 import { prepareWindowsAssignment } from "@/api/modules/windowsServicing";
+import { listGroups, setClientGroup } from "@/api/modules/groups";
 import { listGameDisks } from "@/api/modules/zfs";
 import { readConfig } from "@/api/modules/config";
 import ClientGameDiskPicker from "./ClientGameDiskPicker";
@@ -74,7 +75,7 @@ const formDefaults = {
 };
 
 const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) => {
-  const { success, error } = useToastStore();
+  const { success, error, info } = useToastStore();
   const { user } = useAuth();
   const chapFeatureEnabled = useAppStore(
     (state) => state.appConfig?.settings?.client_features?.enable_chap_authentication === true,
@@ -103,6 +104,14 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
   const nvmeExport = useClientNvmeExport({ client, isOpen, enabled: nvmeFeatureEnabled });
   // `null` means not fetched yet (loading); an array may be empty.
   const [gameDisks, setGameDisks] = useState(null);
+  // Group membership lives outside the client record. `savedGroupId` is the
+  // stored membership; `groupId` is the dialog's choice.
+  const [groups, setGroups] = useState([]);
+  const [groupId, setGroupId] = useState("");
+  const [savedGroupId, setSavedGroupId] = useState("");
+  // Whether a member boots its group's image or keeps one of its own.
+  const [followGroupImage, setFollowGroupImage] = useState(true);
+  const [savedFollowGroupImage, setSavedFollowGroupImage] = useState(true);
   const [deletingWriteback, setDeletingWriteback] = useState(false);
   const [preparingWindowsDrivers, setPreparingWindowsDrivers] = useState(false);
   // An existing assignment can need driver preparation without any form field
@@ -158,6 +167,28 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
     };
   }, [isOpen]);
 
+  // A failed fetch hides the group field; the rest of the form still works.
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    listGroups().then(
+      (loaded) => {
+        if (cancelled) return;
+        const current = (loaded ?? []).find((group) => group.client_ids.includes(client?.id));
+        const follows = !current?.overriding_client_ids?.includes(client?.id);
+        setGroups(loaded ?? []);
+        setGroupId(current?.id ?? "");
+        setSavedGroupId(current?.id ?? "");
+        setFollowGroupImage(follows);
+        setSavedFollowGroupImage(follows);
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, client?.id]);
+
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
@@ -203,17 +234,11 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
       // edited, or the client keeps booting an image without its Boot NIC driver.
       let preparedAssignment = false;
       const selectedImage = masters?.find((image) => image.name === data.master);
-      // A rename, IP or writeback change cannot alter which Boot NIC drivers
-      // the image needs, so only a new client, a changed image/snapshot/MAC or
-      // the explicit re-prepare tick asks the worker to prepare one. Preparing
-      // on every save made an offline servicing worker block unrelated edits.
-      const assignmentChanged =
-        !client?.id ||
-        Boolean(dirtyFields.master) ||
-        Boolean(dirtyFields.snapshot) ||
-        Boolean(dirtyFields.mac);
+      // Driver preparation is opt-in. An image that already carries the
+      // client's Boot NIC driver needs none, and preparing on every assignment
+      // made each save wait on the servicing worker.
       if (
-        (assignmentChanged || refreshBootDrivers) &&
+        refreshBootDrivers &&
         checkWindowsDrivers &&
         selectedImage?.os_type === "windows"
       ) {
@@ -280,7 +305,11 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
         success("Client Management", `Client ${data.name} added successfully.${driverMessage}`);
       } else {
         const update = buildClientUpdate(request, dirtyFields, preparedAssignment);
-        await updateClient(client.id, update);
+        // A membership-only change has nothing to send to the client itself.
+        const groupOnly =
+          Object.keys(update).length === 0 && !isDirty && !refreshBootDrivers &&
+          (groupId !== savedGroupId || followGroupImage !== savedFollowGroupImage);
+        if (!groupOnly) await updateClient(client.id, update);
         // The plan lives in its own endpoint, so it is submitted only when the
         // dialog changed it and only for a Windows-assigned client.
         if (
@@ -307,6 +336,24 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
           "Client Management",
           `Client ${data.name} updated successfully.${driverMessage}`
         );
+      }
+      // A revision prepared for this client is an image of its own: the group
+      // must not replace it at the next boot.
+      const follows = followGroupImage && !preparedAssignment;
+      if (
+        savedClientId &&
+        (groupId !== savedGroupId || (groupId && follows !== savedFollowGroupImage))
+      ) {
+        try {
+          const joined = await setClientGroup(savedClientId, groupId || null, follows);
+          if (joined?.note) info("Client Management", joined.note);
+        } catch (groupError) {
+          // The client itself is saved; only its membership failed.
+          error(
+            "Client Management",
+            `Client saved, but its group could not be changed: ${groupError?.message || String(groupError)}`
+          );
+        }
       }
       if (startSuper && savedClientId) {
         try {
@@ -468,6 +515,35 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
     }
   };
 
+  // A member takes its image, writeback policy and game disks from its
+  // group, so those controls are read-only while a group is selected. A new
+  // client is filled in from the group so it can be created; an existing one
+  // is brought in line by the server, which also protects a persistent disk.
+  const selectedGroup = groups.find((candidate) => candidate.id === groupId) ?? null;
+  const imageFromGroup = Boolean(selectedGroup?.master) && followGroupImage;
+  const fillFromGroup = (group, withImage) => {
+    if (!group || client?.id) return;
+    const fill = (field, value) =>
+      setValue(field, value, { shouldValidate: true, shouldDirty: true });
+    if (group.next_free_ip) fill("ip", group.next_free_ip);
+    if (withImage && group.master && masters?.some((master) => master.name === group.master)) {
+      fill("master", group.master);
+      fill("snapshot", group.snapshot ?? "");
+    }
+    fill("keep_writeback", group.keep_writeback);
+    fill("use_game_disk", group.use_game_disk);
+    fill("game_disks", group.use_game_disk ? group.game_disks : []);
+  };
+  const handleGroupChange = (nextGroupId) => {
+    setGroupId(nextGroupId);
+    setFollowGroupImage(true);
+    fillFromGroup(groups.find((candidate) => candidate.id === nextGroupId), true);
+  };
+  const handleFollowGroupImage = (checked) => {
+    setFollowGroupImage(Boolean(checked));
+    if (checked) fillFromGroup(selectedGroup, true);
+  };
+
   const masterReg = register("master");
   const { onChange: masterRegOnChange, ...masterRegRest } = masterReg;
 
@@ -496,6 +572,29 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
             </Alert>
           )}
           <FormSection title="Identity" className="border-t-0 pt-0">
+            {groups.length > 0 && (
+              <Field>
+                <FieldLabel htmlFor="client-group">Group</FieldLabel>
+                <FieldContent>
+                  <NativeSelect
+                    id="client-group"
+                    value={groupId}
+                    onChange={(e) => handleGroupChange(e.target.value)}
+                  >
+                    <NativeSelectOption value="">No group</NativeSelectOption>
+                    {groups.map((group) => (
+                      <NativeSelectOption key={group.id} value={group.id}>
+                        {group.name}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription className="text-xs">
+                    A member takes its image, writeback policy, game disks and an address in
+                    the group's range from the group. A running client takes them at its next boot.
+                  </FieldDescription>
+                </FieldContent>
+              </Field>
+            )}
             <Field>
               <FieldLabel htmlFor="name">Client Name</FieldLabel>
               <FieldContent>
@@ -566,6 +665,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
               <FieldContent>
                 <NativeSelect
                   id="master"
+                  disabled={imageFromGroup}
                   aria-invalid={!!errors.master}
                   {...masterRegRest}
                   onChange={(e) => {
@@ -587,7 +687,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
                 {selectedMasterOs === "windows" && !client?.id && (
                   <p className="text-xs text-muted-foreground" data-testid="windows-driver-hint">
                     Boot tests do not block assignment. {checkWindowsDrivers
-                      ? "Saving checks existing Boot NIC driver coverage first. Missing drivers require Windows servicing or WinPE adaptation."
+                      ? "The image is assigned as it is. Tick the option below if this client's network adapter needs drivers the image does not have."
                       : "Configure the Windows servicing worker in System Settings to prepare catalog NIC drivers automatically."}
                   </p>
                 )}
@@ -600,7 +700,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
                 <NativeSelect
                   id="snapshot"
                   aria-invalid={!!errors.snapshot}
-                  disabled={!selectedMaster}
+                  disabled={!selectedMaster || imageFromGroup}
                   {...register("snapshot")}
                 >
                   <NativeSelectOption value="">Use master directly</NativeSelectOption>
@@ -623,7 +723,27 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
               </FieldContent>
             </Field>
 
-            {client?.id && selectedMasterOs === "windows" && checkWindowsDrivers && (
+            {selectedGroup?.master && (
+              <Field orientation="horizontal">
+                <Checkbox
+                  id="follow-group-image"
+                  checked={followGroupImage}
+                  onCheckedChange={handleFollowGroupImage}
+                />
+                <FieldContent>
+                  <FieldLabel htmlFor="follow-group-image" className="cursor-pointer">
+                    Use the group's image
+                  </FieldLabel>
+                  <FieldDescription>
+                    {selectedGroup.name} boots {selectedGroup.master} (
+                    {selectedGroup.snapshot?.split("@").pop()}). Untick to give this client an
+                    image of its own.
+                  </FieldDescription>
+                </FieldContent>
+              </Field>
+            )}
+
+            {selectedMasterOs === "windows" && checkWindowsDrivers && (
               <Field orientation="horizontal">
                 <Checkbox
                   id="refresh-windows-boot-drivers"
@@ -632,12 +752,12 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
                 />
                 <FieldContent>
                   <FieldLabel htmlFor="refresh-windows-boot-drivers" className="cursor-pointer">
-                    Prepare Windows Boot NIC drivers again
+                    Prepare Windows Boot NIC drivers for this client
                   </FieldLabel>
                   <FieldDescription>
-                    Use this after the client records new hardware inventory, for example a new
-                    machine with a different network adapter that boots this image. This client's
-                    own prepared revision is reused instead of built again.
+                    Leave this off when the image already boots on this client's network adapter.
+                    Tick it for a machine with a different adapter; this can take several minutes.
+                    A revision already prepared for this client is reused.
                   </FieldDescription>
                 </FieldContent>
               </Field>
@@ -661,6 +781,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
             <Field orientation="horizontal">
               <Checkbox
                 id="keep-writeback"
+                disabled={Boolean(selectedGroup)}
                 checked={Boolean(keepWriteback)}
                 onCheckedChange={(checked) =>
                   setValue("keep_writeback", Boolean(checked), {
@@ -684,6 +805,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
               <Field orientation="horizontal">
                 <Checkbox
                   id="use-game-disk"
+                  disabled={Boolean(selectedGroup)}
                   checked={Boolean(useGameDisk)}
                   onCheckedChange={handleGameDiskSwitch}
                 />
@@ -697,7 +819,12 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
                   </FieldDescription>
                 </FieldContent>
               </Field>
-              {Boolean(useGameDisk) && (
+              {selectedGroup && (
+                <p className="mt-2 text-xs text-muted-foreground">
+                  Writeback and game disks are set by the group {selectedGroup.name}.
+                </p>
+              )}
+              {Boolean(useGameDisk) && !selectedGroup && (
                 <div className="mt-3">
                   <ClientGameDiskPicker
                     masters={gameDisks ?? []}
@@ -753,7 +880,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
               disabled={
                 deletingWriteback ||
                 isSubmitting ||
-                !(isDirty || personalizationChanged || refreshBootDrivers) ||
+                !(isDirty || personalizationChanged || refreshBootDrivers || groupId !== savedGroupId || (groupId && followGroupImage !== savedFollowGroupImage)) ||
                 !isValid
               }
             >

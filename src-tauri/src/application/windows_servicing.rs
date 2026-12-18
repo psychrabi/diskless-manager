@@ -26,6 +26,13 @@ use std::{
 };
 use uuid::Uuid;
 
+mod workflows;
+
+pub(crate) use workflows::{
+    assignment_workflow, managed_workflow, stage_catalog_packages, WINDOWS_IMAGE_WORKFLOW_RESOURCE,
+};
+pub use workflows::{PrepareWindowsAssignmentRequest, WindowsAssignmentPreparation};
+
 #[derive(Deserialize)]
 pub struct ManagedWindowsPreparationRequest {
     #[serde(flatten)]
@@ -227,11 +234,18 @@ pub async fn prepare_managed(
         let chap = ChapCredentials::generate(&format!("servicing-{job}"))?;
         let mut spec = IscsiTargetSpec::new(&target, &backstore, &clone_path, 0);
         spec.chap = Some(chap.clone());
-        if iscsi.target_exists(&target)? {
+        let exists = {
+            let (iscsi, target) = (Arc::clone(&iscsi), target.clone());
+            run_iscsi(move || iscsi.target_exists(&target)).await?
+        };
+        if exists {
             bail!("servicing target already exists");
         }
         let size = images.get_info(&clone_id).await?.virtual_size;
-        iscsi.create_target_transaction(&spec)?;
+        {
+            let iscsi = Arc::clone(&iscsi);
+            run_iscsi(move || iscsi.create_target_transaction(&spec)).await?;
+        }
         let reporter = if request.commit {
             Some(crate::infrastructure::pxe::windows_image_preparation::WindowsReporterInstallConfig {
                 server_url: request
@@ -300,8 +314,15 @@ pub async fn prepare_managed(
             )
         };
         // Safe provisioner refuses cleanup while a session exists. No snapshot precedes release.
-        iscsi.remove_target_with_backstores(&target, std::slice::from_ref(&backstore))?;
-        iscsi.remove_target(&target)?;
+        {
+            let (iscsi, target, backstore) =
+                (Arc::clone(&iscsi), target.clone(), backstore.clone());
+            run_iscsi(move || {
+                iscsi.remove_target_with_backstores(&target, std::slice::from_ref(&backstore))?;
+                iscsi.remove_target(&target)
+            })
+            .await?;
+        }
         let (image, snapshot) = if request.commit {
             let snapshot = images
                 .create_snapshot(&clone_id, &format!("serviced-{}", job.simple()))
@@ -366,6 +387,16 @@ pub async fn prepare_managed(
             })
         }
     }
+}
+
+/// Run a synchronous iSCSI provisioner call on a blocking worker. The call
+/// runs to completion even if the awaiting request is dropped.
+async fn run_iscsi<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .context("iSCSI provisioner task panicked or was cancelled")?
 }
 
 async fn set_status(images: &ImageService, id: &str, status: &str) -> Result<()> {

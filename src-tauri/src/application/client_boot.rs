@@ -14,8 +14,11 @@ fn boot_server_ip(settings: &crate::core::config::Settings) -> String {
     }
 }
 
+/// A super client outside any managed session. Booting it would export its
+/// image as writable storage, so it must exit Super mode first. This includes
+/// rows assigned an image directly without the stored super flag.
 fn is_legacy_super(client: &crate::domain::Client, has_incomplete_session: bool) -> bool {
-    client.is_super_mode() && !has_incomplete_session
+    client.is_super_client() && !has_incomplete_session
 }
 
 fn client_menu_path(
@@ -488,10 +491,18 @@ mod tests {
     }
 
     #[test]
-    fn only_super_mode_without_an_incomplete_session_is_legacy() {
+    fn only_super_clients_without_an_incomplete_session_are_legacy() {
         assert!(is_legacy_super(&client(Some("super")), false));
         assert!(!is_legacy_super(&client(Some("super")), true));
-        assert!(!is_legacy_super(&client(None), false));
+        let mut snapshot_clone = client(None);
+        snapshot_clone.snapshot = Some("pool/master@ready".into());
+        assert!(!is_legacy_super(&snapshot_clone, false));
+    }
+
+    #[test]
+    fn direct_image_assignment_without_the_super_flag_is_legacy() {
+        assert!(is_legacy_super(&client(None), false));
+        assert!(!is_legacy_super(&client(None), true));
     }
 
     #[test]

@@ -217,6 +217,7 @@ mod tests {
             hive_dirty: false,
             msiscsi_image_path: None,
             wfp_lwf_start: Some(3),
+            wfp_lwf_start_override: None,
             enum_pci_devices: vec![],
             enum_pci_instance_paths: vec![],
             enum_pci_services: Default::default(),

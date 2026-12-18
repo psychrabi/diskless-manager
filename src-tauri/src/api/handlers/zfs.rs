@@ -428,11 +428,18 @@ pub async fn list_game_disks(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let storage = state.application.storage.clone();
-    let (masters, clones) = tokio::task::spawn_blocking(move || {
-        Ok::<_, anyhow::Error>((
-            storage.discover_game_masters()?,
-            storage.list_game_clones()?,
-        ))
+    let (masters, clones, mut versions) = tokio::task::spawn_blocking(move || {
+        let masters = storage.discover_game_masters()?;
+        let versions = masters
+            .iter()
+            .map(|master| {
+                Ok((
+                    master.dataset.clone(),
+                    storage.list_game_versions(&master.dataset)?,
+                ))
+            })
+            .collect::<anyhow::Result<std::collections::HashMap<_, _>>>()?;
+        Ok::<_, anyhow::Error>((masters, storage.list_game_clones()?, versions))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -471,6 +478,7 @@ pub async fn list_game_disks(
                     serde_json::json!({
                         "client_id": clone.client_id,
                         "clone_dataset": clone.clone_dataset,
+                        "update_session": clone.update_session,
                     })
                 })
                 .collect();
@@ -480,6 +488,11 @@ pub async fn list_game_disks(
                 "size_bytes": master.size_bytes,
                 "used_by": used_by,
                 "clones": master_clones,
+                "update_client_id": clones
+                    .iter()
+                    .find(|clone| clone.update_session && clone.master_dataset == master.dataset)
+                    .map(|clone| clone.client_id.clone()),
+                "versions": versions.remove(&master.dataset).unwrap_or_default(),
             })
         })
         .collect();

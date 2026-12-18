@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, PageHeader } from "@/components/ui";
 import DiskFormModal from "./DiskFormModal";
 import DiskTable from "./DiskTable";
+import GameDiskVersions from "./GameDiskVersions";
 
 export default function DisksManagement() {
   const fetchDisks = useAppStore((state) => state.fetchDisks);
@@ -77,6 +78,7 @@ export default function DisksManagement() {
           <DiskTable datasets={datasets} onRefresh={refresh} />
         )}
       </div>
+      <GameDiskVersions />
       {isModalOpen && (
         <DiskFormModal
           zpools={zpools}

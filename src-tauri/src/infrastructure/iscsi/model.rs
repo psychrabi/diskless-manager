@@ -1,6 +1,6 @@
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 /// Specification for one LUN exposed through an iSCSI target.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,12 +65,8 @@ impl IscsiLunSpec {
                 && !path.split('/').any(|part| matches!(part, "." | "..")),
             "iSCSI backing path must be absolute and cannot traverse parents"
         );
-        match self.backing {
-            IscsiLunBacking::BlockDevice => anyhow::ensure!(
-                self.block_device.is_absolute(),
-                "block LUN must use an absolute device path"
-            ),
-            IscsiLunBacking::File => anyhow::ensure!(self.readonly, "file LUN must be read-only"),
+        if self.backing == IscsiLunBacking::File {
+            ensure!(self.readonly, "file LUN must be read-only");
         }
         Ok(())
     }
@@ -146,6 +142,33 @@ impl IscsiTargetSpec {
             portal_address: "0.0.0.0".to_string(),
             portal_port: 3260,
         })
+    }
+
+    /// Check LUN intent and uniqueness without inspecting the filesystem.
+    /// Each backend separately validates the paths and values it accepts.
+    pub(super) fn validate_luns(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.luns.is_empty(),
+            "iSCSI target must contain at least one LUN"
+        );
+        let mut numbers = HashSet::new();
+        let mut backstores = HashSet::new();
+        for lun in &self.luns {
+            lun.validate()?;
+            ensure!(
+                numbers.insert(lun.lun),
+                "duplicate LUN {} in target '{}'",
+                lun.lun,
+                self.target_iqn
+            );
+            ensure!(
+                backstores.insert(lun.backstore.as_str()),
+                "duplicate backstore '{}' in target '{}'",
+                lun.backstore,
+                self.target_iqn
+            );
+        }
+        Ok(())
     }
 
     /// Find a requested LUN.

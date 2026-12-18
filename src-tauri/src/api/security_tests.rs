@@ -86,6 +86,33 @@ async fn winpe_console_requires_an_admin_and_an_existing_session() {
 }
 
 #[tokio::test]
+async fn client_console_requires_an_admin_and_a_known_client() {
+    let (_, app, admin, user) = setup().await;
+    let credentials = "/api/clients/missing/console";
+    for (token, expected) in [
+        ("", StatusCode::UNAUTHORIZED),
+        (&user, StatusCode::FORBIDDEN),
+        (&admin, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            request(&app, "GET", credentials, token, json!(null)).await,
+            expected
+        );
+    }
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/ws/client-console/missing")
+                .header("sec-websocket-protocol", format!("diskless-auth, {user}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn delete_dataset_route_matches_full_zfs_dataset_names() {
     let (_state, app, admin, _user) = setup().await;
     let response = app

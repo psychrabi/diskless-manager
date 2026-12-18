@@ -2,6 +2,7 @@ import { lazy } from "react";
 
 export const Adminlayout = lazy(() => import("@/components/layouts/AdminLayout"));
 export const ClientManagement = lazy(() => import("@/components/ClientManagement"));
+export const GroupManagement = lazy(() => import("@/components/GroupManagement"));
 export const PendingRecovery = lazy(() => import("@/components/PendingRecovery"));
 export const ImageManagement = lazy(() => import("@/components/ImageManagement"));
 export const NetworkDrivers = lazy(() => import("@/components/NetworkDrivers"));

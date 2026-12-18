@@ -14,6 +14,7 @@ const ClientGameDiskPicker = ({
   selected,
   onToggle,
   onNavigateAway,
+  title = "Game disks for this client",
 }) => {
   if (loading) {
     return (
@@ -41,7 +42,7 @@ const ClientGameDiskPicker = ({
     <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3">
       <FieldTitle>
         <Gamepad2 className="size-4 text-muted-foreground" />
-        Game disks for this client
+        {title}
       </FieldTitle>
       <FieldDescription className="text-xs">
         Each selected disk gets a private writable clone for this client. The

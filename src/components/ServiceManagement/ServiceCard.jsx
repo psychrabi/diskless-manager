@@ -105,6 +105,8 @@ export default function ServiceCard({
       icon={Icon}
       title={displayName}
       subtitle={service.name}
+      className="md:row-span-4 md:grid md:grid-rows-subgrid md:gap-y-0"
+      bodyClass="md:row-span-3 md:grid md:grid-rows-subgrid"
       actions={
         <Badge variant={service.running ? "success" : "destructive"} className="gap-1.5">
           <span className="size-1.5 rounded-full bg-current" />
@@ -112,11 +114,12 @@ export default function ServiceCard({
         </Badge>
       }
     >
-      <p className="text-sm text-muted-foreground mb-4 leading-relaxed">
-        {serviceDescriptions[service.name] || "System service"}
-      </p>
-
-      {service.pid != null && <p className="mb-3 text-xs text-muted-foreground">Process ID: {service.pid}</p>}
+      <div className="flex flex-col gap-3 pb-4 md:pt-4">
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          {serviceDescriptions[service.name] || "System service"}
+        </p>
+        {service.pid != null && <p className="mt-auto text-xs text-muted-foreground">Process ID: {service.pid}</p>}
+      </div>
 
       <div className="flex flex-wrap gap-2">
         {service.running ? (
