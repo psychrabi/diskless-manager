@@ -12,7 +12,7 @@ import { createPortal } from "react-dom";
 import { useOnClickOutside } from "../../hooks/useOnClickOutside";
 import { cn } from "@/lib/utils";
 import { isSuperClient } from "@/lib/clientMode";
-import { isOnlineStatus } from "@/lib/clientStatus";
+import { getSuperActionState } from "@/lib/superClientActions";
 import { useAuth } from "@/contexts/auth";
 import { Badge } from "@/components/ui/badge";
 
@@ -110,12 +110,10 @@ export const ContextMenu = ({
 
   if (!isOpen || !targetClient) return null;
 
-  const isOnline = isOnlineStatus(targetClient?.status);
-  const legacyState = targetClient?.legacy_super_state;
-  const isLegacySuper = legacyState === "legacy" || legacyState === "recovery_required" || superStatus?.legacy;
-  const session = superStatus?.session;
-  const sessionState = session?.state?.toLowerCase().replaceAll("_", "");
-  const isManagedSuper = session && session.state !== "completed";
+  const {
+    session, sessionState, isOnline, isLegacySuper, isManagedSuper, hasPendingRecovery,
+    retrySave, retryDiscard, canSave, canDiscard, canStart,
+  } = getSuperActionState(targetClient, superStatus);
   const isSuper = !isLegacySuper && (isManagedSuper || (superStatus == null && isSuperClient(targetClient)));
   const isUnprovisioned = targetClient?.master === "pending";
   const isPersistent =
@@ -123,19 +121,12 @@ export const ContextMenu = ({
   const isNonPersistent =
     targetClient?.snapshot && !targetClient?.keep_writeback && !isSuper;
   const hasReadyAssignment = !!targetImage && targetImage.status === "ready" && !!targetClient?.master && targetClient.master !== "pending";
-  const hasPendingRecovery = targetClient?.recovery_required || superStatus?.storage_recovery;
-  const canStartNormal = hasReadyAssignment && !isOnline && !targetClient?.mutation_state && !hasPendingRecovery && !superLoading;
-  const sessionCanFinish = !isOnline && !targetClient?.mutation_state && !hasPendingRecovery && sessionState === "active";
+  const canStartNormal = hasReadyAssignment && canStart && !superLoading && !superError;
+  const inventoryBlocked = isSuper || isLegacySuper;
 
-  const retrySave = sessionState === "recoveryrequired" && session?.resume_state === "saving";
-  const retryDiscard = sessionState === "recoveryrequired" && session?.resume_state === "discarding";
-  const canRetry = !isOnline && !targetClient?.mutation_state && !hasPendingRecovery;
-  const canSave = !session?.verification_only && (sessionCanFinish || (retrySave && canRetry));
-  const canDiscard = sessionCanFinish || (retryDiscard && canRetry);
-
-  const handleAction = (cb) => {
-    cb(targetClient);
+  const handleAction = (action, ...args) => {
     onClose();
+    void action(targetClient, ...args);
   };
 
   // The page entrance animation transforms an ancestor, so mount the fixed
@@ -157,7 +148,7 @@ export const ContextMenu = ({
       </div>
 
       <ul className="flex w-full flex-col p-0" role="menu">
-        {isOnline && user?.role === "admin" && isManagedSuper && (
+        {isOnline && isAdmin && isManagedSuper && (
           <>
             <SectionHeader label="Super session" />
             <div className="px-3 py-1.5 text-xs text-muted-foreground">
@@ -169,18 +160,16 @@ export const ContextMenu = ({
             <MenuItem icon={ShieldAlert} label={retryDiscard ? "Retry Super Discard" : "Discard Super Changes"} variant="destructive" disabled />
           </>
         )}
-        {!isOnline && user?.role === "admin" && (
+        {!isOnline && isAdmin && (
           <>
             <SectionHeader label="Maintenance" />
             {isLegacySuper ? (
-              user?.role === "admin" && (
-                <MenuItem
-                  icon={ShieldAlert}
-                  label="Exit Legacy Super"
-                  variant="warning"
-                  onClick={() => handleAction(onExitLegacySuper)}
-                />
-              )
+              <MenuItem
+                icon={ShieldAlert}
+                label="Exit Legacy Super"
+                variant="warning"
+                onClick={() => handleAction(onExitLegacySuper)}
+              />
             ) : isManagedSuper ? (
               <>
                 <div className="px-3 py-1.5 text-xs text-muted-foreground">
@@ -196,14 +185,14 @@ export const ContextMenu = ({
                   label={session?.verification_only ? "Save unavailable (verification only)" : retrySave ? "Retry Super Save" : "Save Super Changes"}
                   variant="secondary"
                   disabled={!canSave}
-                  onClick={() => canSave && actions.saveSuper(targetClient, superStatus)}
+                  onClick={() => canSave && handleAction(actions.saveSuper, superStatus)}
                 />
                 <MenuItem
                   icon={ShieldAlert}
                   label={retryDiscard ? "Retry Super Discard" : "Discard Super Changes"}
                   variant="destructive"
                   disabled={!canDiscard}
-                  onClick={() => canDiscard && actions.discardSuper(targetClient, superStatus)}
+                  onClick={() => canDiscard && handleAction(actions.discardSuper, superStatus)}
                 />
               </>
             ) : isSuper ? (
@@ -217,7 +206,7 @@ export const ContextMenu = ({
                   label={superLoading ? "Checking Super-session…" : canStartNormal ? "Start Super session" : "Super session unavailable"}
                   variant="secondary"
                   disabled={!canStartNormal}
-                  onClick={() => canStartNormal && actions.startSuper(targetClient, false, superStatus)}
+                  onClick={() => canStartNormal && handleAction(actions.startSuper, false, superStatus)}
                 />
                 {!superLoading && !superError && hasPendingRecovery && <p className="px-3 pb-2 text-xs text-destructive">Client storage recovery is pending; retry recovery before starting a session.</p>}
                 {!superLoading && superError && <p className="px-3 pb-2 text-xs text-destructive">Unable to load Super-session status. Reopen the menu to retry.</p>}
@@ -249,9 +238,14 @@ export const ContextMenu = ({
               icon={Network}
               label="Request Inventory Boot"
               variant="info"
+              disabled={inventoryBlocked}
               onClick={() => handleAction(actions.inventoryBoot)}
             />
-            {!isUnprovisioned && (
+            {inventoryBlocked ? (
+              <p className="px-3 pb-2 text-xs text-muted-foreground">
+                Finish the Super session before requesting an inventory boot.
+              </p>
+            ) : !isUnprovisioned && (
               <p className="px-3 pb-2 text-xs text-muted-foreground">
                 A provisioned client next boots WinPE to record its Boot NIC, then returns to its
                 normal boot.

@@ -11,4 +11,5 @@ export const getHardwareIdentity = (id) => apiRequest(`${clientPath(id)}/identit
 export const captureHardwareIdentity = (id) => post(`${clientPath(id)}/identity/capture`);
 export const applyHardwareIdentity = (id) => post(`${clientPath(id)}/identity/apply`);
 export const removeHardwareIdentity = (id) => apiRequest(`${clientPath(id)}/identity`, { method: "DELETE" });
-export const requestHardwareInventory = (id) => post(`${clientPath(id)}/inventory-boot`);
+export const requestInventoryBoot = (id) => apiRequest(`${clientPath(id)}/inventory-boot`, { method: "POST" });
+export const requestHardwareInventory = requestInventoryBoot;

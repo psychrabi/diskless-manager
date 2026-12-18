@@ -27,8 +27,4 @@ export async function startBootTest({ revisionId, testClientId, expectedNicId })
   });
 }
 
-export async function requestInventoryBoot(clientId) {
-  return apiRequest(`/api/clients/${encodeURIComponent(clientId)}/inventory-boot`, {
-    method: "POST",
-  });
-}
+export { requestInventoryBoot } from "./clientProvisioning";

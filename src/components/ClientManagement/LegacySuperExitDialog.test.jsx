@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import LegacySuperExitDialog from "./LegacySuperExitDialog";
 import { useAuth } from "@/contexts/auth";
 import { useConfirm } from "@/contexts/confirmDialog";
+import { useToastStore } from "@/store/useToastStore";
 import { exitLegacySuper } from "@/api/modules/clients";
 
 vi.mock("@/contexts/auth", () => ({ useAuth: vi.fn() }));
@@ -12,7 +13,7 @@ vi.mock("@/api/modules/clients", () => ({ exitLegacySuper: vi.fn() }));
 const props = {
   client: { id: "c1", name: "PC001", master: "pool/windows", status: "Offline" },
   masters: [
-    { name: "pool/windows", snapshots: [{ name: "pool/windows@ready" }, { name: "old" }] },
+    { name: "pool/windows", snapshots: [{ name: "pool/windows@ready" }, { name: "old" }, { name: "pool/linux@other" }, { name: "ready" }] },
     { name: "pool/linux", snapshots: [{ name: "pool/linux@other" }] },
   ],
   isOpen: true,
@@ -21,7 +22,8 @@ const props = {
 };
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
+  useToastStore.getState().clear();
   useAuth.mockReturnValue({ user: { role: "admin" } });
   useConfirm.mockReturnValue(vi.fn().mockResolvedValue(true));
   exitLegacySuper.mockResolvedValue({});
@@ -61,16 +63,16 @@ it("locks recovery retries to the journal snapshot", async () => {
   const client = {
     ...props.client,
     legacy_super_state: "recovery_required",
-    legacy_super_snapshot: "pool/windows@ready",
+    legacy_super_snapshot: "pool/windows@journal",
   };
   render(<LegacySuperExitDialog {...props} client={client} />);
 
   const snapshotSelect = screen.getByLabelText("Master snapshot");
-  expect(snapshotSelect).toHaveValue("pool/windows@ready");
+  expect(snapshotSelect).toHaveValue("pool/windows@journal");
   expect(snapshotSelect).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Exit Legacy Super" }));
 
-  await waitFor(() => expect(exitLegacySuper).toHaveBeenCalledWith("c1", "pool/windows@ready"));
+  await waitFor(() => expect(exitLegacySuper).toHaveBeenCalledWith("c1", "pool/windows@journal"));
 });
 
 it("refreshes client state after a failed exit", async () => {
@@ -80,4 +82,35 @@ it("refreshes client state after a failed exit", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Exit Legacy Super" }));
 
   await waitFor(() => expect(props.refresh).toHaveBeenCalled());
+});
+
+it("prevents duplicate exits while waiting for recovery state to refresh", async () => {
+  const pending = Promise.withResolvers();
+  props.refresh.mockReturnValue(pending.promise);
+  render(<LegacySuperExitDialog {...props} client={{ ...props.client, status: "offline" }} />);
+  const select = screen.getByLabelText("Master snapshot");
+  const exit = screen.getByRole("button", { name: "Exit Legacy Super" });
+  fireEvent.change(select, { target: { value: "pool/windows@ready" } });
+  fireEvent.click(exit);
+  await waitFor(() => expect(props.refresh).toHaveBeenCalledOnce());
+  expect(exit).toBeDisabled();
+  expect(select).toBeDisabled();
+  expect(props.onClose).not.toHaveBeenCalled();
+  fireEvent.click(exit);
+  expect(exitLegacySuper).toHaveBeenCalledOnce();
+  await act(async () => pending.resolve());
+  expect(props.onClose).toHaveBeenCalledOnce();
+});
+
+it("surfaces the original exit failure when refreshing status also fails", async () => {
+  exitLegacySuper.mockRejectedValue(new Error("storage cleanup incomplete"));
+  props.refresh.mockRejectedValue(new Error("status unavailable"));
+  render(<LegacySuperExitDialog {...props} />);
+  fireEvent.change(screen.getByLabelText("Master snapshot"), { target: { value: "pool/windows@ready" } });
+  fireEvent.click(screen.getByRole("button", { name: "Exit Legacy Super" }));
+  await waitFor(() => expect(useToastStore.getState().toasts.map((toast) => toast.description)).toEqual([
+    "Failed to exit Legacy Super: storage cleanup incomplete",
+    "Unable to refresh client status: status unavailable",
+  ]));
+  expect(props.onClose).not.toHaveBeenCalled();
 });

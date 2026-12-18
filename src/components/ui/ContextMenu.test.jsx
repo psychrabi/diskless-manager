@@ -5,7 +5,7 @@ import { AuthContext } from "@/contexts/auth";
 
 const actions = { edit: vi.fn(), inventoryBoot: vi.fn(), delete: vi.fn(), startSuper: vi.fn(), saveSuper: vi.fn(), discardSuper: vi.fn() };
 
-function show(client, { role = "admin", onExitLegacySuper = vi.fn(), onClose = vi.fn(), superStatus, superLoading = false, targetImage } = {}) {
+function show(client, { role = "admin", onExitLegacySuper = vi.fn(), onClose = vi.fn(), superStatus, superLoading = false, superError = false, targetImage } = {}) {
   render(
     <AuthContext.Provider value={{ user: { role } }}>
       <ContextMenu
@@ -18,6 +18,7 @@ function show(client, { role = "admin", onExitLegacySuper = vi.fn(), onClose = v
         onExitLegacySuper={onExitLegacySuper}
         superStatus={superStatus}
         superLoading={superLoading}
+        superError={superError}
         targetImage={targetImage}
       />
     </AuthContext.Provider>,
@@ -225,4 +226,20 @@ it("shows Super-session maintenance to non-admins as disabled with the reason", 
   expect(item).toBeDisabled();
   expect(item).toHaveAccessibleDescription("Administrator required to start, save, or discard Super sessions.");
   expect(screen.queryByRole("button", { name: "Start Super session" })).not.toBeInTheDocument();
+});
+
+it("does not offer Super start after the status lookup fails", () => {
+  show({ id: "c1", name: "PC001", status: "Offline", master: "tank/image", snapshot: "tank/image@stable" }, {
+    targetImage: { status: "ready" }, superError: true,
+  });
+  expect(screen.getByRole("button", { name: "Super session unavailable" })).toBeDisabled();
+  expect(screen.getByText(/unable to load super-session status/i)).toBeInTheDocument();
+});
+
+it("blocks inventory boot while a Super session owns the next boot", () => {
+  show({ id: "c1", name: "PC001", status: "Offline", master: "tank/image" }, {
+    superStatus: { session: { state: "active" } },
+  });
+  expect(screen.getByRole("button", { name: "Request Inventory Boot" })).toBeDisabled();
+  expect(screen.getByText(/finish the super session before requesting/i)).toBeInTheDocument();
 });
