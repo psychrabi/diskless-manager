@@ -8,3 +8,4 @@ pub mod zfs;
 pub mod dhcp;
 
 pub mod pxe;
+pub mod remote_desktop;
