@@ -335,45 +335,103 @@ pub fn log_file_path() -> std::path::PathBuf {
 /// Maximum number of trailing bytes returned for the application log.
 const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
 
-pub fn read_logs_for_date(date: Option<&str>) -> String {
-    let path = match date {
-        Some(date) if !date.is_empty() => log_file_path()
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join(format!("diskless-manager.log.{date}")),
-        _ => log_file_path(),
-    };
-    read_log_tail(&path, MAX_LOG_TAIL_BYTES).unwrap_or_default()
+/// Prefix shared by the daily-rotated application log files.
+const LOG_FILE_PREFIX: &str = "diskless-manager.log.";
+
+fn log_directory(current: &std::path::Path) -> &std::path::Path {
+    current.parent().unwrap_or(std::path::Path::new("."))
 }
 
-pub fn list_log_dates() -> Vec<String> {
+/// Resolve the rotated log file for `date`, accepting only `YYYY-MM-DD` so
+/// the request can never name a path outside the log directory.
+fn dated_log_path(
+    current: &std::path::Path,
+    date: Option<&str>,
+) -> Result<std::path::PathBuf, AppError> {
+    match date.filter(|date| !date.is_empty()) {
+        None => Ok(current.to_path_buf()),
+        Some(date) => {
+            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .ok()
+                .filter(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
+                .ok_or_else(|| AppError::Validation("log date must be YYYY-MM-DD".into()))?;
+            Ok(log_directory(current).join(format!("{LOG_FILE_PREFIX}{date}")))
+        }
+    }
+}
+
+/// Read the tail of the application log for `date` (today when omitted).
+///
+/// A day without a log file yields empty text; a malformed date is a
+/// validation error and any other read failure is an I/O error.
+pub fn read_logs_for_date(date: Option<&str>) -> Result<String, AppError> {
+    read_dated_log(&log_file_path(), date)
+}
+
+fn read_dated_log(current: &std::path::Path, date: Option<&str>) -> Result<String, AppError> {
+    let path = dated_log_path(current, date)?;
+    match read_log_tail(&path, MAX_LOG_TAIL_BYTES) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(AppError::Io(error)),
+    }
+}
+
+/// List the dates of the rotated application log files, oldest first.
+pub fn list_log_dates() -> Result<Vec<String>, AppError> {
     let path = log_file_path();
-    let dir = path.parent().unwrap_or(std::path::Path::new("."));
     let mut dates = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(date) = name.strip_prefix("diskless-manager.log.") {
-                dates.push(date.to_string());
-            }
+    for entry in std::fs::read_dir(log_directory(&path))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if let Some(date) = name.strip_prefix(LOG_FILE_PREFIX) {
+            dates.push(date.to_string());
         }
     }
     dates.sort();
-    dates
+    Ok(dates)
 }
 
+/// Delete every rotated application log and empty today's file.
+///
+/// Today's file stays in place because the logger holds it open; unlinking
+/// it would hide every later record until the next daily rotation.
 pub fn clear_all_logs() -> Result<(), AppError> {
-    let path = log_file_path();
-    let dir = path.parent().unwrap_or(std::path::Path::new("."));
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("diskless-manager.log.") {
-                let _ = std::fs::remove_file(entry.path());
+    clear_log_directory(&log_file_path())
+}
+
+fn clear_log_directory(current: &std::path::Path) -> Result<(), AppError> {
+    let mut failures = Vec::new();
+    for entry in std::fs::read_dir(log_directory(current))? {
+        let path = entry?.path();
+        let rotated = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(LOG_FILE_PREFIX));
+        if rotated && path != current {
+            if let Err(error) = std::fs::remove_file(&path) {
+                failures.push(format!("{}: {error}", path.display()));
             }
         }
     }
-    Ok(())
+    if let Err(error) = truncate_log(current) {
+        failures.push(format!("{}: {error}", current.display()));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::Io(std::io::Error::other(format!(
+            "could not clear log files: {}",
+            failures.join("; ")
+        ))))
+    }
+}
+
+fn truncate_log(path: &std::path::Path) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .open(path)
+        .map(drop)
 }
 
 fn read_log_tail(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
@@ -394,17 +452,24 @@ fn read_log_tail(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Stri
 }
 
 /// Read logs for a specific systemd unit
-pub fn read_service_logs(unit: &str, lines: u32) -> Result<String, AppError> {
+/// Map a UI service name to the distribution's systemd unit, or `None`
+/// when the name is not one of the managed services.
+pub fn log_service_unit(unit: &str) -> Option<&'static str> {
     let distro = crate::platform::detect();
-    let service = match unit {
+    Some(match unit {
         "http" => distro.http_service(),
         "samba" => distro.samba_services()[0],
         "tftp" => distro.tftp_service(),
         "dhcp" => distro.dhcp_service(),
         "nfs" => distro.nfs_service(),
         "iscsi" => distro.iscsi_service(),
-        _ => "/etc/default/config",
-    };
+        _ => return None,
+    })
+}
+
+pub fn read_service_logs(unit: &str, lines: u32) -> Result<String, AppError> {
+    let service = log_service_unit(unit)
+        .ok_or_else(|| AppError::Validation(format!("unknown log unit '{unit}'")))?;
     let output = std::process::Command::new("journalctl")
         .arg("-u")
         .arg(service)
@@ -417,27 +482,22 @@ pub fn read_service_logs(unit: &str, lines: u32) -> Result<String, AppError> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     } else {
-        Err(AppError::Io(std::io::Error::other(
-            "Failed to read service logs",
+        Err(AppError::Command(format!(
+            "journalctl failed for {service}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
 }
 
-/// Clear the log file (best-effort)
+/// Empty today's application log file.
 pub fn clear_logs() -> Result<(), AppError> {
-    let path = log_file_path();
-    OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .create(true)
-        .open(path)
-        .map(drop)
-        .map_err(AppError::Io)
+    truncate_log(&log_file_path()).map_err(AppError::Io)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_log_tail;
+    use super::{clear_log_directory, read_dated_log, read_log_tail};
+    use crate::error::AppError;
 
     #[test]
     fn log_tail_returns_only_complete_trailing_lines() {
@@ -451,5 +511,56 @@ mod tests {
 
         let whole = read_log_tail(&path, 1024).expect("small file should be readable");
         assert!(whole.starts_with("old line\n"));
+    }
+
+    #[test]
+    fn dated_log_reads_reject_anything_but_a_calendar_date() {
+        let directory = tempfile::tempdir().expect("temporary directory should be created");
+        let current = directory.path().join("diskless-manager.log.2026-12-18");
+        std::fs::write(&current, "today\n").expect("current log should be written");
+        std::fs::write(
+            directory.path().join("diskless-manager.log.2026-12-17"),
+            "yesterday\n",
+        )
+        .expect("rotated log should be written");
+
+        assert_eq!(read_dated_log(&current, None).unwrap(), "today\n");
+        assert_eq!(read_dated_log(&current, Some("")).unwrap(), "today\n");
+        assert_eq!(
+            read_dated_log(&current, Some("2026-12-17")).unwrap(),
+            "yesterday\n"
+        );
+        assert_eq!(read_dated_log(&current, Some("2026-01-01")).unwrap(), "");
+        for hostile in [
+            "../../etc/passwd",
+            "2026-12-17/../x",
+            "2026-2-1",
+            "2026-12-17 ",
+        ] {
+            assert!(
+                matches!(
+                    read_dated_log(&current, Some(hostile)),
+                    Err(AppError::Validation(_))
+                ),
+                "{hostile:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_all_logs_keeps_the_open_file_and_unrelated_files() {
+        let directory = tempfile::tempdir().expect("temporary directory should be created");
+        let current = directory.path().join("diskless-manager.log.2026-12-18");
+        let rotated = directory.path().join("diskless-manager.log.2026-12-17");
+        let unrelated = directory.path().join("config.json");
+        for path in [&current, &rotated, &unrelated] {
+            std::fs::write(path, "record\n").expect("fixture should be written");
+        }
+
+        clear_log_directory(&current).expect("logs should be cleared");
+
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), "");
+        assert!(!rotated.exists());
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "record\n");
     }
 }
