@@ -10,6 +10,33 @@ pub const NVMEOF_CAPABILITY_FLAG: &str = "diskless-nvmeof";
 /// of the full management surface.
 pub const ENROLL_PORT: u16 = 4237;
 
+/// Loads WinPE over HTTP through wimboot. Every WinPE boot path (installer,
+/// `boot_pe` menu entry, and the diagnostic boot) must fetch the same files.
+const WINPE_LOADER: &str = "\
+kernel ${boot-url}/boot/winpe/wimboot || goto failed\n\
+initrd ${boot-url}/boot/winpe/BCD BCD || goto failed\n\
+initrd ${boot-url}/boot/winpe/boot.sdi boot.sdi || goto failed\n\
+initrd ${boot-url}/boot/winpe/boot.wim boot.wim || goto failed\n\
+initrd ${boot-url}/boot/winpe/install.bat install.bat || goto failed\n\
+initrd ${boot-url}/boot/winpe/find-target-disk.txt find-target-disk.txt || goto failed\n\
+initrd ${boot-url}/boot/winpe/show-disks.txt show-disks.txt || goto failed\n\
+initrd ${boot-url}/boot/winpe/partition-windows.txt partition-windows.txt || goto failed\n\
+boot || goto failed\n\
+";
+
+/// iPXE settings for one-way CHAP. iPXE has no `--username` flag on
+/// `sanboot`/`sanhook`; authentication rides the `username` and `password`
+/// settings, which `sanboot`, `sanhook`, and the iBFT handoff all honor.
+fn chap_settings(chap: Option<&crate::infrastructure::iscsi::ChapCredentials>) -> String {
+    match chap {
+        Some(credentials) => format!(
+            "set username {}\nset password {}\n",
+            credentials.username, credentials.password
+        ),
+        None => String::new(),
+    }
+}
+
 /// Returns a filesystem-safe identifier suitable for a per-client iPXE filename.
 #[must_use]
 pub fn client_script_slug(client_name: &str) -> String {
@@ -86,13 +113,7 @@ pub fn render_super_client_script(
 ) -> String {
     let slug = client_script_slug(client_name);
     let initiator_iqn = client_initiator_iqn(client_name);
-    let chap_settings = match chap {
-        Some(credentials) => format!(
-            "set username {}\nset password {}\n",
-            credentials.username, credentials.password
-        ),
-        None => String::new(),
-    };
+    let chap_settings = chap_settings(chap);
     let label = match media_type {
         crate::persistence::InstallerMediaType::WindowsIso => "Windows installer",
         crate::persistence::InstallerMediaType::WinPe => "Windows WinPE installer",
@@ -302,18 +323,9 @@ pub fn render_client_script_for_boot(
     } else {
         format!(":{http_port}")
     };
-    // One-way CHAP for the iSCSI attach. iPXE has no --username flag on
-    // sanboot/sanhook: authentication rides the `username`/`password`
-    // settings, which sanboot, sanhook, and the iBFT handoff all honor.
-    // The settings are emitted once up top; every attach line below stays
+    // CHAP settings are emitted once up top; every attach line below stays
     // byte-identical so unauthenticated menus never change.
-    let chap_settings = match chap {
-        Some(credentials) => format!(
-            "set username {}\nset password {}\n",
-            credentials.username, credentials.password
-        ),
-        None => String::new(),
-    };
+    let chap_settings = chap_settings(chap);
     let auto_pnp = render_auto_pnp_block();
 
     if !ready {
@@ -334,22 +346,14 @@ echo Provisioning {slug}: attaching ${{root-path}}
 sanhook ${{root-path}} || goto failed
 
 echo Loading Windows PE...
-kernel ${{boot-url}}/boot/winpe/wimboot || goto failed
-initrd ${{boot-url}}/boot/winpe/BCD BCD || goto failed
-initrd ${{boot-url}}/boot/winpe/boot.sdi boot.sdi || goto failed
-initrd ${{boot-url}}/boot/winpe/boot.wim boot.wim || goto failed
-initrd ${{boot-url}}/boot/winpe/install.bat install.bat || goto failed
-initrd ${{boot-url}}/boot/winpe/find-target-disk.txt find-target-disk.txt || goto failed
-initrd ${{boot-url}}/boot/winpe/show-disks.txt show-disks.txt || goto failed
-initrd ${{boot-url}}/boot/winpe/partition-windows.txt partition-windows.txt || goto failed
-boot || goto failed
-
+{winpe_loader}
 :no_target
 :failed
 imgfetch http://${{next-server}}:{enroll_port}/boot/failed/${{client-mac}} || echo Could not report boot failure
 echo WinPE provisioning boot failed.
 shell
 "##,
+            winpe_loader = WINPE_LOADER,
             enroll_port = ENROLL_PORT,
         );
     }
@@ -459,16 +463,7 @@ goto failed
 set keep-san 1
 set ${{boot-nic}}/gateway 0.0.0.0
 sanhook ${{root-path}} || goto failed
-kernel ${{boot-url}}/boot/winpe/wimboot || goto failed
-initrd ${{boot-url}}/boot/winpe/BCD BCD || goto failed
-initrd ${{boot-url}}/boot/winpe/boot.sdi boot.sdi || goto failed
-initrd ${{boot-url}}/boot/winpe/boot.wim boot.wim || goto failed
-initrd ${{boot-url}}/boot/winpe/install.bat install.bat || goto failed
-initrd ${{boot-url}}/boot/winpe/find-target-disk.txt find-target-disk.txt || goto failed
-initrd ${{boot-url}}/boot/winpe/show-disks.txt show-disks.txt || goto failed
-initrd ${{boot-url}}/boot/winpe/partition-windows.txt partition-windows.txt || goto failed
-boot || goto failed
-
+{winpe_loader}
 :boot_debian
 set ${{boot-nic}}/gateway 0.0.0.0
 sanhook ${{root-path}} || goto failed
@@ -490,6 +485,7 @@ kernel ${{boot-url}}/anduinos/vmlinuz ip=dhcp iscsi_initiator=${{initiator-iqn}}
 initrd ${{boot-url}}/anduinos/initrd.img
 boot || goto failed
 "##,
+        winpe_loader = WINPE_LOADER,
         enroll_port = ENROLL_PORT,
         nvme_flag = NVMEOF_CAPABILITY_FLAG,
         nvme_firmware = NVMEOF_FIRMWARE,
@@ -519,22 +515,14 @@ echo iSCSI SAN attachment: DISABLED
 echo Loading Windows PE...
 echo ================================================
 
-kernel ${{boot-url}}/boot/winpe/wimboot || goto failed
-initrd ${{boot-url}}/boot/winpe/BCD BCD || goto failed
-initrd ${{boot-url}}/boot/winpe/boot.sdi boot.sdi || goto failed
-initrd ${{boot-url}}/boot/winpe/boot.wim boot.wim || goto failed
-initrd ${{boot-url}}/boot/winpe/install.bat install.bat || goto failed
-initrd ${{boot-url}}/boot/winpe/find-target-disk.txt find-target-disk.txt || goto failed
-initrd ${{boot-url}}/boot/winpe/show-disks.txt show-disks.txt || goto failed
-initrd ${{boot-url}}/boot/winpe/partition-windows.txt partition-windows.txt || goto failed
-boot || goto failed
-
+{winpe_loader}
 :failed
 echo ================================================
 echo WinPE boot failed.
 echo ================================================
 shell
 "##,
+        winpe_loader = WINPE_LOADER,
     )
 }
 
@@ -551,6 +539,37 @@ pub fn is_managed_script_path(root: &Path, relative_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_winpe_boot_path_loads_the_complete_winpe_file_set() {
+        let installer = render_client_script_for_boot(
+            "PC001",
+            "iqn.2026-01.test:pc001",
+            80,
+            false,
+            None,
+            false,
+        );
+        let menu =
+            render_client_script_for_boot("PC001", "iqn.2026-01.test:pc001", 80, true, None, false);
+        let diagnostic = render_autoexec_ipxe(80);
+
+        for (path, script) in [
+            ("installer", &installer),
+            ("menu", &menu),
+            ("diagnostic", &diagnostic),
+        ] {
+            assert!(
+                script.contains(WINPE_LOADER),
+                "{path} boot is missing the shared WinPE loader"
+            );
+            assert_eq!(
+                script.matches("/boot/winpe/").count(),
+                WINPE_LOADER.matches("/boot/winpe/").count(),
+                "{path} boot fetches WinPE files outside the shared loader"
+            );
+        }
+    }
 
     #[test]
     fn super_installer_boot_attaches_working_disk_before_verified_iso_for_each_media_and_firmware()
