@@ -1,3 +1,4 @@
+use crate::api::error::internal_status;
 use crate::application::image_service::ImageService;
 use crate::core::image::{Image, ImageKind};
 use crate::persistence::repositories::image::ImageRepository;
@@ -242,10 +243,9 @@ pub async fn update_image(
     Path(id): Path<String>,
     Json(request): Json<crate::core::image::UpdateImageRequest>,
 ) -> Result<Json<Image>, StatusCode> {
-    if image_reserved(&state, &id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    {
+    if image_reserved(&state, &id).await.map_err(internal_status(
+        "failed to check whether an installation reserves the image",
+    ))? {
         return Err(StatusCode::CONFLICT);
     }
     let service = image_service(&state);
@@ -271,10 +271,9 @@ pub async fn rename_image(
     Path(id): Path<String>,
     Json(request): Json<RenameImageRequest>,
 ) -> Result<Json<Image>, StatusCode> {
-    if image_reserved(&state, &id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    {
+    if image_reserved(&state, &id).await.map_err(internal_status(
+        "failed to check whether an installation reserves the image",
+    ))? {
         return Err(StatusCode::CONFLICT);
     }
     let service = image_service(&state);
