@@ -38,34 +38,45 @@ type ImageRow = (
     String,         // updated_at
 );
 
+/// Column list matching [`ImageRow`], shared by every image lookup.
+macro_rules! image_columns {
+    () => {
+        "id, name, kind, os_type, size_gb, path, format, status, description, \
+         parent_id, source_snapshot, checksum, is_default, created_at, updated_at"
+    };
+}
+
+type DriverRevisionRow = (
+    String,         // id
+    String,         // source_image_id
+    String,         // source_snapshot
+    Option<String>, // revision_image_id
+    String,         // driver_package_ids (JSON)
+    String,         // driver_set_hash
+    String,         // status
+    String,         // created_at
+    String,         // updated_at
+);
+
+/// Column list matching [`DriverRevisionRow`].
+macro_rules! revision_columns {
+    () => {
+        "id, source_image_id, source_snapshot, revision_image_id, driver_package_ids, \
+         driver_set_hash, status, created_at, updated_at"
+    };
+}
+
 impl ImageRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
 
     pub async fn list(&self) -> Result<Vec<Image>> {
-        let rows = sqlx::query_as::<_, ImageRow>(
-            r#"
-            SELECT
-                id,
-                name,
-                kind,
-                os_type,
-                size_gb,
-                path,
-                format,
-                status,
-                description,
-                parent_id,
-                source_snapshot,
-                checksum,
-                is_default,
-                created_at,
-                updated_at
-            FROM images
-            ORDER BY name
-            "#,
-        )
+        let rows = sqlx::query_as::<_, ImageRow>(concat!(
+            "SELECT ",
+            image_columns!(),
+            " FROM images ORDER BY name"
+        ))
         .fetch_all(&self.pool)
         .await?;
 
@@ -73,48 +84,11 @@ impl ImageRepository {
     }
 
     pub async fn get(&self, id_or_name: &str) -> Result<Option<Image>> {
-        let row = sqlx::query_as::<
-            _,
-            (
-                String,         // id
-                String,         // name
-                String,         // kind
-                String,         // os_type
-                i64,            // size_gb
-                String,         // path
-                String,         // format
-                String,         // status
-                Option<String>, // description
-                Option<String>, // parent_id
-                Option<String>, // source_snapshot
-                Option<String>, // checksum
-                i64,            // is_default
-                String,         // created_at
-                String,         // updated_at
-            ),
-        >(
-            r#"
-            SELECT
-                id,
-                name,
-                kind,
-                os_type,
-                size_gb,
-                path,
-                format,
-                status,
-                description,
-                parent_id,
-                source_snapshot,
-                checksum,
-                is_default,
-                created_at,
-                updated_at
-            FROM images
-            WHERE id = ? OR name = ?
-            LIMIT 1
-            "#,
-        )
+        let row = sqlx::query_as::<_, ImageRow>(concat!(
+            "SELECT ",
+            image_columns!(),
+            " FROM images WHERE id = ? OR name = ? LIMIT 1"
+        ))
         .bind(id_or_name)
         .bind(id_or_name)
         .fetch_optional(&self.pool)
@@ -654,14 +628,17 @@ impl ImageRepository {
         source_image_id: &str,
     ) -> Result<Vec<ImageDriverRevision>> {
         use anyhow::Context;
-        let rows = sqlx::query_as::<_, (String, String, String, Option<String>, String, String, String, String, String)>(
-            r#"SELECT id, source_image_id, source_snapshot, revision_image_id, driver_package_ids, driver_set_hash, status, created_at, updated_at
-            FROM windows_image_driver_revisions WHERE source_image_id = ? ORDER BY created_at"#,
-        )
+        let rows = sqlx::query_as::<_, DriverRevisionRow>(concat!(
+            "SELECT ",
+            revision_columns!(),
+            " FROM windows_image_driver_revisions WHERE source_image_id = ? ORDER BY created_at"
+        ))
         .bind(source_image_id)
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("failed to list driver revisions for image '{source_image_id}'"))?;
+        .with_context(|| {
+            format!("failed to list driver revisions for image '{source_image_id}'")
+        })?;
         rows.into_iter().map(Self::map_revision_row).collect()
     }
 
@@ -673,10 +650,11 @@ impl ImageRepository {
     ) -> Result<Option<ImageDriverRevision>> {
         use anyhow::Context;
         // Failed attempts never block a retry; only the live record matches.
-        let row = sqlx::query_as::<_, (String, String, String, Option<String>, String, String, String, String, String)>(
-            r#"SELECT id, source_image_id, source_snapshot, revision_image_id, driver_package_ids, driver_set_hash, status, created_at, updated_at
-            FROM windows_image_driver_revisions WHERE source_image_id = ? AND source_snapshot = ? AND driver_set_hash = ? AND status != 'failed' LIMIT 1"#,
-        )
+        let row = sqlx::query_as::<_, DriverRevisionRow>(concat!(
+            "SELECT ",
+            revision_columns!(),
+            " FROM windows_image_driver_revisions WHERE source_image_id = ? AND source_snapshot = ? AND driver_set_hash = ? AND status != 'failed' LIMIT 1"
+        ))
         .bind(source_image_id)
         .bind(source_snapshot)
         .bind(driver_set_hash)
@@ -693,10 +671,11 @@ impl ImageRepository {
         next: DriverRevisionStatus,
         revision_image_id: Option<&str>,
     ) -> Result<ImageDriverRevision> {
-        let row = sqlx::query_as::<_, (String, String, String, Option<String>, String, String, String, String, String)>(
-            r#"SELECT id, source_image_id, source_snapshot, revision_image_id, driver_package_ids, driver_set_hash, status, created_at, updated_at
-            FROM windows_image_driver_revisions WHERE id = ?"#,
-        )
+        let row = sqlx::query_as::<_, DriverRevisionRow>(concat!(
+            "SELECT ",
+            revision_columns!(),
+            " FROM windows_image_driver_revisions WHERE id = ?"
+        ))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
@@ -709,36 +688,47 @@ impl ImageRepository {
                 next
             );
         }
+        let previous = revision.status;
         revision.status = next;
         if let Some(image_id) = revision_image_id {
             revision.revision_image_id = Some(image_id.to_string());
         }
         revision.updated_at = Utc::now();
-        sqlx::query(
-            r#"UPDATE windows_image_driver_revisions SET status = ?, revision_image_id = ?, updated_at = ? WHERE id = ?"#,
+        self.store_revision_transition(&revision, previous).await?;
+        Ok(revision)
+    }
+
+    /// Write `revision`'s new status only if the stored status is still
+    /// `previous`, so a concurrent transition (for example startup recovery
+    /// failing the build) is never overwritten by a stale read.
+    async fn store_revision_transition(
+        &self,
+        revision: &ImageDriverRevision,
+        previous: DriverRevisionStatus,
+    ) -> Result<()> {
+        let updated = sqlx::query(
+            "UPDATE windows_image_driver_revisions SET status = ?, revision_image_id = ?, updated_at = ? WHERE id = ? AND status = ?",
         )
         .bind(revision.status.to_string())
         .bind(&revision.revision_image_id)
         .bind(revision.updated_at.to_rfc3339())
         .bind(&revision.id)
+        .bind(previous.to_string())
         .execute(&self.pool)
-        .await?;
-        Ok(revision)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            anyhow::bail!(
+                "driver revision '{}' changed from '{}' before it could move to '{}'",
+                revision.id,
+                previous,
+                revision.status
+            );
+        }
+        Ok(())
     }
 
-    fn map_revision_row(
-        row: (
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-            String,
-            String,
-        ),
-    ) -> Result<ImageDriverRevision> {
+    fn map_revision_row(row: DriverRevisionRow) -> Result<ImageDriverRevision> {
         let (
             id,
             source_image_id,
@@ -1104,5 +1094,42 @@ mod delete_missing_storage_tests {
         transaction.commit().await.unwrap();
         assert!(repo.get("img").await.unwrap().is_none());
         assert!(repo.list_driver_revisions("img").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stale_transition_never_overwrites_a_concurrent_status_change() {
+        let pool = pool().await;
+        let repo = ImageRepository::new(pool.clone());
+        insert_image(&repo, "base", "pool/base").await;
+        sqlx::query("INSERT INTO windows_image_driver_revisions
+            (id, source_image_id, source_snapshot, driver_set_hash, status, created_at, updated_at)
+            VALUES ('rev','base','snap','hash','preparing','2026-10-12T00:00:00Z','2026-10-12T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut stale = repo.list_driver_revisions("base").await.unwrap().remove(0);
+        assert_eq!(stale.status, DriverRevisionStatus::Preparing);
+
+        // Startup recovery fails the build after the caller read it.
+        sqlx::query("UPDATE windows_image_driver_revisions SET status = 'failed'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        stale.status = DriverRevisionStatus::AwaitingTest;
+        stale.revision_image_id = Some("published".into());
+
+        let error = repo
+            .store_revision_transition(&stale, DriverRevisionStatus::Preparing)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("changed from 'preparing'"));
+        let stored = repo.list_driver_revisions("base").await.unwrap().remove(0);
+        assert_eq!(stored.status, DriverRevisionStatus::Failed);
+        assert_eq!(stored.revision_image_id, None);
+        assert!(repo
+            .transition_driver_revision("rev", DriverRevisionStatus::AwaitingTest, None)
+            .await
+            .is_err());
     }
 }
