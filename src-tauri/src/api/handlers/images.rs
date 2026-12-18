@@ -11,6 +11,9 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use crate::types::image::Snapshot;
 
 type ImageApiError = (
     StatusCode,
@@ -37,22 +40,6 @@ fn image_service(state: &AppState) -> ImageService {
     state.application.images.clone()
 }
 
-fn images_to_snapshots(images: &[Image], parent_id: &str) -> Vec<crate::types::image::Snapshot> {
-    images
-        .iter()
-        .filter(|img| {
-            img.kind == crate::core::image::ImageKind::Snapshot
-                && img.parent_id.as_deref() == Some(parent_id)
-        })
-        .map(|snap| crate::types::image::Snapshot {
-            name: snap.name.clone(),
-            created: snap.created_at.to_rfc3339(),
-            used: format!("{}GB", snap.size_gb),
-            size: Some(format!("{}GB", snap.size_gb)),
-        })
-        .collect()
-}
-
 pub async fn list_images(State(state): State<AppState>) -> Result<Json<Vec<Image>>, StatusCode> {
     let service = image_service(&state);
 
@@ -68,7 +55,7 @@ pub struct MasterWithSnapshots {
     #[serde(flatten)]
     pub image: Image,
 
-    pub snapshots: Vec<crate::types::image::Snapshot>,
+    pub snapshots: Vec<Snapshot>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clone_origin: Option<String>,
@@ -78,6 +65,51 @@ pub struct MasterWithSnapshots {
 pub struct MasterListQuery {
     #[serde(default)]
     include_dependencies: bool,
+}
+
+/// Group snapshots in list order before attaching them to visible catalog rows.
+fn build_master_catalog(
+    images: Vec<Image>,
+    include_dependencies: bool,
+    mut origins: HashMap<String, String>,
+) -> Vec<MasterWithSnapshots> {
+    let mut snapshots: HashMap<String, Vec<Snapshot>> = HashMap::new();
+    let mut visible = Vec::new();
+    for image in images {
+        match image {
+            Image {
+                kind: ImageKind::Snapshot,
+                parent_id: Some(parent_id),
+                name,
+                created_at,
+                size_gb,
+                ..
+            } => {
+                let size = format!("{size_gb}GB");
+                snapshots.entry(parent_id).or_default().push(Snapshot {
+                    name,
+                    created: created_at.to_rfc3339(),
+                    used: size.clone(),
+                    size: Some(size),
+                });
+            }
+            image
+                if image.parent_id.is_none()
+                    || (include_dependencies && image.kind == ImageKind::Clone) =>
+            {
+                visible.push(image);
+            }
+            _ => {}
+        }
+    }
+    visible
+        .into_iter()
+        .map(|image| MasterWithSnapshots {
+            snapshots: snapshots.remove(&image.id).unwrap_or_default(),
+            clone_origin: origins.remove(&image.name),
+            image,
+        })
+        .collect()
 }
 
 pub async fn list_masters(
@@ -94,7 +126,7 @@ pub async fn list_masters(
 
     log::info!("list_masters: Found {} total images", images.len());
 
-    let mut origins = if query.include_dependencies && !images.is_empty() {
+    let origins = if query.include_dependencies && !images.is_empty() {
         service.clone_origins().await.map_err(|error| {
             log::error!("Failed to list image origins: {}", error);
             StatusCode::INTERNAL_SERVER_ERROR
@@ -103,30 +135,11 @@ pub async fn list_masters(
         Default::default()
     };
 
-    let mut masters_with_snapshots = Vec::new();
-
-    for image in &images {
-        if image.parent_id.is_none()
-            || (query.include_dependencies && image.kind == ImageKind::Clone)
-        {
-            let snapshots = images_to_snapshots(&images, &image.id);
-
-            log::info!(
-                "Master '{}' (id={}) has {} snapshots",
-                image.name,
-                image.id,
-                snapshots.len()
-            );
-
-            masters_with_snapshots.push(MasterWithSnapshots {
-                image: image.clone(),
-                snapshots,
-                clone_origin: origins.remove(&image.name),
-            });
-        }
-    }
-
-    Ok(Json(masters_with_snapshots))
+    Ok(Json(build_master_catalog(
+        images,
+        query.include_dependencies,
+        origins,
+    )))
 }
 
 /// Driver readiness summary for one source image, plus candidate/failed
@@ -697,4 +710,85 @@ pub struct RollbackSnapshotRequest {
     pub prune_newer_snapshots: bool,
     #[serde(default)]
     pub expected_newer_snapshots: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_master_catalog, Image, ImageKind};
+    use crate::core::image::{ImageFormat, OsType};
+    use std::collections::HashMap;
+
+    fn image(id: &str, name: &str, kind: ImageKind, parent: Option<&str>) -> Image {
+        let created_at = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        Image {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            os_type: OsType::Windows,
+            size_gb: 50,
+            path: format!("/dev/zvol/{name}").into(),
+            format: ImageFormat::Raw,
+            status: "ready".into(),
+            description: None,
+            parent_id: parent.map(str::to_owned),
+            source_snapshot: None,
+            checksum: None,
+            is_default: false,
+            created_at,
+            updated_at: created_at,
+        }
+    }
+
+    #[test]
+    fn master_catalog_groups_snapshots_without_exposing_dependencies_by_default() {
+        let images = vec![
+            image("stable", "stable", ImageKind::Snapshot, Some("base")),
+            image("clone", "tank/test", ImageKind::Clone, Some("base")),
+            image("clone-snap", "verified", ImageKind::Snapshot, Some("clone")),
+            image("base", "tank/base", ImageKind::Master, None),
+            image("latest", "latest", ImageKind::Snapshot, Some("base")),
+            image("other", "tank/other", ImageKind::Master, None),
+        ];
+        let masters = build_master_catalog(images.clone(), false, HashMap::new());
+        assert_eq!(
+            masters
+                .iter()
+                .map(|row| row.image.id.as_str())
+                .collect::<Vec<_>>(),
+            ["base", "other"]
+        );
+        assert_eq!(
+            masters[0]
+                .snapshots
+                .iter()
+                .map(|snapshot| snapshot.name.as_str())
+                .collect::<Vec<_>>(),
+            ["stable", "latest"]
+        );
+        assert!(masters[1].snapshots.is_empty());
+        let json = serde_json::to_value(&masters[0]).unwrap();
+        assert_eq!(
+            json["snapshots"][0],
+            serde_json::json!({
+                "name": "stable", "created": "1970-01-01T00:00:00+00:00", "used": "50GB", "size": "50GB",
+            })
+        );
+        assert!(json.get("clone_origin").is_none());
+
+        let catalog = build_master_catalog(
+            images,
+            true,
+            HashMap::from([("tank/test".into(), "tank/base@stable".into())]),
+        );
+        assert_eq!(
+            catalog
+                .iter()
+                .map(|row| row.image.id.as_str())
+                .collect::<Vec<_>>(),
+            ["clone", "base", "other"]
+        );
+        assert_eq!(catalog[0].clone_origin.as_deref(), Some("tank/base@stable"));
+        assert_eq!(catalog[0].snapshots.len(), 1);
+        assert_eq!(catalog[0].snapshots[0].name, "verified");
+    }
 }
