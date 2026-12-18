@@ -36,9 +36,9 @@ pub use nvmeof::*;
 pub use windows_boot_arming::{
     boot_arm_config_for_client, boot_arm_config_for_nics, boot_arm_policy_digest,
     build_plan as build_windows_boot_arm_plan, critical_device_for_boot_nic, hive_is_dirty,
-    BootNicCriticalDevice, BootNicDriverFlags, ExistingCriticalDevice, RegistryArmChange,
-    RegistryArmValue, WindowsBootArmConfig, WindowsBootArmPlan, WindowsBootArmResult,
-    WindowsBootArmer, WindowsBootInventory, NETWORK_ADAPTER_CLASS_GUID,
+    BootNicCriticalDevice, BootNicDriverFlags, BootNicIdentitySource, ExistingCriticalDevice,
+    RegistryArmChange, RegistryArmValue, WindowsBootArmConfig, WindowsBootArmPlan,
+    WindowsBootArmResult, WindowsBootArmer, WindowsBootInventory, NETWORK_ADAPTER_CLASS_GUID,
 };
 pub use windows_driver_injection::{
     WindowsDriverInjectionRequest, WindowsDriverInjectionResult, WindowsDriverInjector,

@@ -12,8 +12,9 @@ use crate::{
     core::image::{DriverRevisionStatus, ImageKind, OsType},
     infrastructure::pxe::{
         boot_arm_config_for_client, boot_arm_policy_digest, select_managed_image_driver_ids,
-        NetworkDriverInjectionPlugin, NetworkDriverPackage, RemoteWindowsCapabilitiesRequest,
-        StagedDriverPackage, WindowsBootArmConfig, WindowsDriverInstallStrategy,
+        BootNicIdentitySource, NetworkDriverInjectionPlugin, NetworkDriverPackage,
+        RemoteWindowsCapabilitiesRequest, StagedDriverPackage, WindowsBootArmConfig,
+        WindowsDriverInstallStrategy,
     },
     persistence::{
         repositories::{
@@ -143,18 +144,17 @@ fn assignment_preparation_scope(
     )
     .map_err(anyhow::Error::msg)?;
     let boot_nic_groups = vec![inventory.boot_nic_ids.clone()];
-    let mut boot_arm = boot_arm_config_for_client(
+    let identity_source = match strategy {
+        WindowsDriverInstallStrategy::OfflineDism => BootNicIdentitySource::OfflineHive,
+        WindowsDriverInstallStrategy::NexbootBootTime => BootNicIdentitySource::LiveWinPe,
+    };
+    let boot_arm = boot_arm_config_for_client(
         packages,
         &package_ids,
         &boot_nic_groups,
         &inventory.boot_nic_instance_ids,
+        identity_source,
     )?;
-    // `offline_dism` has no live adapter to copy the identity from, so the
-    // worker must stage the client's own device instance into the offline
-    // hive and fail when it cannot. The WinPE adaptation strategy writes the
-    // identity from the running adapter instead.
-    boot_arm.require_boot_nic_identity =
-        matches!(strategy, WindowsDriverInstallStrategy::OfflineDism);
     Ok(ClientPreparationScope {
         boot_nic_ids: inventory.boot_nic_ids.clone(),
         boot_nic_groups,

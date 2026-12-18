@@ -1447,6 +1447,10 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
         manifest["boot_arm"]["expected_boot_nic_instances"],
         json!([instance])
     );
+    // WinPE captures live PCI identity, but still needs a boot-critical
+    // driver binding in the resulting image.
+    assert_eq!(manifest["boot_arm"]["require_boot_nic_identity"], false);
+    assert_eq!(manifest["boot_arm"]["require_boot_nic_binding"], true);
     assert_eq!(manifest["driver_packages"], json!([package_id]));
     assert_eq!(manifest["reporter"]["installation_verification"], true);
     assert!(manifest["reporter"].get("client_id").is_none());

@@ -175,32 +175,43 @@ pub fn boot_service_profiles_for_architecture(
     boot_service_profiles_impl(path, Some(architecture), hardware_id_groups)
 }
 
-/// Read associated services only from network INF models that match the observed NIC.
+/// Inspect a published network INF once for all requested NIC groups. Results
+/// follow input order; an unmatched or ambiguous group contributes no service
+/// from this INF but does not invalidate its matches for other groups.
 pub(crate) fn installed_boot_nic_services(
     path: &Path,
     architecture: &str,
     hardware_id_groups: &[Vec<String>],
-) -> Result<Vec<String>> {
+) -> Result<Vec<Vec<String>>> {
     let text = decode_inf_bytes(&fs::read(path)?);
-    if !parse_inf(&text).is_network_class {
-        return Ok(Vec::new());
-    }
     let sections = parse_sections(&text);
     let strings = collect_strings(&sections);
-    let installs = matching_model_installs(&sections, &strings, architecture, hardware_id_groups)?;
+    let (class, guid) = network_class_fields(&sections, &strings);
+    if !is_network_class(class.as_deref(), guid.as_deref()) {
+        return Ok(vec![Vec::new(); hardware_id_groups.len()]);
+    }
+    let models = nic_models_for_architecture(&sections, &strings, architecture)?;
     let services = service_sections_for_architecture(&sections, architecture)?;
-    associated_services(
-        services
-            .into_iter()
-            .filter(|section| service_matches_install(section, &installs)),
-        &strings,
-    )
+    Ok(hardware_id_groups
+        .iter()
+        .map(|group| {
+            let installs = matching_group_installs(&models, group);
+            associated_services(
+                services
+                    .iter()
+                    .copied()
+                    .filter(|section| service_matches_install(section, &installs)),
+                &strings,
+            )
+            .unwrap_or_default()
+        })
+        .collect())
 }
 
-fn service_matches_install(section: &InfSection, installs: &BTreeSet<String>) -> bool {
+fn service_matches_install<T: AsRef<str>>(section: &InfSection, installs: &BTreeSet<T>) -> bool {
     let name = section.name.to_ascii_lowercase();
     installs.iter().any(|install| {
-        name.strip_prefix(install.as_str())
+        name.strip_prefix(install.as_ref())
             .is_some_and(|tail| tail == ".services" || tail.starts_with(".nt"))
     })
 }
@@ -234,12 +245,16 @@ pub(crate) fn model_rank(primary: bool, id: &str) -> (bool, bool, bool, usize) {
     )
 }
 
-fn matching_model_installs(
+struct InfNicModel {
+    install: String,
+    ids: Vec<String>,
+}
+
+fn nic_models_for_architecture(
     sections: &BTreeMap<String, InfSection>,
     strings: &BTreeMap<String, String>,
     architecture: &str,
-    hardware_id_groups: &[Vec<String>],
-) -> Result<BTreeSet<String>> {
+) -> Result<Vec<InfNicModel>> {
     let target = architecture_token(architecture)?;
     let mut models = Vec::new();
     for model in discover_model_sections(sections, strings) {
@@ -258,46 +273,46 @@ fn matching_model_installs(
                 .into_iter()
                 .map(|field| expand_tokens(&field, strings));
             if let Some(install) = fields.next() {
-                models.push((
-                    install.to_ascii_lowercase(),
-                    fields
+                models.push(InfNicModel {
+                    install: install.to_ascii_lowercase(),
+                    ids: fields
                         .map(|id| normalize_device_id(&id))
                         .collect::<Vec<_>>(),
-                ));
+                });
             }
         }
     }
-    let mut matched_installs = BTreeSet::new();
-    for group in hardware_id_groups {
-        let ids: Vec<_> = group.iter().map(|id| normalize_device_id(id)).collect();
-        let mut best = None;
-        let mut matches = BTreeSet::new();
-        for (install, model_ids) in &models {
-            for (index, model_id) in model_ids.iter().enumerate() {
-                if !looks_like_device_id(model_id)
-                    || !ids.iter().any(|id| {
-                        id == model_id
-                            || pci_matches(model_id, id)
-                            || id
-                                .strip_prefix(model_id)
-                                .is_some_and(|tail| tail.starts_with('&'))
-                    })
-                {
-                    continue;
-                }
-                let rank = model_rank(index == 0, model_id);
-                if Some(rank) > best {
-                    matches.clear();
-                    best = Some(rank);
-                }
-                if best == Some(rank) {
-                    matches.insert(install.as_str());
-                }
+    Ok(models)
+}
+
+fn matching_group_installs<'a>(models: &'a [InfNicModel], group: &[String]) -> BTreeSet<&'a str> {
+    let ids: Vec<_> = group.iter().map(|id| normalize_device_id(id)).collect();
+    let mut best = None;
+    let mut matches = BTreeSet::new();
+    for model in models {
+        for (index, model_id) in model.ids.iter().enumerate() {
+            if !looks_like_device_id(model_id)
+                || !ids.iter().any(|id| {
+                    id == model_id
+                        || pci_matches(model_id, id)
+                        || id
+                            .strip_prefix(model_id)
+                            .is_some_and(|tail| tail.starts_with('&'))
+                })
+            {
+                continue;
+            }
+            let rank = model_rank(index == 0, model_id);
+            if Some(rank) > best {
+                matches.clear();
+                best = Some(rank);
+            }
+            if best == Some(rank) {
+                matches.insert(model.install.as_str());
             }
         }
-        matched_installs.extend(matches.into_iter().map(str::to_owned));
     }
-    Ok(matched_installs)
+    matches
 }
 
 fn boot_service_profiles_impl(
@@ -317,8 +332,11 @@ fn boot_service_profiles_impl(
             .collect(),
     };
     if let Some(architecture) = architecture.filter(|_| !hardware_id_groups.is_empty()) {
-        let matched_installs =
-            matching_model_installs(&sections, &strings, architecture, hardware_id_groups)?;
+        let models = nic_models_for_architecture(&sections, &strings, architecture)?;
+        let matched_installs: BTreeSet<_> = hardware_id_groups
+            .iter()
+            .flat_map(|group| matching_group_installs(&models, group))
+            .collect();
         if !matched_installs.is_empty() {
             service_sections.retain(|section| service_matches_install(section, &matched_installs));
             anyhow::ensure!(
@@ -654,14 +672,30 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     String::from_utf16_lossy(&words)
 }
 
+fn network_class_fields(
+    sections: &BTreeMap<String, InfSection>,
+    strings: &BTreeMap<String, String>,
+) -> (Option<String>, Option<String>) {
+    (
+        section_value(sections, "version", "class").map(|value| expand_tokens(&value, strings)),
+        section_value(sections, "version", "classguid").map(|value| expand_tokens(&value, strings)),
+    )
+}
+
+fn is_network_class(class: Option<&str>, guid: Option<&str>) -> bool {
+    class.is_some_and(|value| value.eq_ignore_ascii_case("Net"))
+        || guid.is_some_and(|value| {
+            value
+                .trim_matches(['{', '}'])
+                .eq_ignore_ascii_case(NETWORK_CLASS_GUID)
+        })
+}
+
 pub fn parse_inf(content: &str) -> WindowsInfMetadata {
     let sections = parse_sections(content);
     let strings = collect_strings(&sections);
 
-    let class =
-        section_value(&sections, "version", "class").map(|value| expand_tokens(&value, &strings));
-    let class_guid = section_value(&sections, "version", "classguid")
-        .map(|value| expand_tokens(&value, &strings));
+    let (class, class_guid) = network_class_fields(&sections, &strings);
     let provider = section_value(&sections, "version", "provider")
         .map(|value| expand_tokens(&value, &strings));
     let version = section_value(&sections, "version", "driverver")
@@ -781,14 +815,7 @@ pub fn parse_inf(content: &str) -> WindowsInfMetadata {
         detect_architectures(&section.name, &mut architectures);
     }
 
-    let is_network_class = class
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("Net"))
-        || class_guid.as_deref().is_some_and(|value| {
-            value
-                .trim_matches(|ch| ch == '{' || ch == '}')
-                .eq_ignore_ascii_case(NETWORK_CLASS_GUID)
-        });
+    let is_network_class = is_network_class(class.as_deref(), class_guid.as_deref());
 
     WindowsInfMetadata {
         path: String::new(),

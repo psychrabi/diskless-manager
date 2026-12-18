@@ -205,6 +205,12 @@ fn validate_volume_request(request: &WindowsImagePreparationRequest) -> Result<(
     super::windows_volume_safety::ensure_not_hibernated(&request.image_path)
 }
 
+struct OfflineWindowsImage<'a> {
+    root: &'a Path,
+    hive: &'a Path,
+    architecture: &'a str,
+}
+
 impl WindowsImagePreparer {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -297,27 +303,16 @@ impl WindowsImagePreparer {
             )?;
 
             let system_hive = find_system_hive(&mount_path)?;
-            let profiles = missing_service_profiles(MissingServiceProfileRequest {
-                armer: &self.boot_armer,
-                hive: &system_hive,
-                root: &mount_path,
-                drivers: &resolved_driver_root,
-                recursive: request.recursive,
-                selected: &selected_services,
-                architecture,
-                boot_nic_groups: request.boot_arm.expected_nic_groups(),
-                allow_dirty_hive: request.boot_arm.allow_dirty_hive,
-            })?;
-            let boot_arm = self
-                .boot_armer
-                .arm_with_profiles(
-                    &system_hive,
-                    &request.boot_arm,
-                    request.commit,
-                    &selected_services,
-                    &profiles,
-                )
-                .context("failed to prepare Windows SYSTEM hive for network boot")?;
+            let boot_arm = self.arm_prepared_image(
+                OfflineWindowsImage {
+                    root: &mount_path,
+                    hive: &system_hive,
+                    architecture,
+                },
+                &request,
+                Some(&resolved_driver_root),
+                &selected_services,
+            )?;
 
             Ok((drivers_added, system_hive, boot_arm))
         })();
@@ -409,14 +404,14 @@ impl WindowsImagePreparer {
         } else {
             None
         };
-        let (selected, drivers_added, profiles) = if let Some(bindings) = existing {
+        let (selected, drivers_added, staged_driver_root) = if let Some(bindings) = existing {
             let selected = bindings
                 .iter()
                 .map(|binding| binding.service.clone())
                 .collect();
             request.boot_arm.critical_device_boot_nic = None;
             request.boot_arm.critical_device_boot_nics = bindings;
-            (selected, 0, Vec::new())
+            (selected, 0, None)
         } else {
             let selected = if has_driver_root {
                 selected_driver_services(&resolved_driver_root, request.recursive, architecture)?
@@ -433,25 +428,17 @@ impl WindowsImagePreparer {
                     request.recursive,
                 )?
             };
-            let profiles = missing_service_profiles(MissingServiceProfileRequest {
-                armer: &self.boot_armer,
-                hive: &system_hive,
-                root: &request.image_path,
-                drivers: &resolved_driver_root,
-                recursive: request.recursive,
-                selected: &selected,
-                architecture,
-                boot_nic_groups: request.boot_arm.expected_nic_groups(),
-                allow_dirty_hive: request.boot_arm.allow_dirty_hive,
-            })?;
-            (selected, added, profiles)
+            (selected, added, Some(resolved_driver_root.as_path()))
         };
-        let boot_arm = self.boot_armer.arm_with_profiles(
-            &system_hive,
-            &request.boot_arm,
-            request.commit,
+        let boot_arm = self.arm_prepared_image(
+            OfflineWindowsImage {
+                root: &request.image_path,
+                hive: &system_hive,
+                architecture,
+            },
+            &request,
+            staged_driver_root,
             &selected,
-            &profiles,
         )?;
         // Identity and network personalization runs after boot arming so a
         // failure leaves the boot contract in place, and before the reporter is
@@ -493,6 +480,40 @@ impl WindowsImagePreparer {
         })
     }
 
+    /// Arm the offline SYSTEM hive. Only injected packages need service
+    /// profiles; reused in-box drivers already have registry service entries.
+    fn arm_prepared_image(
+        &self,
+        image: OfflineWindowsImage<'_>,
+        request: &WindowsImagePreparationRequest,
+        staged_driver_root: Option<&Path>,
+        selected: &[String],
+    ) -> Result<WindowsBootArmResult> {
+        let profiles = match staged_driver_root {
+            Some(drivers) => missing_service_profiles(MissingServiceProfileRequest {
+                armer: &self.boot_armer,
+                hive: image.hive,
+                root: image.root,
+                drivers,
+                recursive: request.recursive,
+                selected,
+                architecture: image.architecture,
+                boot_nic_groups: request.boot_arm.expected_nic_groups(),
+                allow_dirty_hive: request.boot_arm.allow_dirty_hive,
+            })?,
+            None => Vec::new(),
+        };
+        self.boot_armer
+            .arm_with_profiles(
+                image.hive,
+                &request.boot_arm,
+                request.commit,
+                selected,
+                &profiles,
+            )
+            .context("failed to prepare Windows SYSTEM hive for network boot")
+    }
+
     fn installed_boot_nics(
         &self,
         hive: &Path,
@@ -524,7 +545,7 @@ fn scan_installed_nics(
     architecture: &str,
     groups: &[Vec<String>],
 ) -> Result<Vec<(Vec<String>, BTreeSet<String>)>> {
-    let mut candidates: Vec<_> = groups
+    let ids_by_group: Vec<_> = groups
         .iter()
         .map(|group| {
             let mut ids: Vec<_> = group
@@ -541,10 +562,10 @@ fn scan_installed_nics(
             {
                 ids.retain(|id| id.to_ascii_uppercase().contains("&SUBSYS_"));
             }
-            (ids, BTreeSet::new())
+            ids
         })
         .collect();
-    if candidates.is_empty() || candidates.iter().any(|(ids, _)| ids.is_empty()) {
+    if ids_by_group.is_empty() || ids_by_group.iter().any(Vec::is_empty) {
         return Ok(Vec::new());
     }
     let entries = match fs::read_dir(windows.join("INF")) {
@@ -552,6 +573,7 @@ fn scan_installed_nics(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).context("failed to list the image's published drivers"),
     };
+    let mut services_by_group = vec![BTreeSet::new(); ids_by_group.len()];
     for (index, entry) in entries.enumerate() {
         // shortcut: fall back to catalog selection on unusually large INF stores, until indexed scanning is needed.
         if index == 8192 {
@@ -567,10 +589,8 @@ fn scan_installed_nics(
         {
             continue;
         }
-        for (ids, services) in &mut candidates {
-            if let Ok(found) =
-                installed_boot_nic_services(&entry.path(), architecture, std::slice::from_ref(ids))
-            {
+        if let Ok(found) = installed_boot_nic_services(&entry.path(), architecture, &ids_by_group) {
+            for (services, found) in services_by_group.iter_mut().zip(found) {
                 services.extend(
                     found
                         .into_iter()
@@ -579,7 +599,7 @@ fn scan_installed_nics(
             }
         }
     }
-    Ok(candidates)
+    Ok(ids_by_group.into_iter().zip(services_by_group).collect())
 }
 
 fn bind_installed_nics(
@@ -847,6 +867,91 @@ struct MissingServiceProfileRequest<'a> {
     allow_dirty_hive: bool,
 }
 
+/// Locate the exact INF that DISM staged, rather than trusting a binary
+/// supplied alongside the uploaded INF. An ambiguous digest is not reusable.
+struct StagedDriverStore {
+    packages: HashMap<[u8; 32], Vec<PathBuf>>,
+}
+
+impl StagedDriverStore {
+    fn scan(image_root: &Path) -> Result<Self> {
+        let store = image_root.join("Windows/System32/DriverStore/FileRepository");
+        let mut packages: HashMap<_, Vec<_>> = HashMap::new();
+        if store.is_dir() {
+            for entry in fs::read_dir(&store)? {
+                let folder = entry?.path();
+                if !folder.is_dir() {
+                    continue;
+                }
+                for file in fs::read_dir(&folder)? {
+                    let file = file?.path();
+                    if file
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("inf"))
+                    {
+                        packages
+                            .entry(inf_digest(&file)?)
+                            .or_default()
+                            .push(folder.clone());
+                    }
+                }
+            }
+        }
+        Ok(Self { packages })
+    }
+
+    fn package_for(&self, inf: &Path, service: &str) -> Result<&Path> {
+        let digest = inf_digest(inf)?;
+        match self.packages.get(&digest).map(Vec::as_slice) {
+            Some([package]) => Ok(package),
+            _ => bail!("DISM-staged package must be uniquely identifiable for {service}"),
+        }
+    }
+}
+
+fn inf_digest(path: &Path) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(fs::read(path)?).into())
+}
+
+/// Resolve the declared SYS file inside its staged package. DIRID 12 needs
+/// the driver in System32/drivers; DIRID 13 loads from the DriverStore itself.
+fn staged_service_binary(image_root: &Path, package: &Path, declaration: &str) -> Result<String> {
+    let (directory, filename) = declaration
+        .split_once('\\')
+        .context("unsupported service binary path")?;
+    if !["%12%", "%13%"].contains(&directory)
+        || filename.contains(['\\', '/', '%', ':'])
+        || filename == ".."
+        || filename.is_empty()
+    {
+        bail!("unsupported service binary {declaration}; install this NIC in the image first");
+    }
+    let binary = package.join(filename);
+    let canonical = fs::canonicalize(&binary)?;
+    if !canonical.starts_with(fs::canonicalize(package)?) || !binary.is_file() {
+        bail!("service binary escaped its staged package");
+    }
+    let relative = if directory == "%13%" {
+        binary
+            .strip_prefix(image_root)?
+            .to_string_lossy()
+            .replace('/', "\\")
+    } else {
+        let destination = image_root.join("Windows/System32/drivers").join(filename);
+        if destination.exists() && fs::read(&destination)? != fs::read(&binary)? {
+            bail!("refusing to replace a different existing boot driver binary");
+        }
+        if !destination.exists() {
+            fs::copy(&binary, &destination)?;
+        }
+        format!("Windows\\System32\\drivers\\{filename}")
+    };
+    let relative = relative
+        .strip_prefix("Windows\\")
+        .context("invalid staged driver path")?;
+    Ok(format!("\\SystemRoot\\{relative}"))
+}
+
 fn missing_service_profiles(
     request: MissingServiceProfileRequest<'_>,
 ) -> Result<Vec<InfBootService>> {
@@ -875,12 +980,11 @@ fn missing_service_profiles(
         })
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    let store = root.join("Windows/System32/DriverStore/FileRepository");
-    let mut profiles = std::collections::BTreeMap::new();
-    // INF digest -> DriverStore folders containing it, built lazily on the
-    // first matched profile. Rescanning and re-reading the whole store per
-    // profile is O(profiles x store size).
-    let mut store_index: Option<HashMap<[u8; 32], Vec<PathBuf>>> = None;
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut profiles = BTreeMap::new();
+    let mut store = None;
     for inf in collect_inf_files_with_recursion(drivers, recursive)? {
         let metadata = inspect_inf_file(&inf)?;
         if !metadata.is_network_class
@@ -891,88 +995,23 @@ fn missing_service_profiles(
         {
             continue;
         }
-        for mut profile in
+        let mut reflected =
             boot_service_profiles_for_architecture(&inf, architecture, boot_nic_groups)?
-        {
-            if !missing.contains(&profile.name.to_ascii_lowercase()) {
-                continue;
-            }
-            let (directory, filename) = profile
-                .binary
-                .split_once('\\')
-                .context("unsupported service binary path")?;
-            if !["%12%", "%13%"].contains(&directory)
-                || filename.contains(['\\', '/', '%', ':'])
-                || filename == ".."
-                || filename.is_empty()
-            {
-                bail!(
-                    "unsupported service binary {}; install this NIC in the image first",
-                    profile.binary
-                );
-            }
-            // Identify the signed package DISM actually staged, not an arbitrary SYS from the upload.
-            if store_index.is_none() {
-                let mut index: HashMap<[u8; 32], Vec<PathBuf>> = HashMap::new();
-                if store.is_dir() {
-                    for entry in fs::read_dir(&store)? {
-                        let folder = entry?.path();
-                        if !folder.is_dir() {
-                            continue;
-                        }
-                        for file in fs::read_dir(&folder)? {
-                            let file = file?.path();
-                            if file
-                                .extension()
-                                .is_some_and(|v| v.eq_ignore_ascii_case("inf"))
-                            {
-                                let digest: [u8; 32] = Sha256::digest(fs::read(&file)?).into();
-                                index.entry(digest).or_default().push(folder.clone());
-                            }
-                        }
-                    }
-                }
-                store_index = Some(index);
-            }
-            let digest: [u8; 32] = Sha256::digest(fs::read(&inf)?).into();
-            let matches = store_index
-                .as_ref()
-                .and_then(|index| index.get(&digest))
-                .cloned()
-                .unwrap_or_default();
-            if matches.len() != 1 {
-                bail!(
-                    "DISM-staged package must be uniquely identifiable for {}",
-                    profile.name
-                );
-            }
-            let package = &matches[0];
-            let binary = package.join(filename);
-            let canonical = fs::canonicalize(&binary)?;
-            if !canonical.starts_with(fs::canonicalize(package)?) || !binary.is_file() {
-                bail!("service binary escaped its staged package");
-            }
-            let relative = if directory == "%13%" {
-                binary
-                    .strip_prefix(root)?
-                    .to_string_lossy()
-                    .replace('/', "\\")
-            } else {
-                let destination = root.join("Windows/System32/drivers").join(filename);
-                if destination.exists() && fs::read(&destination)? != fs::read(&binary)? {
-                    bail!("refusing to replace a different existing boot driver binary");
-                }
-                if !destination.exists() {
-                    fs::copy(&binary, &destination)?;
-                }
-                format!("Windows\\System32\\drivers\\{filename}")
-            };
-            profile.binary = format!(
-                "\\SystemRoot\\{}",
-                relative
-                    .strip_prefix("Windows\\")
-                    .context("invalid staged driver path")?
-            );
+                .into_iter()
+                .filter(|profile| missing.contains(&profile.name.to_ascii_lowercase()))
+                .peekable();
+        let Some(first) = reflected.peek() else {
+            continue;
+        };
+        if store.is_none() {
+            store = Some(StagedDriverStore::scan(root)?);
+        }
+        let package = store
+            .as_ref()
+            .context("missing staged DriverStore index")?
+            .package_for(&inf, &first.name)?;
+        for mut profile in reflected {
+            profile.binary = staged_service_binary(root, package, &profile.binary)?;
             let key = profile.name.to_ascii_lowercase();
             if let Some(old) = profiles.insert(key, profile.clone()) {
                 if old != profile {
@@ -1221,6 +1260,23 @@ AddService=WrongArch,0x2,Driver
             bindings[0].class_guid.as_deref(),
             Some(NETWORK_ADAPTER_CLASS_GUID)
         );
+
+        // One published INF supports both adapters, but the first adapter's
+        // service cannot substitute for a missing driver on the second.
+        let two_clients = vec![client[0].clone(), vec![r"PCI\VEN_1234&DEV_1111".to_owned()]];
+        let two_groups = scan_installed_nics(&windows, "amd64", &two_clients).unwrap();
+        assert!(bind_installed_nics(&windows, two_groups.clone(), &paths).is_none());
+        fs::write(drivers.join("OtherNic.sys"), "fixture").unwrap();
+        paths.insert("wrongnic".into(), r"System32\drivers\OtherNic.sys".into());
+        let bindings = bind_installed_nics(&windows, two_groups, &paths).unwrap();
+        assert_eq!(
+            bindings
+                .iter()
+                .map(|binding| binding.service.as_str())
+                .collect::<Vec<_>>(),
+            ["bootnic", "wrongnic"]
+        );
+
         let mut ambiguous = groups;
         ambiguous[0].1.insert("anothernic".to_owned());
         paths.insert(
@@ -1255,6 +1311,62 @@ AddService=WrongArch,0x2,Driver
             error.contains("job-owned Windows volume"),
             "a WIM master must never be personalized: {error}"
         );
+    }
+
+    #[test]
+    fn driver_store_requires_one_exact_staged_inf() {
+        let image = tempfile::tempdir().unwrap();
+        let store = image
+            .path()
+            .join("Windows/System32/DriverStore/FileRepository");
+        let package = store.join("nic.inf_amd64_one");
+        let other = store.join("nic.inf_amd64_two");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let uploaded = image.path().join("nic.inf");
+        fs::write(&uploaded, b"selected INF").unwrap();
+        fs::write(other.join("nic.inf"), b"different INF").unwrap();
+        assert!(StagedDriverStore::scan(image.path())
+            .unwrap()
+            .package_for(&uploaded, "nic")
+            .is_err());
+
+        fs::write(package.join("nic.inf"), b"selected INF").unwrap();
+        let index = StagedDriverStore::scan(image.path()).unwrap();
+        assert_eq!(index.package_for(&uploaded, "nic").unwrap(), package);
+
+        fs::write(other.join("nic.inf"), b"selected INF").unwrap();
+        let index = StagedDriverStore::scan(image.path()).unwrap();
+        let error = index.package_for(&uploaded, "nic").unwrap_err();
+        assert!(error.to_string().contains("uniquely identifiable"));
+    }
+
+    #[test]
+    fn stages_driver_binary_without_overwriting_a_different_existing_driver() {
+        let image = tempfile::tempdir().unwrap();
+        let root = image.path();
+        let package = root.join("Windows/System32/DriverStore/FileRepository/nic.inf_amd64_one");
+        let drivers = root.join("Windows/System32/drivers");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(&drivers).unwrap();
+        fs::write(package.join("nic.sys"), b"staged driver").unwrap();
+        let installed = drivers.join("nic.sys");
+        assert_eq!(
+            staged_service_binary(root, &package, r"%13%\nic.sys").unwrap(),
+            r"\SystemRoot\System32\DriverStore\FileRepository\nic.inf_amd64_one\nic.sys"
+        );
+        assert!(!installed.exists());
+        assert_eq!(
+            staged_service_binary(root, &package, r"%12%\nic.sys").unwrap(),
+            r"\SystemRoot\System32\drivers\nic.sys"
+        );
+        assert_eq!(fs::read(&installed).unwrap(), b"staged driver");
+        assert!(staged_service_binary(root, &package, r"%12%\nic.sys").is_ok());
+
+        fs::write(&installed, b"existing driver").unwrap();
+        assert!(staged_service_binary(root, &package, r"%12%\nic.sys").is_err());
+        assert_eq!(fs::read(installed).unwrap(), b"existing driver");
+        assert!(staged_service_binary(root, &package, r"%13%\..\nic.sys").is_err());
     }
 
     #[test]

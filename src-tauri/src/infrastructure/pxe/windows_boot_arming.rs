@@ -240,6 +240,16 @@ pub fn boot_arm_config_for_nics(
     Ok(config)
 }
 
+/// Where the target client's PCI device identity is written.
+#[cfg(not(feature = "windows-servicer"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootNicIdentitySource {
+    /// Offline servicing must find or stage the exact instance in the hive.
+    OfflineHive,
+    /// WinPE can read the running adapter; the offline plan may lack a donor.
+    LiveWinPe,
+}
+
 /// Build the boot contract for one client, including that client's own PnP
 /// device instance paths.
 ///
@@ -255,10 +265,12 @@ pub fn boot_arm_config_for_client(
     selected_ids: &[String],
     boot_nic_groups: &[Vec<String>],
     boot_nic_instances: &[String],
+    identity_source: BootNicIdentitySource,
 ) -> Result<WindowsBootArmConfig> {
     let mut config = boot_arm_config_for_nics(catalog, selected_ids, boot_nic_groups)?;
     config.expected_boot_nic_instances =
         normalize_boot_nic_instances(boot_nic_instances, &config.expected_boot_nic_groups)?;
+    config.require_boot_nic_identity = identity_source == BootNicIdentitySource::OfflineHive;
     Ok(config)
 }
 
@@ -398,9 +410,9 @@ pub struct WindowsBootArmConfig {
     #[serde(default)]
     pub critical_device_boot_nics: Vec<BootNicCriticalDevice>,
     /// Require the plan to stage the client's own device instance into the
-    /// image. `offline_dism` sets this because nothing else in that pipeline
-    /// writes the per-instance identity; the WinPE adaptation strategy leaves
-    /// it off because `install.ps1` writes the identity from the live adapter.
+    /// image. Offline-only servicing sets this because there is no live
+    /// adapter to copy. WinPE leaves it off: `install.ps1` writes the live
+    /// identity even when DISM installed the driver package on the volume.
     #[serde(default)]
     pub require_boot_nic_identity: bool,
     /// Exact PnP device instance paths the target client reported for its Boot
@@ -423,6 +435,12 @@ pub struct WindowsBootArmConfig {
 }
 
 impl WindowsBootArmConfig {
+    fn critical_devices(&self) -> impl Iterator<Item = &BootNicCriticalDevice> {
+        self.critical_device_boot_nic
+            .iter()
+            .chain(&self.critical_device_boot_nics)
+    }
+
     pub(super) fn expected_nic_groups(&self) -> &[Vec<String>] {
         if self.expected_boot_nic_groups.is_empty() {
             std::slice::from_ref(&self.expected_boot_nic_ids)
@@ -464,9 +482,7 @@ impl Default for WindowsBootArmConfig {
 pub fn boot_arm_policy_digest(config: &WindowsBootArmConfig) -> String {
     let flag = |value: bool| if value { "1" } else { "0" };
     let mut cddb_entries = config
-        .critical_device_boot_nic
-        .iter()
-        .chain(&config.critical_device_boot_nics)
+        .critical_devices()
         .map(|entry| {
             let mut ids = entry
                 .hardware_ids
@@ -574,11 +590,10 @@ pub struct WindowsBootInventory {
     /// adapter from a same-family sibling at another PCI location.
     #[serde(default)]
     pub enum_pci_instance_paths: Vec<String>,
-    /// Services recorded on concrete PCI instances, keyed by lowercased device ID.
+    /// Services keyed by lowercased PCI instance path, without the bus prefix.
     #[serde(default)]
     pub enum_pci_services: BTreeMap<String, BTreeSet<String>>,
-    /// Network-class driver key recorded on a concrete PCI instance, keyed by
-    /// lowercased device ID (`{4d36e972-...}\0001`).
+    /// Network-class driver key (`{4d36e972-...}\0001`) per PCI instance path.
     #[serde(default)]
     pub enum_pci_driver_classes: BTreeMap<String, String>,
     #[serde(default)]
@@ -778,10 +793,10 @@ impl WindowsBootArmer {
         let mount = offline_mount_name();
 
         self.load_hive(&mount, system_hive)?;
-        let inspected = operation(&mount, dirty);
+        let result = operation(&mount, dirty);
         let unload = self.unload_hive(&mount);
 
-        match (inspected, unload) {
+        match (result, unload) {
             (Ok(value), Ok(())) => Ok(value),
             (Err(error), Ok(())) => Err(error),
             (Ok(_), Err(error)) => Err(error),
@@ -796,12 +811,6 @@ impl WindowsBootArmer {
         system_hive: &Path,
         config: &WindowsBootArmConfig,
     ) -> Result<WindowsBootArmPlan> {
-        validate_system_hive(system_hive)?;
-        if hive_is_dirty(system_hive)? && !config.allow_dirty_hive {
-            bail!(
-                "SYSTEM hive is dirty (REGF primary/secondary sequence numbers differ); refusing to load it for planning without allow_dirty_hive"
-            );
-        }
         let inventory = self.inspect_with_policy(system_hive, &[], config.allow_dirty_hive)?;
         build_plan(&inventory, config)
     }
@@ -836,19 +845,9 @@ impl WindowsBootArmer {
         for service in selected_services {
             validate_service_name(service)?;
         }
-        validate_system_hive(system_hive)?;
-        let dirty = hive_is_dirty(system_hive)?;
-        if dirty && !config.allow_dirty_hive {
-            bail!(
-                "SYSTEM hive is dirty (REGF primary/secondary sequence numbers differ); refusing offline mutation without allow_dirty_hive"
-            );
-        }
-
-        let mount = offline_mount_name();
-        self.load_hive(&mount, system_hive)?;
-
-        let operation = (|| -> Result<WindowsBootArmPlan> {
-            let mut inventory = self.inspect_loaded(&mount, dirty, selected_services)?;
+        let allow_dirty = config.allow_dirty_hive;
+        let plan = self.with_offline_hive(system_hive, allow_dirty, |mount, dirty| {
+            let mut inventory = self.inspect_loaded(mount, dirty, selected_services)?;
             let mut reflected = Vec::new();
             for profile in profiles {
                 validate_service_name(&profile.name)?;
@@ -973,24 +972,12 @@ impl WindowsBootArmer {
             plan.changes = reflected;
             if apply {
                 for change in &plan.changes {
-                    self.apply_change(&mount, change)?;
+                    self.apply_change(mount, change)?;
                 }
-                self.verify_dword_changes(&mount, &plan.changes)?;
+                self.verify_dword_changes(mount, &plan.changes)?;
             }
             Ok(plan)
-        })();
-
-        let unload = self.unload_hive(&mount);
-        let plan = match (operation, unload) {
-            (Ok(plan), Ok(())) => plan,
-            (Err(error), Ok(())) => return Err(error),
-            (Ok(_), Err(error)) => return Err(error),
-            (Err(primary), Err(cleanup)) => {
-                return Err(primary.context(format!(
-                    "additionally failed to unload offline SYSTEM hive: {cleanup:#}"
-                )))
-            }
-        };
+        })?;
 
         Ok(WindowsBootArmResult {
             system_hive: system_hive.display().to_string(),
@@ -1123,14 +1110,17 @@ impl WindowsBootArmer {
         let enum_services = self.query(&["query", &enum_pci_key, "/s", "/v", "Service"])?;
         let enum_services_output = String::from_utf8_lossy(&enum_services.stdout);
         let enum_pci_services = if enum_services.status.success() {
-            parse_enum_pci_services(&enum_services_output)
+            parse_enum_pci_values(&enum_services_output, "Service")
+                .into_iter()
+                .map(|(instance, service)| (instance, BTreeSet::from([service])))
+                .collect()
         } else {
             BTreeMap::new()
         };
         let enum_drivers = self.query(&["query", &enum_pci_key, "/s", "/v", "Driver"])?;
         let enum_drivers_output = String::from_utf8_lossy(&enum_drivers.stdout);
         let enum_pci_driver_classes = if enum_drivers.status.success() {
-            parse_enum_pci_driver_classes(&enum_drivers_output)
+            parse_enum_pci_values(&enum_drivers_output, "Driver")
         } else {
             BTreeMap::new()
         };
@@ -1290,8 +1280,9 @@ impl WindowsBootArmer {
     /// merged). The plan is therefore not trusted merely because the write
     /// command succeeded. Later changes win, matching the apply order.
     fn verify_dword_changes(&self, mount: &str, changes: &[RegistryArmChange]) -> Result<()> {
-        for ((key, name), value) in final_dword_expectations(changes) {
-            let actual = self.query_dword(&format!("{mount}\\{key}"), &name)?;
+        for (change, value) in final_dword_expectations(changes) {
+            let RegistryArmChange { key, name, .. } = change;
+            let actual = self.query_dword(&format!("{mount}\\{key}"), name)?;
             anyhow::ensure!(
                 actual == Some(value),
                 "registry read-back mismatch for {key}\\{name}: expected {value}, found {actual:?}"
@@ -1485,12 +1476,8 @@ pub fn build_plan(
     // disk-based PnP runs, otherwise iSCSI boot hangs at the firmware handoff.
     // A CriticalDeviceDatabase entry configured for this run also satisfies the
     // gate because the same plan creates it before the image boots.
-    let mut planned_cddb = BTreeMap::<String, String>::new();
-    for entry in config
-        .critical_device_boot_nic
-        .iter()
-        .chain(&config.critical_device_boot_nics)
-    {
+    let mut planned_cddb = BTreeMap::<String, &BootNicCriticalDevice>::new();
+    for entry in config.critical_devices() {
         validate_service_name(&entry.service)?;
         if entry
             .class_guid
@@ -1525,9 +1512,23 @@ pub fn build_plan(
         }
         for id in ids {
             let key = cddb_hardware_id_key(&id);
-            if let Some(existing) = planned_cddb.insert(key.clone(), entry.service.clone()) {
-                if !existing.eq_ignore_ascii_case(&entry.service) {
-                    bail!("conflicting CriticalDeviceDatabase services for {key}");
+            match planned_cddb.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let existing = slot.get();
+                    if !existing.service.eq_ignore_ascii_case(&entry.service) {
+                        bail!(
+                            "conflicting CriticalDeviceDatabase services for {}",
+                            slot.key()
+                        );
+                    }
+                    // Equivalent declarations may omit the optional ClassGUID.
+                    // Keep it if any declaration supplied it.
+                    if existing.class_guid.is_none() && entry.class_guid.is_some() {
+                        slot.insert(entry);
+                    }
                 }
             }
         }
@@ -1612,17 +1613,13 @@ pub fn build_plan(
             0,
             "prevent PnP StartOverride from disabling the boot NIC driver",
         );
-        let is_realtek_8125_boot_nic = config
-            .critical_device_boot_nic
-            .iter()
-            .chain(&config.critical_device_boot_nics)
-            .any(|entry| {
-                entry.service.eq_ignore_ascii_case(service)
-                    && entry.hardware_ids.iter().any(|id| {
-                        let id = id.to_ascii_uppercase();
-                        id.starts_with("PCI\\VEN_10EC&DEV_8125")
-                    })
-            });
+        let is_realtek_8125_boot_nic = config.critical_devices().any(|entry| {
+            entry.service.eq_ignore_ascii_case(service)
+                && entry.hardware_ids.iter().any(|id| {
+                    let id = id.to_ascii_uppercase();
+                    id.starts_with("PCI\\VEN_10EC&DEV_8125")
+                })
+        });
         if config.stabilize_nic_driver_defaults && is_realtek_8125_boot_nic {
             // A CDDB-started NIC has no adapter instance, so tunable
             // Realtek parameters fall back to the service Parameters key.
@@ -1803,33 +1800,26 @@ pub fn build_plan(
         }
     }
 
-    for cd in config
-        .critical_device_boot_nic
-        .iter()
-        .chain(&config.critical_device_boot_nics)
-    {
-        for id in &cd.hardware_ids {
-            let key = format!(
-                "{}\\Control\\CriticalDeviceDatabase\\{}",
-                inventory.active_control_set,
-                cddb_hardware_id_key(id)
-            );
+    for (id, cd) in &planned_cddb {
+        let key = format!(
+            "{}\\Control\\CriticalDeviceDatabase\\{id}",
+            inventory.active_control_set
+        );
+        push_string(
+            &mut changes,
+            key.clone(),
+            "Service",
+            cd.service.clone(),
+            "opt-in CriticalDeviceDatabase entry so the boot NIC can start before the iSCSI root",
+        );
+        if let Some(class_guid) = &cd.class_guid {
             push_string(
                 &mut changes,
-                key.clone(),
-                "Service",
-                cd.service.clone(),
+                key,
+                "ClassGUID",
+                class_guid.clone(),
                 "opt-in CriticalDeviceDatabase entry so the boot NIC can start before the iSCSI root",
             );
-            if let Some(class_guid) = &cd.class_guid {
-                push_string(
-                    &mut changes,
-                    key,
-                    "ClassGUID",
-                    class_guid.clone(),
-                    "opt-in CriticalDeviceDatabase entry so the boot NIC can start before the iSCSI root",
-                );
-            }
         }
     }
 
@@ -1940,6 +1930,75 @@ pub fn build_plan(
     })
 }
 
+/// Find a matching installed adapter with one unambiguous network-class key.
+/// Multiple inventory records may refer to the same key.
+fn boot_nic_donor<'a>(
+    inventory: &'a WindowsBootInventory,
+    instance: &str,
+    service: &str,
+) -> Result<(&'a str, &'a str)> {
+    let target_model = instance_hardware_portion(instance);
+    let mut matches = inventory
+        .enum_pci_services
+        .iter()
+        .filter_map(|(instance_key, services)| {
+            let (model, _) = instance_key.split_once('\\')?;
+            if !super::windows_inf::pci_matches(target_model, &format!("PCI\\{model}"))
+                || !services
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(service))
+            {
+                return None;
+            }
+            let class = inventory.enum_pci_driver_classes.get(instance_key)?;
+            Some((instance_key.as_str(), class.as_str()))
+        });
+    let Some((device, class)) = matches.next() else {
+        bail!("the image has no installed {service} adapter matching the PCI model to stage Boot NIC instance '{instance}' from; prepare this client with the WinPE adaptation strategy, which writes the identity from the live adapter");
+    };
+    if matches.any(|(_, candidate)| !candidate.eq_ignore_ascii_case(class)) {
+        bail!("the image has multiple matching {service} network-class keys for Boot NIC instance '{instance}'; prepare this client with the WinPE adaptation strategy, which writes the identity from the live adapter");
+    }
+    Ok((device, class))
+}
+
+fn valid_network_class_slot(class: &str) -> bool {
+    class.split_once('\\').is_some_and(|(guid, slot)| {
+        guid.eq_ignore_ascii_case(NET_CLASS_GUID)
+            && slot.len() == 4
+            && slot.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// A concrete instance must point to a network-class key and a usable service
+/// from that same registry instance, not another adapter of the same model.
+fn has_exact_nic_binding(
+    inventory: &WindowsBootInventory,
+    instance: &str,
+    service_matches: impl Fn(&str) -> bool,
+) -> bool {
+    inventory
+        .enum_pci_driver_classes
+        .get(instance)
+        .is_some_and(|class| valid_network_class_slot(class))
+        && inventory
+            .enum_pci_services
+            .get(instance)
+            .is_some_and(|services| services.iter().any(|service| service_matches(service)))
+}
+
+fn is_registered_nic_service(
+    inventory: &WindowsBootInventory,
+    existing: &BTreeSet<String>,
+    drivers: &BTreeSet<String>,
+    service: &str,
+) -> bool {
+    let normalized = service.to_ascii_lowercase();
+    existing.contains(&normalized)
+        && drivers.contains(&normalized)
+        && nic_services_contains(inventory, service)
+}
+
 /// Stage the requesting client's own `Enum\PCI` instance into the image.
 ///
 /// Windows binds an adapter to the installed driver through its device
@@ -1961,34 +2020,41 @@ fn stage_boot_nic_identity_changes(
     inventory: &WindowsBootInventory,
     existing: &BTreeSet<String>,
     drivers: &BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+) -> Result<BTreeMap<String, String>> {
     // Device keys this plan stages; the binding report counts them as a device
     // instance because the same plan creates them before the image boots.
-    let mut staged = BTreeSet::new();
+    let mut staged = BTreeMap::new();
     for instance in &config.expected_boot_nic_instances {
         let instance = instance.trim().replace('/', "\\");
         let Some(device_key) = enum_device_key(&instance) else {
             bail!("Boot NIC instance '{instance}' is not a PCI device instance path");
         };
-        // Already staged: the image already enumerates this exact instance, not
-        // merely another adapter of the same hardware-ID family.
-        if inventory
-            .enum_pci_instance_paths
-            .iter()
-            .any(|value| value.eq_ignore_ascii_case(device_key))
-        {
+        let key = device_key.to_ascii_lowercase();
+        if staged.contains_key(&key) {
             continue;
         }
         let armed = config
-            .critical_device_boot_nic
+            .critical_devices()
+            .find(|entry| instance_matches_group(&instance, &entry.hardware_ids));
+        if inventory
+            .enum_pci_instance_paths
             .iter()
-            .chain(&config.critical_device_boot_nics)
-            .find(|entry| {
-                entry
-                    .hardware_ids
-                    .iter()
-                    .any(|id| instance_matches_group(&instance, std::slice::from_ref(id)))
+            .any(|path| path.eq_ignore_ascii_case(device_key))
+        {
+            let usable = has_exact_nic_binding(inventory, &key, |service| {
+                is_registered_nic_service(inventory, existing, drivers, service)
+                    && armed.map_or(true, |entry| entry.service.eq_ignore_ascii_case(service))
             });
+            if !usable {
+                let message = format!("existing Boot NIC instance '{instance}' has no usable binding for the expected network driver; prepare this client with WinPE to capture its live identity");
+                if config.require_boot_nic_identity {
+                    bail!("{message}");
+                }
+                warnings.push(message);
+            }
+            // Never overwrite a present instance using another adapter's class key.
+            continue;
+        }
         let Some(entry) = armed else {
             let message = format!(
                 "no boot-arm mapping covers Boot NIC instance '{instance}'; the image cannot start this adapter before the iSCSI root"
@@ -2007,45 +2073,22 @@ fn stage_boot_nic_identity_changes(
                 entry.service
             );
         }
-        let target_model = instance_hardware_portion(&instance);
-        let donor = inventory
-            .enum_pci_services
-            .iter()
-            .filter(|(device, services)| {
-                super::windows_inf::pci_matches(target_model, &format!("PCI\\{device}"))
-                    && services
-                        .iter()
-                        .any(|service| service.eq_ignore_ascii_case(&entry.service))
-            })
-            .find_map(|(device, _)| {
-                inventory
-                    .enum_pci_driver_classes
-                    .get(device)
-                    .map(|class| (device.clone(), class.clone()))
-            });
-        let Some((donor_device, donor_class)) = donor else {
-            let message = format!(
-                "the image has no installed {} adapter matching the PCI model to stage Boot NIC instance '{instance}' from; prepare this client with the WinPE adaptation strategy, which writes the identity from the live adapter",
-                entry.service
-            );
-            if config.require_boot_nic_identity {
-                bail!("{message}");
+        let (donor_device, donor_class) = match boot_nic_donor(inventory, &instance, &entry.service)
+        {
+            Ok(donor) => donor,
+            Err(error) if config.require_boot_nic_identity => return Err(error),
+            Err(error) => {
+                warnings.push(error.to_string());
+                continue;
             }
-            warnings.push(message);
-            continue;
         };
-        let valid_class_slot = donor_class.split_once('\\').is_some_and(|(guid, slot)| {
-            guid.eq_ignore_ascii_case(NET_CLASS_GUID)
-                && slot.len() == 4
-                && slot.bytes().all(|byte| byte.is_ascii_digit())
-        });
-        if !valid_class_slot {
+        if !valid_network_class_slot(donor_class) {
             bail!("donor adapter '{donor_device}' has no network-class driver key");
         }
         // `instance` already starts with `PCI\`; the registry hierarchy adds
         // the bus level, so the key must use only the device portion.
         let key = format!("{}\\Enum\\PCI\\{device_key}", inventory.active_control_set);
-        staged.insert(device_key.to_ascii_lowercase());
+        staged.insert(device_key.to_ascii_lowercase(), entry.service.clone());
         let reason = "stage the requesting client's own Boot NIC device instance";
         changes.push(RegistryArmChange {
             key: key.clone(),
@@ -2068,7 +2111,7 @@ fn stage_boot_nic_identity_changes(
         changes.push(RegistryArmChange {
             key: key.clone(),
             name: "Driver".into(),
-            value: RegistryArmValue::String(donor_class),
+            value: RegistryArmValue::String(donor_class.to_owned()),
             reason: format!(
                 "reuse the image's installed {donor_device} network-class key for this client's adapter"
             ),
@@ -2097,8 +2140,8 @@ fn stage_boot_nic_identity_changes(
 fn classify_boot_nic_bindings(
     config: &WindowsBootArmConfig,
     inventory: &WindowsBootInventory,
-    planned_cddb: &BTreeMap<String, String>,
-    staged_instances: &BTreeSet<String>,
+    planned_cddb: &BTreeMap<String, &BootNicCriticalDevice>,
+    staged_instances: &BTreeMap<String, String>,
     existing: &BTreeSet<String>,
     drivers: &BTreeSet<String>,
 ) -> Vec<BootNicBindingReport> {
@@ -2119,16 +2162,19 @@ fn classify_boot_nic_bindings(
         if hardware_ids.is_empty() {
             continue;
         }
-        let mut services: BTreeSet<String> = config
-            .critical_device_boot_nic
+        // A package mapping can identify a class binding even when no
+        // CriticalDeviceDatabase entry is planned for this report.
+        let group_keys: BTreeSet<_> = hardware_ids
             .iter()
-            .chain(&config.critical_device_boot_nics)
+            .map(|id| cddb_hardware_id_key(id))
+            .collect();
+        let mut services: BTreeSet<String> = config
+            .critical_devices()
             .filter(|entry| {
-                entry.hardware_ids.iter().any(|candidate| {
-                    hardware_ids
-                        .iter()
-                        .any(|id| candidate.trim().eq_ignore_ascii_case(id))
-                })
+                entry
+                    .hardware_ids
+                    .iter()
+                    .any(|id| group_keys.contains(&cddb_hardware_id_key(id)))
             })
             .map(|entry| entry.service.clone())
             .collect();
@@ -2171,7 +2217,7 @@ fn classify_boot_nic_bindings(
                             .enum_pci_instance_paths
                             .iter()
                             .any(|path| path.eq_ignore_ascii_case(key))
-                            || staged_instances.contains(&key.to_ascii_lowercase())
+                            || staged_instances.contains_key(&key.to_ascii_lowercase())
                     })
                 })
                 .map(|instance| instance_hardware_portion(instance))
@@ -2200,19 +2246,33 @@ fn classify_boot_nic_bindings(
             .cloned()
             .collect();
         let is_boot_nic_service = |service: &str| {
-            let service = service.to_ascii_lowercase();
-            existing.contains(&service)
-                && drivers.contains(&service)
-                && nic_services_contains(inventory, &service)
+            is_registered_nic_service(inventory, existing, drivers, service)
                 && (services.is_empty()
-                    || services.iter().any(|s| s.eq_ignore_ascii_case(&service)))
+                    || services
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(service)))
         };
-        let has_bound_pci_instance = enum_pci_keys.iter().any(|key| {
-            inventory
-                .enum_pci_services
-                .get(&key.to_ascii_lowercase())
-                .is_some_and(|bound| bound.iter().any(|service| is_boot_nic_service(service)))
-        });
+        let has_bound_pci_instance = if instance_ids.is_empty() {
+            inventory.enum_pci_services.iter().any(|(instance, bound)| {
+                instance.split_once('\\').is_some_and(|(model, _)| {
+                    enum_pci_keys
+                        .iter()
+                        .any(|key| key.eq_ignore_ascii_case(model))
+                        && bound.iter().any(|service| is_boot_nic_service(service))
+                })
+            })
+        } else {
+            instance_ids
+                .iter()
+                .filter_map(|id| enum_device_key(id))
+                .any(|key| {
+                    let key = key.to_ascii_lowercase();
+                    staged_instances
+                        .get(&key)
+                        .is_some_and(|service| is_boot_nic_service(service))
+                        || has_exact_nic_binding(inventory, &key, is_boot_nic_service)
+                })
+        };
         let critical_device_database_keys: Vec<String> = hardware_ids
             .iter()
             .filter_map(|id| {
@@ -2257,7 +2317,10 @@ fn classify_boot_nic_bindings(
 }
 
 fn cddb_hardware_id_key(id: &str) -> String {
-    id.trim().replace('\\', "#").to_ascii_lowercase()
+    id.trim()
+        .trim_matches('"')
+        .replace(['\\', '/'], "#")
+        .to_ascii_lowercase()
 }
 
 fn normalize_boot_nic_ids(ids: &[String]) -> Result<Vec<String>, String> {
@@ -2298,73 +2361,40 @@ fn validate_service_name(service: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_enum_pci_services(output: &str) -> BTreeMap<String, BTreeSet<String>> {
-    let mut services = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut device = None;
+fn parse_enum_pci_values(output: &str, name: &str) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    let mut instance = None;
     for line in output.lines().map(str::trim) {
         if line
             .to_ascii_lowercase()
             .starts_with("hkey_local_machine\\")
         {
-            let key = line.to_ascii_lowercase();
-            device = key
-                .split_once("\\enum\\pci\\")
-                .and_then(|(_, tail)| tail.split_once('\\'))
-                .filter(|(_, instance)| !instance.is_empty() && !instance.contains('\\'))
-                .map(|(hardware_id, _)| hardware_id.to_owned());
-        } else if let (Some(device), Some(service)) = (&device, parse_reg_sz_value(line, "Service"))
-        {
-            services.entry(device.clone()).or_default().insert(service);
+            instance = enum_pci_instance_header(line);
+        } else if let (Some(instance), Some(value)) = (&instance, parse_reg_sz_value(line, name)) {
+            values.insert(instance.clone(), value);
         }
     }
-    services
+    values
 }
 
-fn parse_enum_pci_driver_classes(output: &str) -> BTreeMap<String, String> {
-    let mut classes = BTreeMap::<String, String>::new();
-    let mut device = None;
-    for line in output.lines().map(str::trim) {
-        if line
-            .to_ascii_lowercase()
-            .starts_with("hkey_local_machine\\")
-        {
-            let key = line.to_ascii_lowercase();
-            device = key
-                .split_once("\\enum\\pci\\")
-                .and_then(|(_, tail)| tail.split_once('\\'))
-                .filter(|(_, instance)| !instance.is_empty() && !instance.contains('\\'))
-                .map(|(hardware_id, _)| hardware_id.to_owned());
-        } else if let (Some(device), Some(class)) = (&device, parse_reg_sz_value(line, "Driver")) {
-            classes.insert(device.clone(), class);
-        }
+fn enum_pci_instance_header(line: &str) -> Option<String> {
+    let line = line.trim().to_ascii_lowercase();
+    if !line.starts_with("hkey_local_machine\\") {
+        return None;
     }
-    classes
+    let (_, tail) = line.split_once("\\enum\\pci\\")?;
+    let (model, instance) = tail.split_once('\\')?;
+    (!model.is_empty() && !instance.is_empty() && !instance.contains('\\')).then(|| tail.to_owned())
 }
 
-/// Concrete device instance paths (`<hardware ID>\<instance>`) printed by
-/// `reg query ... /s`, lowercased and without the `PCI\` bus prefix.
-///
-/// The hardware-ID parent key has a single component and deeper keys such as
-/// `...\<instance>\Device Parameters` are not device instances, so only paths
-/// with exactly two non-empty components are kept.
+/// Concrete device instances printed by `reg query ... /s`, without the PCI bus prefix.
 fn parse_enum_pci_instance_paths(output: &str) -> Vec<String> {
-    let mut paths = BTreeSet::new();
-    for line in output.lines().map(str::trim) {
-        let lower = line.to_ascii_lowercase();
-        if !lower.starts_with("hkey_local_machine\\") {
-            continue;
-        }
-        let Some((_, tail)) = lower.split_once("\\enum\\pci\\") else {
-            continue;
-        };
-        let mut components = tail.split('\\');
-        let hardware_id = components.next().unwrap_or_default();
-        let instance = components.next().unwrap_or_default();
-        if !hardware_id.is_empty() && !instance.is_empty() && components.next().is_none() {
-            paths.insert(format!("{hardware_id}\\{instance}"));
-        }
-    }
-    paths.into_iter().collect()
+    output
+        .lines()
+        .filter_map(enum_pci_instance_header)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn enum_pci_device_key(line: &str) -> Option<String> {
@@ -2379,14 +2409,23 @@ fn enum_pci_device_key(line: &str) -> Option<String> {
 ///
 /// A plan may write the same value more than once; the last write is the one
 /// the hive ends up with, so it is the only one worth reading back.
-fn final_dword_expectations(changes: &[RegistryArmChange]) -> BTreeMap<(String, String), u32> {
-    let mut expected = BTreeMap::new();
+fn final_dword_expectations(changes: &[RegistryArmChange]) -> Vec<(&RegistryArmChange, u32)> {
+    let mut final_writes = BTreeMap::new();
     for change in changes {
-        if let RegistryArmValue::Dword(value) = &change.value {
-            expected.insert((change.key.clone(), change.name.clone()), *value);
-        }
+        // Windows registry paths and value names are case-insensitive. Keep
+        // the original spelling from the last write for read-back and errors.
+        final_writes.insert(
+            (change.key.to_lowercase(), change.name.to_lowercase()),
+            change,
+        );
     }
-    expected
+    final_writes
+        .into_values()
+        .filter_map(|change| match change.value {
+            RegistryArmValue::Dword(value) => Some((change, value)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn push_dword(
@@ -2545,6 +2584,7 @@ mod tests {
         let donor = "ven_8086&dev_15f3&subsys_00008086&rev_11";
         let mut inventory = inventory();
         inventory.enum_pci_devices = vec![donor.to_string()];
+        let donor = format!("{donor}\\4&0");
         inventory
             .enum_pci_services
             .insert(donor.to_string(), ["e2fexpress".to_string()].into());
@@ -2635,6 +2675,46 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_donor_class_keys_require_live_winpe_identity() {
+        let mut inventory = identity_inventory();
+        let second_donor = r"ven_8086&dev_15f3&subsys_00008086&rev_11\5&0";
+        inventory
+            .enum_pci_services
+            .insert(second_donor.into(), ["e2fexpress".into()].into());
+        inventory
+            .enum_pci_driver_classes
+            .insert(second_donor.into(), format!("{NET_CLASS_GUID}\\0003"));
+        let mut config = identity_config(IDENTITY_INSTANCE_A);
+        let error = build_plan(&inventory, &config).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("multiple matching e2fexpress network-class keys"));
+
+        config.require_boot_nic_identity = false;
+        let live_plan = build_plan(&inventory, &config).unwrap();
+        assert!(live_plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("multiple matching e2fexpress network-class keys")));
+        assert!(live_plan.boot_nic_bindings[0].planned_critical_device_database);
+        assert!(!live_plan
+            .changes
+            .iter()
+            .any(|change| change.key.contains("\\Enum\\PCI\\")));
+
+        // Repeated inventory rows that agree on the class key are not ambiguous.
+        inventory
+            .enum_pci_driver_classes
+            .insert(second_donor.into(), format!("{NET_CLASS_GUID}\\0002"));
+        config.require_boot_nic_identity = true;
+        assert!(build_plan(&inventory, &config)
+            .unwrap()
+            .changes
+            .iter()
+            .any(|change| { change.key.contains("\\Enum\\PCI\\") && change.name == "Driver" }));
+    }
+
+    #[test]
     fn plan_refuses_an_unstageable_instance_when_identity_is_required() {
         let mut inventory = identity_inventory();
         inventory.enum_pci_services.clear();
@@ -2665,6 +2745,15 @@ mod tests {
             r"ven_8086&dev_15f3\3&2a3b4c5d&0&00e0".to_string(),
         ];
 
+        for key in &inventory.enum_pci_instance_paths {
+            inventory
+                .enum_pci_services
+                .insert(key.clone(), ["e2fexpress".into()].into());
+            inventory
+                .enum_pci_driver_classes
+                .insert(key.clone(), format!("{NET_CLASS_GUID}\\0002"));
+        }
+
         for instance in [IDENTITY_INSTANCE_A, IDENTITY_INSTANCE_B] {
             let plan = build_plan(&inventory, &identity_config(instance)).unwrap();
             assert!(
@@ -2692,6 +2781,61 @@ mod tests {
     }
 
     #[test]
+    fn exact_instance_with_a_service_but_no_class_slot_is_not_a_boot_binding() {
+        let mut inventory = identity_inventory();
+        let key = r"ven_8086&dev_15f3\3&11583659&0&fe";
+        inventory.enum_pci_instance_paths.push(key.into());
+        inventory
+            .enum_pci_services
+            .insert(key.into(), ["e2fexpress".into()].into());
+        let mut config = identity_config(IDENTITY_INSTANCE_A);
+        let error = build_plan(&inventory, &config).unwrap_err();
+        assert!(error.to_string().contains("has no usable binding"));
+
+        config.require_boot_nic_identity = false;
+        let plan = build_plan(&inventory, &config).unwrap();
+        assert_ne!(
+            plan.boot_nic_bindings[0].state,
+            BootNicBindingState::DeviceInstance
+        );
+        assert!(!plan
+            .changes
+            .iter()
+            .any(|change| change.key.contains("\\Enum\\PCI\\")));
+    }
+
+    #[test]
+    fn exact_instance_with_a_different_registered_service_is_not_the_expected_binding() {
+        let mut inventory = identity_inventory();
+        let key = r"ven_8086&dev_15f3\3&11583659&0&fe";
+        inventory.enum_pci_instance_paths.push(key.into());
+        inventory
+            .enum_pci_driver_classes
+            .insert(key.into(), format!("{NET_CLASS_GUID}\\0003"));
+        inventory
+            .enum_pci_services
+            .insert(key.into(), ["NetKVM".into()].into());
+        inventory.native_nic_services.push("NetKVM".into());
+        inventory.existing_services.push("NetKVM".into());
+        inventory.driver_services.push("NetKVM".into());
+        let mut config = identity_config(IDENTITY_INSTANCE_A);
+        let error = build_plan(&inventory, &config).unwrap_err();
+        assert!(error.to_string().contains("has no usable binding"));
+
+        config.require_boot_nic_identity = false;
+        let plan = build_plan(&inventory, &config).unwrap();
+        assert_ne!(
+            plan.boot_nic_bindings[0].state,
+            BootNicBindingState::DeviceInstance
+        );
+        assert!(plan.boot_nic_bindings[0].planned_critical_device_database);
+        assert!(!plan
+            .changes
+            .iter()
+            .any(|change| change.key.contains("\\Enum\\PCI\\")));
+    }
+
+    #[test]
     fn binding_report_does_not_count_a_sibling_instance_of_the_same_family() {
         let mut inventory = identity_inventory();
         inventory.enum_pci_instance_paths = vec![r"ven_8086&dev_15f3\3&11583659&0&fe".to_string()];
@@ -2713,7 +2857,7 @@ mod tests {
             &config,
             &inventory,
             &BTreeMap::new(),
-            &BTreeSet::new(),
+            &BTreeMap::new(),
             &existing,
             &drivers,
         )
@@ -2726,7 +2870,10 @@ mod tests {
             &config,
             &inventory,
             &BTreeMap::new(),
-            &BTreeSet::from([r"ven_8086&dev_15f3\3&2a3b4c5d&0&00e0".to_string()]),
+            &BTreeMap::from([(
+                r"ven_8086&dev_15f3\3&2a3b4c5d&0&00e0".into(),
+                "e2fexpress".into(),
+            )]),
             &existing,
             &drivers,
         )
@@ -2773,30 +2920,31 @@ mod tests {
         }));
     }
 
-    /// Read-back verification keeps the final DWORD per registry location, so a
-    /// plan that rewrites the same value is checked against what the hive holds.
     #[test]
-    fn read_back_expectations_keep_the_last_dword_per_value() {
-        let change = |name: &str, value: RegistryArmValue| RegistryArmChange {
-            key: "ControlSet001\\Services\\example".to_string(),
-            name: name.to_string(),
+    fn read_back_expectations_follow_final_case_insensitive_registry_writes() {
+        let change = |key: &str, name: &str, value: RegistryArmValue| RegistryArmChange {
+            key: key.into(),
+            name: name.into(),
             value,
             reason: String::new(),
         };
+        let key = r"ControlSet001\Services\Example";
         let changes = vec![
-            change("Start", RegistryArmValue::Dword(3)),
-            change("Start", RegistryArmValue::Dword(0)),
-            change("ImagePath", RegistryArmValue::String("x.sys".into())),
+            change(key, "Start", RegistryArmValue::Dword(3)),
+            change(
+                &key.to_ascii_lowercase(),
+                "START",
+                RegistryArmValue::Dword(0),
+            ),
+            change(key, "Other", RegistryArmValue::Dword(10)),
+            change(key, "OTHER", RegistryArmValue::String("replaced".into())),
         ];
         let expected = final_dword_expectations(&changes);
         assert_eq!(expected.len(), 1);
-        assert_eq!(
-            expected.get(&(
-                "ControlSet001\\Services\\example".to_string(),
-                "Start".to_string()
-            )),
-            Some(&0)
-        );
+        let (change, value) = expected[0];
+        assert_eq!(change.key, key.to_ascii_lowercase());
+        assert_eq!(change.name, "START");
+        assert_eq!(value, 0);
     }
 
     #[test]
@@ -3095,7 +3243,7 @@ mod tests {
             .enum_pci_devices
             .push("VEN_10EC&DEV_8125&SUBSYS_B0021F4C&REV_05".into());
         state.enum_pci_services.insert(
-            "ven_10ec&dev_8125&subsys_b0021f4c&rev_05".into(),
+            r"ven_10ec&dev_8125&subsys_b0021f4c&rev_05\3&0".into(),
             BTreeSet::from(["e2fexpress".into()]),
         );
         let config = WindowsBootArmConfig {
@@ -3116,7 +3264,7 @@ mod tests {
             .enum_pci_devices
             .push("VEN_10EC&DEV_8125&SUBSYS_B0021F4C&REV_05".into());
         state.enum_pci_services.insert(
-            "ven_10ec&dev_8125&subsys_b0021f4c&rev_05".into(),
+            r"ven_10ec&dev_8125&subsys_b0021f4c&rev_05\3&0".into(),
             BTreeSet::from(["e2fexpress".into()]),
         );
         let config = WindowsBootArmConfig {
@@ -3249,17 +3397,45 @@ HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_8086&DEV_15F3\4&0
     Service    REG_SZ    e2fexpress
 ";
         assert_eq!(
-            parse_enum_pci_services(output),
+            parse_enum_pci_values(output, "Service"),
             BTreeMap::from([
-                (
-                    "ven_10ec&dev_8125".into(),
-                    BTreeSet::from(["rt640x64".into()])
-                ),
-                (
-                    "ven_8086&dev_15f3".into(),
-                    BTreeSet::from(["e2fexpress".into()])
-                ),
+                (r"ven_10ec&dev_8125\3&0".into(), "rt640x64".into()),
+                (r"ven_8086&dev_15f3\4&0".into(), "e2fexpress".into()),
             ])
+        );
+    }
+
+    #[test]
+    fn sibling_registry_values_cannot_be_joined_into_a_boot_binding() {
+        let services = r"
+HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_8086&DEV_15F3\3&11583659&0&FE
+    Service    REG_SZ    e2fexpress
+";
+        let classes = r"
+HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_8086&DEV_15F3\3&2A3B4C5D&0&00E0
+    Driver    REG_SZ    {4d36e972-e325-11ce-bfc1-08002be10318}\0002
+";
+        let mut inventory = identity_inventory();
+        inventory.enum_pci_instance_paths = parse_enum_pci_instance_paths(classes);
+        inventory.enum_pci_services = parse_enum_pci_values(services, "Service")
+            .into_iter()
+            .map(|(instance, service)| (instance, BTreeSet::from([service])))
+            .collect();
+        inventory.enum_pci_driver_classes = parse_enum_pci_values(classes, "Driver");
+        assert!(boot_nic_donor(&inventory, IDENTITY_INSTANCE_B, "e2fexpress").is_err());
+        let mut config = identity_config(IDENTITY_INSTANCE_B);
+        let error = build_plan(&inventory, &config).unwrap_err();
+        assert!(error.to_string().contains("has no usable binding"));
+
+        config.require_boot_nic_identity = false;
+        let plan = build_plan(&inventory, &config).unwrap();
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("has no usable binding")));
+        assert_ne!(
+            plan.boot_nic_bindings[0].state,
+            BootNicBindingState::DeviceInstance
         );
     }
 
@@ -3389,6 +3565,50 @@ HKEY_LOCAL_MACHINE\OFFLINE\ControlSet001\Enum\PCI\VEN_8086&DEV_15F3\4&11583659&0
             .unwrap_err()
             .to_string()
             .contains("not a selected NIC driver"));
+    }
+
+    #[test]
+    fn planned_cddb_writes_one_canonical_binding_and_rejects_conflicts() {
+        let mut state = inventory();
+        state.selected_nic_services = vec!["e2fexpress".into(), "NetKVM".into()];
+        state.existing_services.push("NetKVM".into());
+        state.driver_services.push("NetKVM".into());
+        let id = r"PCI\VEN_8086&DEV_15F3";
+        let mut config = WindowsBootArmConfig {
+            expected_boot_nic_ids: vec![id.into()],
+            require_boot_nic_binding: true,
+            critical_device_boot_nic: Some(BootNicCriticalDevice {
+                service: "e2fexpress".into(),
+                class_guid: None,
+                hardware_ids: vec![r#" "PCI/VEN_8086&DEV_15F3" "#.into()],
+            }),
+            critical_device_boot_nics: vec![BootNicCriticalDevice {
+                service: "e2fexpress".into(),
+                class_guid: Some(NET_CLASS_GUID.into()),
+                hardware_ids: vec![id.to_ascii_lowercase()],
+            }],
+            ..Default::default()
+        };
+
+        let plan = build_plan(&state, &config).unwrap();
+        assert!(plan.boot_nic_bindings[0].planned_critical_device_database);
+        let cddb: Vec<_> = plan
+            .changes
+            .iter()
+            .filter(|change| change.key.contains("\\CriticalDeviceDatabase\\"))
+            .collect();
+        assert_eq!(cddb.len(), 2);
+        assert!(cddb.iter().all(|change| change
+            .key
+            .ends_with(r"\CriticalDeviceDatabase\pci#ven_8086&dev_15f3")));
+        assert!(cddb.iter().any(|change| change.name == "Service"));
+        assert!(cddb.iter().any(|change| change.name == "ClassGUID"));
+
+        config.critical_device_boot_nics[0].service = "NetKVM".into();
+        let error = build_plan(&state, &config).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("conflicting CriticalDeviceDatabase services"));
     }
 
     #[test]
