@@ -571,14 +571,7 @@ pub(super) fn validate_power_password(
     } else {
         return Ok(());
     };
-    Err((
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse {
-            status: StatusCode::BAD_REQUEST.as_u16(),
-            error: error.into(),
-            details: None,
-        }),
-    ))
+    Err(ErrorResponse::reply(StatusCode::BAD_REQUEST, error))
 }
 
 struct PowerCredentials {
@@ -607,9 +600,9 @@ async fn resolve_power_credentials(
             )
             .await
             .map_err(|_| {
-                power_credentials_error(
+                ErrorResponse::reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not read image SSH settings".into(),
+                    "Could not read image SSH settings",
                 )
             })?
         } else {
@@ -626,14 +619,14 @@ async fn resolve_power_credentials(
         other => other,
     };
     if windows_ssh && saved.is_none() && requested_user.is_none() {
-        return Err(power_credentials_error(
+        return Err(ErrorResponse::reply(
             StatusCode::BAD_REQUEST,
-            "Enter an SSH username for Windows power actions".into(),
+            "Enter an SSH username for Windows power actions",
         ));
     }
     let username =
         power_ssh_user(requested_user.or_else(|| saved.as_ref().map(|(user, _)| user.as_str())))
-            .map_err(|message| power_credentials_error(StatusCode::BAD_REQUEST, message))?;
+            .map_err(|message| ErrorResponse::reply(StatusCode::BAD_REQUEST, message))?;
     let password = requested_password.or_else(|| {
         saved.and_then(|(user, password)| (user == username).then_some(password).flatten())
     });
@@ -642,17 +635,6 @@ async fn resolve_power_credentials(
         password,
         windows_ssh,
     })
-}
-
-fn power_credentials_error(status: StatusCode, error: String) -> (StatusCode, Json<ErrorResponse>) {
-    (
-        status,
-        Json(ErrorResponse {
-            status: status.as_u16(),
-            error,
-            details: None,
-        }),
-    )
 }
 
 async fn run_immediate_power(
@@ -922,6 +904,37 @@ impl Serialize for ErrorResponse {
     }
 }
 
+impl ErrorResponse {
+    /// Build a handler error whose HTTP status and body status always agree.
+    pub(crate) fn reply(status: StatusCode, error: impl Into<String>) -> (StatusCode, Json<Self>) {
+        Self::reply_with_optional_details(status, error, None)
+    }
+
+    /// Like [`ErrorResponse::reply`], adding `details.reason` to the body.
+    pub(crate) fn reply_with_details(
+        status: StatusCode,
+        error: impl Into<String>,
+        details: impl Into<String>,
+    ) -> (StatusCode, Json<Self>) {
+        Self::reply_with_optional_details(status, error, Some(details.into()))
+    }
+
+    fn reply_with_optional_details(
+        status: StatusCode,
+        error: impl Into<String>,
+        details: Option<String>,
+    ) -> (StatusCode, Json<Self>) {
+        (
+            status,
+            Json(Self {
+                status: status.as_u16(),
+                error: error.into(),
+                details,
+            }),
+        )
+    }
+}
+
 impl IntoResponse for ErrorResponse {
     fn into_response(self) -> Response {
         (
@@ -952,23 +965,15 @@ async fn load_control_client(
         .await
         .map_err(|e| {
             error!("Failed to get client {}: {}", client_id, e);
-            (
+            ErrorResponse::reply(
                 StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: StatusCode::NOT_FOUND.as_u16(),
-                    error: format!("Client not found: {}", client_id),
-                    details: None,
-                }),
+                format!("Client not found: {}", client_id),
             )
         })?
         .ok_or_else(|| {
-            (
+            ErrorResponse::reply(
                 StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: StatusCode::NOT_FOUND.as_u16(),
-                    error: format!("Client not found: {}", client_id),
-                    details: None,
-                }),
+                format!("Client not found: {}", client_id),
             )
         })?;
 
@@ -1050,28 +1055,15 @@ async fn run_power_request(
     if ip.is_empty() {
         let error_msg = format!("IP address not found for '{}'", client.name);
         error!("{}", error_msg);
-        return Err((
+        return Err(ErrorResponse::reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: error_msg,
-                details: None,
-            }),
+            error_msg,
         ));
     }
 
     let master_os = resolve_master_os(&state.db_pool, &client.master)
         .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error,
-                    details: None,
-                }),
-            )
-        })?;
+        .map_err(|error| ErrorResponse::reply(StatusCode::BAD_REQUEST, error))?;
 
     validate_power_password(request.ssh_password.as_deref(), &master_os, delay_minutes)?;
     let credentials = resolve_power_credentials(
@@ -1111,13 +1103,10 @@ async fn run_power_request(
                     client.name,
                     e
                 );
-                (
+                ErrorResponse::reply_with_details(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to schedule {} operation", action.as_str()),
-                        details: Some(e.to_string()),
-                    }),
+                    format!("Failed to schedule {} operation", action.as_str()),
+                    e.to_string(),
                 )
             })?;
 
@@ -1183,13 +1172,9 @@ async fn run_power_request(
             }
             Err(e) => {
                 error!("Failed to execute SSH: {}", e);
-                return Err((
+                return Err(ErrorResponse::reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to execute SSH: {}", e),
-                        details: None,
-                    }),
+                    format!("Failed to execute SSH: {}", e),
                 ));
             }
         };
@@ -1218,14 +1203,7 @@ async fn run_power_request(
     }
 
     if !success {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                status: 502,
-                error: message,
-                details: None,
-            }),
-        ));
+        return Err(ErrorResponse::reply(StatusCode::BAD_GATEWAY, message));
     }
     Ok(Json(ControlOperationResponse {
         success,
@@ -1767,28 +1745,15 @@ pub async fn remote_desktop_client(
     if ip.is_empty() {
         let error_msg = format!("IP address not found for '{}'", client.name);
         error!("{}", error_msg);
-        return Err((
+        return Err(ErrorResponse::reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: error_msg,
-                details: None,
-            }),
+            error_msg,
         ));
     }
 
     let master_os = resolve_master_os(&state.db_pool, &client.master)
         .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error,
-                    details: None,
-                }),
-            )
-        })?;
+        .map_err(|error| ErrorResponse::reply(StatusCode::BAD_REQUEST, error))?;
     let username = request.username.unwrap_or_else(|| {
         if master_os == "linux" {
             "diskless".into()
@@ -1806,15 +1771,9 @@ pub async fn remote_desktop_client(
         || password.contains(['\r', '\n', '\0'])
         || port == 0
     {
-        return Err((
+        return Err(ErrorResponse::reply(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error:
-                    "Enter an RDP username and password (password must not contain line breaks)."
-                        .into(),
-                details: None,
-            }),
+            "Enter an RDP username and password (password must not contain line breaks).",
         ));
     }
     let protocol_used = "RDP".to_string();
@@ -1852,14 +1811,7 @@ pub async fn remote_desktop_client(
     }
 
     if !success {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                status: 502,
-                error: message,
-                details: None,
-            }),
-        ));
+        return Err(ErrorResponse::reply(StatusCode::BAD_GATEWAY, message));
     }
     Ok(Json(RemoteDesktopResponse {
         success,
@@ -1889,24 +1841,17 @@ pub async fn cancel_operation(
                 "Failed to query scheduled operation {}: {}",
                 operation_id, e
             );
-            (
+            ErrorResponse::reply_with_details(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to query scheduled operation".to_string(),
-                    details: Some(e.to_string()),
-                }),
+                "Failed to query scheduled operation",
+                e.to_string(),
             )
         })?;
 
     let Some((current_result,)) = existing else {
-        return Err((
+        return Err(ErrorResponse::reply(
             StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                status: StatusCode::NOT_FOUND.as_u16(),
-                error: format!("Scheduled operation {} not found", operation_id),
-                details: None,
-            }),
+            format!("Scheduled operation {} not found", operation_id),
         ));
     };
 
@@ -1914,17 +1859,12 @@ pub async fn cancel_operation(
         .as_deref()
         .is_some_and(|result| result != "pending")
     {
-        return Err((
+        return Err(ErrorResponse::reply(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: StatusCode::CONFLICT.as_u16(),
-
-                error: format!(
-                    "Scheduled operation {} is already finalized and cannot be cancelled",
-                    operation_id
-                ),
-                details: None,
-            }),
+            format!(
+                "Scheduled operation {} is already finalized and cannot be cancelled",
+                operation_id
+            ),
         ));
     }
 
@@ -1941,13 +1881,10 @@ pub async fn cancel_operation(
                 "Failed to cancel scheduled operation {} in database: {}",
                 operation_id, e
             );
-            (
+            ErrorResponse::reply_with_details(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to cancel scheduled operation".to_string(),
-                    details: Some(e.to_string()),
-                }),
+                "Failed to cancel scheduled operation",
+                e.to_string(),
             )
         })?;
 
@@ -1978,25 +1915,19 @@ pub async fn get_audit_logs(
     let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));
     let logs = audit_logger.query_logs(&filter).await.map_err(|e| {
         error!("Failed to query audit logs: {}", e);
-        (
+        ErrorResponse::reply_with_details(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to query audit logs".to_string(),
-                details: Some(e.to_string()),
-            }),
+            "Failed to query audit logs",
+            e.to_string(),
         )
     })?;
 
     let total = audit_logger.count_logs(&filter).await.map_err(|e| {
         error!("Failed to count audit logs: {}", e);
-        (
+        ErrorResponse::reply_with_details(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to count audit logs".to_string(),
-                details: Some(e.to_string()),
-            }),
+            "Failed to count audit logs",
+            e.to_string(),
         )
     })?;
 
@@ -2025,13 +1956,10 @@ pub async fn get_audit_events(
     let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));
     let events = audit_logger.query_events(&filter).await.map_err(|e| {
         error!("Failed to query audit events: {}", e);
-        (
+        ErrorResponse::reply_with_details(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to query audit events".to_string(),
-                details: Some(e.to_string()),
-            }),
+            "Failed to query audit events",
+            e.to_string(),
         )
     })?;
 
@@ -2052,13 +1980,10 @@ pub async fn get_scheduled_operations(
         .await
         .map_err(|e| {
             error!("Failed to query scheduled operations: {}", e);
-            (
+            ErrorResponse::reply_with_details(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to query scheduled operations".to_string(),
-                    details: Some(e.to_string()),
-                }),
+                "Failed to query scheduled operations",
+                e.to_string(),
             )
         })?;
 
