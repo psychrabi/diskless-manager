@@ -22,6 +22,10 @@ use crate::api::handlers::{
     client_boot_diagnostics::get_boot_diagnostics,
     client_chap::rotate_client_chap,
     client_delete::delete_client,
+    client_groups::{
+        create_client_group, delete_client_group, list_client_groups, set_client_group,
+        update_client_group,
+    },
     client_network_diagnostics,
     client_personalization::{delete_personalization, get_personalization, put_personalization},
     client_storage::delete_client_writeback,
@@ -376,6 +380,15 @@ pub fn create_app(state: AppState) -> Router {
 fn client_routes() -> Router<AppState> {
     Router::new()
         .route("/api/clients", get(list_clients).post(create_client))
+        .route(
+            "/api/groups",
+            get(list_client_groups).post(create_client_group),
+        )
+        .route(
+            "/api/groups/{id}",
+            put(update_client_group).delete(delete_client_group),
+        )
+        .route("/api/clients/{id}/group", put(set_client_group))
         .route(
             "/api/clients/{id}",
             get(get_client).put(update_client).delete(delete_client),

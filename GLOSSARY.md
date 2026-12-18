@@ -4,6 +4,18 @@ Terms for managing shared Windows images and the clients that boot from them.
 
 ## Language
 
+**Client group**:
+A named set of clients that take their image snapshot, writeback policy, game disks and IP range from the group. A member takes them at its next boot, or at once when it is powered off.
+_Avoid_: profile or template; the group is the source of the settings, not a one-time default.
+
+**Game disk version**:
+A published state of a game disk that client clones are created from. Exactly one version is current.
+_Avoid_: snapshot, when the published, selectable state is meant.
+
+**Update client**:
+The one client that holds a game disk's writable working copy while a new game disk version is prepared.
+_Avoid_: master PC.
+
 **Windows boot network driver**:
 A Windows network-adapter driver needed during startup to keep a diskless client connected to its iSCSI boot disk.
 _Avoid_: NIC driver, when referring specifically to the driver’s boot-time role.

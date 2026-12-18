@@ -415,6 +415,11 @@ async fn enroll_client(
                         lock_client_id,
                         Some(std::time::Duration::from_secs(2)),
                         async move {
+                            // The client is not connected yet: take its
+                            // group's settings and current game versions
+                            // before its storage is made ready.
+                            crate::application::group_sync::prepare_boot(&task_state, &client_id)
+                                .await;
                             let result = crate::application::client_boot::ensure_client_boot_ready(
                                 &task_state,
                                 &client_id,
