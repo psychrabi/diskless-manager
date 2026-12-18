@@ -54,6 +54,7 @@ import { DangerZone } from "./ClientForm/DangerZone";
 import { FormSection } from "./ClientForm/FormSection";
 import { NvmeSection } from "./ClientForm/NvmeSection";
 import { useClientNvmeExport } from "./ClientForm/useClientNvmeExport";
+import { buildClientRequest, buildClientUpdate } from "./ClientForm/clientRequest";
 import { WindowsIdentitySection } from "./ClientForm/WindowsIdentitySection";
 
 // Each opened client owns its form and asynchronous status state. Responses
@@ -194,18 +195,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
   }, [client?.id, isOpen]);
 
   const onSubmit = async (data) => {
-    let request = {
-      name: data.name,
-      mac: data.mac,
-      ip: data.ip,
-      master: data.master,
-      snapshot: data.snapshot || null,
-      keep_writeback: data.keep_writeback,
-      use_game_disk: data.use_game_disk,
-      game_disks: data.game_disks || [],
-      enabled: data.enabled ?? true,
-      ...(chapFeatureEnabled ? { chap_enabled: Boolean(data.chap_enabled) } : {}),
-    };
+    let request = buildClientRequest(data, chapFeatureEnabled);
     try {
       let driverMessage = "";
       // Driver preparation can hand back a different image than the one the form
@@ -289,29 +279,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
         savedClientId = created?.id ?? null;
         success("Client Management", `Client ${data.name} added successfully.${driverMessage}`);
       } else {
-        const editableFields = [
-          "name",
-          "mac",
-          "ip",
-          "keep_writeback",
-          "use_game_disk",
-          "game_disks",
-          "chap_enabled",
-          "enabled",
-        ];
-        const update = Object.fromEntries(
-          editableFields
-            .filter((field) => dirtyFields[field])
-            .map((field) => [field, request[field]]),
-        );
-        if (
-          preparedAssignment ||
-          dirtyFields.master ||
-          dirtyFields.snapshot
-        ) {
-          update.master = request.master;
-          update.snapshot = request.snapshot;
-        }
+        const update = buildClientUpdate(request, dirtyFields, preparedAssignment);
         await updateClient(client.id, update);
         // The plan lives in its own endpoint, so it is submitted only when the
         // dialog changed it and only for a Windows-assigned client.
