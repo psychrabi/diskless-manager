@@ -270,11 +270,11 @@ pub async fn save_settings(
 
 /// Persist `settings` and publish them to the running server.
 ///
-/// Every settings write goes through here. The serialized settings are merged
-/// into the stored configuration so keys kept only there, such as
-/// `zpool_name`, survive. The database is written first; the runtime snapshot
-/// and in-memory settings change only after it succeeds. The TOML mirror next
-/// to the config file is best effort and a failure there is logged.
+/// Every settings handler in this module writes through here. The serialized
+/// settings are merged into the stored configuration so keys kept only there,
+/// such as `zpool_name`, survive. The database is written first; the runtime
+/// snapshot and in-memory settings change only after it succeeds. The TOML
+/// mirror next to the config file is best effort and a failure there is logged.
 async fn commit_settings(
     state: &AppState,
     settings: crate::core::config::Settings,
