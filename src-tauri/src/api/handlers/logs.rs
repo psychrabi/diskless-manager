@@ -2,6 +2,9 @@ use axum::{extract::Query, http::StatusCode, Json};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::error::AppError;
+use crate::infrastructure::command;
+
 #[derive(Deserialize)]
 pub struct LogsQuery {
     unit: Option<String>,
@@ -9,51 +12,102 @@ pub struct LogsQuery {
     date: Option<String>,
 }
 
+/// Run a synchronous log operation off the request worker.
+///
+/// Validation failures become 400; I/O, command, and join failures are
+/// logged with `context` and reported as a bare 500.
+async fn blocking_log_operation<T, F>(context: &'static str, operation: F) -> Result<T, StatusCode>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(AppError::Validation(message))) => {
+            tracing::warn!(%message, "{context}");
+            Err(StatusCode::BAD_REQUEST)
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "{context}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        Err(error) => {
+            tracing::error!(%error, "{context}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+/// Return one managed service's journal (`unit`) or the application log for
+/// `date` (today when omitted).
 pub async fn get_logs(
     Query(params): Query<LogsQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let unit = params.unit;
     let lines = params.lines.unwrap_or(50);
-    let date = params.date;
-
-    // journalctl/file reads are synchronous; keep them off the request worker.
-    let logs = tokio::task::spawn_blocking(move || match unit.as_deref() {
-        // Fetch logs for a specific systemd unit
+    let logs = match params.unit {
         Some(unit) => {
-            crate::infrastructure::command::read_service_logs(unit, lines).unwrap_or_default()
+            blocking_log_operation("failed to read service logs", move || {
+                command::read_service_logs(&unit, lines)
+            })
+            .await?
         }
-        // Fetch app logs
-        None => crate::infrastructure::command::read_logs_for_date(date.as_deref()),
-    })
-    .await
-    .unwrap_or_default();
-
+        None => {
+            blocking_log_operation("failed to read application logs", move || {
+                command::read_logs_for_date(params.date.as_deref())
+            })
+            .await?
+        }
+    };
     Ok(Json(json!({ "text": logs })))
 }
 
 pub async fn list_log_dates() -> Result<Json<serde_json::Value>, StatusCode> {
-    let dates = tokio::task::spawn_blocking(crate::infrastructure::command::list_log_dates)
-        .await
-        .unwrap_or_default();
+    let dates = blocking_log_operation("failed to list log dates", command::list_log_dates).await?;
     Ok(Json(json!({ "dates": dates })))
 }
 
 pub async fn clear_logs() -> Result<Json<serde_json::Value>, StatusCode> {
-    match crate::infrastructure::command::clear_logs() {
-        Ok(_) => {
-            log::info!("Logs cleared by user");
-            Ok(Json(json!({ "message": "Logs cleared successfully" })))
-        }
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    blocking_log_operation("failed to clear logs", command::clear_logs).await?;
+    tracing::info!("logs cleared by user");
+    Ok(Json(json!({ "message": "Logs cleared successfully" })))
 }
 
 pub async fn clear_all_logs() -> Result<Json<serde_json::Value>, StatusCode> {
-    match crate::infrastructure::command::clear_all_logs() {
-        Ok(_) => {
-            log::info!("All logs cleared by user");
-            Ok(Json(json!({ "message": "All logs cleared successfully" })))
-        }
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    blocking_log_operation("failed to clear all logs", command::clear_all_logs).await?;
+    tracing::info!("all logs cleared by user");
+    Ok(Json(json!({ "message": "All logs cleared successfully" })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn log_operations_map_validation_to_bad_request_and_failures_to_server_errors() {
+        let invalid = blocking_log_operation::<(), _>("test", || {
+            Err(AppError::Validation("bad date".into()))
+        })
+        .await;
+        assert_eq!(invalid, Err(StatusCode::BAD_REQUEST));
+
+        let failed = blocking_log_operation::<(), _>("test", || {
+            Err(AppError::Io(std::io::Error::other("disk gone")))
+        })
+        .await;
+        assert_eq!(failed, Err(StatusCode::INTERNAL_SERVER_ERROR));
+
+        let read = blocking_log_operation("test", || Ok("text")).await;
+        assert_eq!(read, Ok("text"));
+    }
+
+    #[tokio::test]
+    async fn unknown_log_units_are_rejected_without_running_journalctl() {
+        let response = get_logs(Query(LogsQuery {
+            unit: Some("../../etc/shadow".into()),
+            lines: None,
+            date: None,
+        }))
+        .await;
+        assert_eq!(response.err(), Some(StatusCode::BAD_REQUEST));
     }
 }

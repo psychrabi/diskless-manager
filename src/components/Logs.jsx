@@ -21,7 +21,8 @@ const Logs = () => {
   }, [fetchServices, services]);
 
   useEffect(() => {
-    if (logUnit) {
+    // App logs load through AppLogs; only service units use the journal.
+    if (logUnit && logUnit !== "app_log") {
       fetchLogs(logUnit);
     }
   }, [logUnit, fetchLogs]);
