@@ -7,7 +7,6 @@ use axum::{
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 use crate::{
@@ -37,17 +36,7 @@ pub(crate) async fn setup() -> (AppState, Router, String, String) {
         .await
         .unwrap()
         .token;
-    let state = AppState {
-        config: crate::config::RuntimeConfig::default(),
-        client_mutations: crate::state::ClientMutationLocks::default(),
-        settings: Arc::new(RwLock::new(crate::core::config::Settings::default())),
-        db_pool: pool.clone(),
-        config_path: std::path::PathBuf::new(),
-        client_ips: Arc::new(RwLock::new(Vec::new())),
-        metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-        ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
-        application: Arc::new(crate::application::ApplicationServices::new(pool)),
-    };
+    let state = AppState::for_tests(pool);
     let app = super::routes::create_app(state.clone());
     (state, app, admin, user)
 }

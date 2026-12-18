@@ -638,15 +638,10 @@ async fn fixture() -> Fixture {
     settings.dhcp.next_server_ip = "192.0.2.1".into();
 
     let state = AppState {
-        config: crate::config::RuntimeConfig::default(),
-        client_mutations: crate::state::ClientMutationLocks::default(),
         settings: Arc::new(tokio::sync::RwLock::new(settings)),
-        db_pool: pool,
         config_path: root.path().join("config.json"),
-        client_ips: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-        metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-        ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
         application,
+        ..AppState::for_tests(pool)
     };
     let app = crate::api::routes::create_app(state.clone());
     let boot_app = crate::api::enroll::enroll_router(state.clone());

@@ -2048,19 +2048,7 @@ mod power_request_tests {
             .execute(&pool)
             .await
             .unwrap();
-        AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: Arc::new(tokio::sync::RwLock::new(
-                crate::core::config::Settings::default(),
-            )),
-            db_pool: pool.clone(),
-            config_path: PathBuf::new(),
-            client_ips: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
-            application: Arc::new(crate::application::ApplicationServices::new(pool)),
-        }
+        AppState::for_tests(pool)
     }
 
     fn admin() -> Claims {

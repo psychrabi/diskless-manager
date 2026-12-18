@@ -25,6 +25,25 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// State over `pool` with default settings and production service wiring.
+    ///
+    /// Tests override individual fields with struct update syntax when they
+    /// need custom settings, paths, or fake storage backends.
+    #[cfg(test)]
+    pub(crate) fn for_tests(pool: SqlitePool) -> Self {
+        Self {
+            config: crate::config::RuntimeConfig::default(),
+            client_mutations: ClientMutationLocks::default(),
+            settings: Arc::new(RwLock::new(Settings::default())),
+            db_pool: pool.clone(),
+            config_path: PathBuf::new(),
+            client_ips: Arc::new(RwLock::new(Vec::new())),
+            metrics_collector: Arc::new(MetricsCollector::default()),
+            ssh_executor: Arc::new(SshExecutor::new()),
+            application: Arc::new(ApplicationServices::new(pool)),
+        }
+    }
+
     pub fn hardware_identity_service(
         &self,
     ) -> crate::application::hardware_identity_service::HardwareIdentityService {
