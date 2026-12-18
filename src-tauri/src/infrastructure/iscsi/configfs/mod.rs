@@ -89,7 +89,7 @@ fn identifier(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_spec(spec: &IscsiTargetSpec) -> Result<()> {
+pub(super) fn validate_spec(spec: &IscsiTargetSpec) -> Result<()> {
     identifier(&spec.target_iqn)?;
     ensure!(spec.target_iqn.starts_with("iqn."), "invalid target IQN");
     if let Some(initiator) = &spec.initiator_iqn {
@@ -104,15 +104,9 @@ fn validate_spec(spec: &IscsiTargetSpec) -> Result<()> {
         !spec.luns.is_empty() && spec.luns.len() <= 256,
         "invalid LUN count"
     );
-    let mut numbers = std::collections::HashSet::new();
-    let mut names = std::collections::HashSet::new();
+    spec.validate_luns()?;
     for lun in &spec.luns {
         identifier(&lun.backstore)?;
-        lun.validate()?;
-        ensure!(
-            lun.lun <= 65535 && numbers.insert(lun.lun) && names.insert(&lun.backstore),
-            "invalid or duplicate LUN/backstore"
-        );
         let path = lun.block_device.to_str().context("invalid device path")?;
         ensure!(
             path.bytes()
