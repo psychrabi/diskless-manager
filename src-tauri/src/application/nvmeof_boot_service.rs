@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NvmeOfBootPreparation {
@@ -20,6 +20,23 @@ pub struct NvmeOfBootPreparation {
     pub boot_uri: String,
     pub ipxe_script: String,
     pub export: NvmeOfExportStatus,
+}
+
+/// The requested client does not exist; handlers report it as 404.
+#[derive(Debug, thiserror::Error)]
+#[error("client not found: {0}")]
+pub struct NvmeOfClientNotFound(pub String);
+
+/// Run a synchronous configfs operation off the async request worker.
+async fn configfs<T, F>(operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .context("NVMe target configfs worker failed")?
+        .map_err(anyhow::Error::msg)
 }
 
 #[derive(Clone)]
@@ -33,6 +50,16 @@ impl NvmeOfBootService {
         Self { clients, sessions }
     }
 
+    async fn client(
+        &self,
+        id: &ClientId,
+    ) -> Result<crate::persistence::repositories::client::NvmeOfClient> {
+        self.clients
+            .find_nvmeof_client(id)
+            .await?
+            .ok_or_else(|| NvmeOfClientNotFound(id.to_string()).into())
+    }
+
     /// Prepare an existing client for an experimental Windows NVMe/TCP boot.
     ///
     /// This is intentionally opt-in and does not modify the client's normal
@@ -40,11 +67,7 @@ impl NvmeOfBootService {
     /// NVMe/TCP and then returned to the existing iSCSI path without a database
     /// migration or destructive reprovisioning step.
     pub async fn prepare(&self, id: &ClientId, server_ip: &str) -> Result<NvmeOfBootPreparation> {
-        let client = self
-            .clients
-            .find_nvmeof_client(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("client not found: {id}"))?;
+        let client = self.client(id).await?;
 
         if client.enabled == 0 {
             bail!("client is disabled: {}", client.name);
@@ -68,8 +91,10 @@ impl NvmeOfBootService {
             })?;
 
         let nqn = nqn_for_client(&client.name);
-        let export = ensure_export(&nqn, Path::new(block_device))
-            .map_err(anyhow::Error::msg)
+        let device = PathBuf::from(block_device);
+        let export_nqn = nqn.clone();
+        let export = configfs(move || ensure_export(&export_nqn, &device))
+            .await
             .with_context(|| {
                 format!("failed to export client '{}' through NVMe/TCP", client.name)
             })?;
@@ -87,24 +112,18 @@ impl NvmeOfBootService {
     /// Inspect the experimental export for an existing client without changing
     /// either the NVMe target or the normal iSCSI configuration.
     pub async fn inspect(&self, id: &ClientId) -> Result<NvmeOfExportStatus> {
-        let client = self
-            .clients
-            .find_nvmeof_client(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("client not found: {id}"))?;
+        let client = self.client(id).await?;
 
-        inspect_export(&nqn_for_client(&client.name)).map_err(anyhow::Error::msg)
+        let nqn = nqn_for_client(&client.name);
+        configfs(move || inspect_export(&nqn)).await
     }
 
     /// Remove only the experimental NVMe/TCP export. The ZVOL and iSCSI target
     /// are deliberately left intact.
     pub async fn remove(&self, id: &ClientId) -> Result<()> {
-        let client = self
-            .clients
-            .find_nvmeof_client(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("client not found: {id}"))?;
+        let client = self.client(id).await?;
 
-        remove_export(&nqn_for_client(&client.name)).map_err(anyhow::Error::msg)
+        let nqn = nqn_for_client(&client.name);
+        configfs(move || remove_export(&nqn)).await
     }
 }

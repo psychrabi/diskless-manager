@@ -1,33 +1,53 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
     Json,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::Value;
 
-use crate::{domain::ClientId, state::AppState};
+use crate::{
+    api::error::{api_error, ApiResult},
+    application::nvmeof_boot_service::NvmeOfClientNotFound,
+    domain::ClientId,
+    state::AppState,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct PrepareNvmeOfBootRequest {
     pub server_ip: String,
 }
 
-#[derive(Debug, Serialize)]
-pub struct NvmeOfApiError {
-    pub error: String,
+type NvmeOfApiError = (StatusCode, Json<Value>);
+
+fn bad_request(message: impl Into<String>) -> NvmeOfApiError {
+    api_error(StatusCode::BAD_REQUEST, message, Value::Null)
 }
 
-impl IntoResponse for NvmeOfApiError {
-    fn into_response(self) -> axum::response::Response {
-        (StatusCode::BAD_REQUEST, Json(self)).into_response()
+/// Map a service failure: a missing client is 404, a database failure is a
+/// logged 500 without its details, and anything else (disabled client,
+/// active Super session, missing block device, configfs refusal) is 409.
+fn service_error(error: anyhow::Error) -> NvmeOfApiError {
+    if error
+        .chain()
+        .any(|cause| cause.is::<NvmeOfClientNotFound>())
+    {
+        return api_error(StatusCode::NOT_FOUND, error.to_string(), Value::Null);
     }
+    if error.chain().any(|cause| cause.is::<sqlx::Error>()) {
+        tracing::error!(error = %format!("{error:#}"), "NVMe-oF database operation failed");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "NVMe-oF database operation failed",
+            Value::Null,
+        );
+    }
+    tracing::warn!(error = %format!("{error:#}"), "NVMe-oF operation failed");
+    api_error(StatusCode::CONFLICT, format!("{error:#}"), Value::Null)
 }
 
 fn client_id(value: String) -> Result<ClientId, NvmeOfApiError> {
-    ClientId::from_string(value).map_err(|error| NvmeOfApiError {
-        error: error.to_string(),
-    })
+    ClientId::from_string(value).map_err(|error| bad_request(error.to_string()))
 }
 
 async fn require_nvme_enabled(state: &AppState) -> Result<(), NvmeOfApiError> {
@@ -40,9 +60,11 @@ async fn require_nvme_enabled(state: &AppState) -> Result<(), NvmeOfApiError> {
     {
         Ok(())
     } else {
-        Err(NvmeOfApiError {
-            error: "Experimental NVMe target is disabled in System Settings".to_string(),
-        })
+        Err(api_error(
+            StatusCode::CONFLICT,
+            "Experimental NVMe target is disabled in System Settings",
+            Value::Null,
+        ))
     }
 }
 
@@ -54,15 +76,13 @@ pub async fn prepare_nvmeof_boot(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(request): Json<PrepareNvmeOfBootRequest>,
-) -> Result<Json<crate::application::NvmeOfBootPreparation>, NvmeOfApiError> {
+) -> ApiResult<Json<crate::application::NvmeOfBootPreparation>> {
     require_nvme_enabled(&state).await?;
     let _client_guard = state.client_mutations.lock_client(&id).await;
     let id = client_id(id)?;
     let server_ip = request.server_ip.trim();
     if server_ip.is_empty() {
-        return Err(NvmeOfApiError {
-            error: "server_ip cannot be empty".to_string(),
-        });
+        return Err(bad_request("server_ip cannot be empty"));
     }
 
     state
@@ -71,19 +91,14 @@ pub async fn prepare_nvmeof_boot(
         .prepare(&id, server_ip)
         .await
         .map(Json)
-        .map_err(|error| {
-            tracing::error!(client_id = %id, error = %error, "failed to prepare experimental NVMe-oF boot");
-            NvmeOfApiError {
-                error: error.to_string(),
-            }
-        })
+        .map_err(service_error)
 }
 
 /// GET /api/clients/{id}/nvmeof
 pub async fn inspect_nvmeof_boot(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<crate::infrastructure::nvmeof::NvmeOfExportStatus>, NvmeOfApiError> {
+) -> ApiResult<Json<crate::infrastructure::nvmeof::NvmeOfExportStatus>> {
     require_nvme_enabled(&state).await?;
     let id = client_id(id)?;
     state
@@ -92,9 +107,7 @@ pub async fn inspect_nvmeof_boot(
         .inspect(&id)
         .await
         .map(Json)
-        .map_err(|error| NvmeOfApiError {
-            error: error.to_string(),
-        })
+        .map_err(service_error)
 }
 
 /// DELETE /api/clients/{id}/nvmeof
@@ -104,7 +117,10 @@ pub async fn inspect_nvmeof_boot(
 pub async fn remove_nvmeof_boot(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, NvmeOfApiError> {
+) -> ApiResult<StatusCode> {
+    // Share the per-client lock with prepare so an export is never removed
+    // while another request is still building it.
+    let _client_guard = state.client_mutations.lock_client(&id).await;
     let id = client_id(id)?;
     state
         .application
@@ -112,7 +128,85 @@ pub async fn remove_nvmeof_boot(
         .remove(&id)
         .await
         .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|error| NvmeOfApiError {
-            error: error.to_string(),
-        })
+        .map_err(service_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn state(nvme_enabled: bool) -> AppState {
+        let state = AppState::for_tests(crate::test_support::migrated_memory_pool().await);
+        state
+            .settings
+            .write()
+            .await
+            .client_features
+            .enable_experimental_nvme_target = nvme_enabled;
+        state
+    }
+
+    fn status<T>(result: ApiResult<T>) -> StatusCode {
+        result.err().expect("request must fail").0
+    }
+
+    #[tokio::test]
+    async fn requests_report_invalid_input_disabled_feature_and_missing_clients_distinctly() {
+        let disabled = state(false).await;
+        assert_eq!(
+            status(inspect_nvmeof_boot(State(disabled), Path("pc".into())).await),
+            StatusCode::CONFLICT
+        );
+
+        let enabled = state(true).await;
+        let prepare = |server_ip: &str| PrepareNvmeOfBootRequest {
+            server_ip: server_ip.into(),
+        };
+        assert_eq!(
+            status(
+                prepare_nvmeof_boot(
+                    State(enabled.clone()),
+                    Path("pc".into()),
+                    Json(prepare(" "))
+                )
+                .await
+            ),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(
+                prepare_nvmeof_boot(
+                    State(enabled.clone()),
+                    Path("missing".into()),
+                    Json(prepare("192.0.2.1"))
+                )
+                .await
+            ),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(inspect_nvmeof_boot(State(enabled.clone()), Path("missing".into())).await),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(remove_nvmeof_boot(State(enabled), Path("missing".into())).await),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_an_in_flight_mutation_of_the_same_client() {
+        let state = state(true).await;
+        let guard = state.client_mutations.lock_client("pc").await;
+
+        let removal = tokio::spawn(remove_nvmeof_boot(State(state.clone()), Path("pc".into())));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !removal.is_finished(),
+            "removal must wait for the client lock"
+        );
+
+        drop(guard);
+        assert_eq!(status(removal.await.unwrap()), StatusCode::NOT_FOUND);
+    }
 }
