@@ -12,7 +12,11 @@ use serde::Serialize;
 use std::process::Command;
 
 use crate::{
-    application::image_service::{ImageService, SuperMasterAssignmentReserved},
+    api::error::{api_error, ApiResult},
+    application::{
+        client_boot::{self, InventoryBootError},
+        image_service::{ImageService, SuperMasterAssignmentReserved},
+    },
     core::client::{Client, ClientManager, CreateClientRequest, UpdateClientRequest},
     domain::storage::{ClientStorage, ClientStorageSpec, StorageSource, StorageVolume},
     persistence::repositories::image::ImageRepository,
@@ -2252,110 +2256,32 @@ pub async fn exit_legacy_super(
 // Delete client
 // ============================================================================
 
-/// Ask a client to boot WinPE for NIC inventory on its next enrollment.
-///
-/// The flag is consumed when the PXE handler dispatches the inventory boot, so
-/// the boot after that returns to normal dispatch. A provisioned client may
-/// request one too: a shared Windows image revision only carries the Boot NICs
-/// that were inventoried before it was prepared, so a machine with a different
-/// adapter must report its Boot NIC before the server can widen that revision.
-/// The dispatcher serves the inventory script before storage readiness, so this
-/// request never creates, exposes or changes the client's iSCSI target.
+/// Queue a one-shot WinPE inventory boot without changing the client's storage.
 pub async fn request_inventory_boot(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let manager = ClientManager::new(state.db_pool.clone());
-    let existing = manager.get(&id).await.map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                status: 404,
-                error: format!("Client not found: {}", id),
-            }),
-        )
-    })?;
-    // An open installation session owns this client's next boot. An inventory
-    // request would divert the installer that is still writing the image.
-    let active_installation =
-        crate::persistence::repositories::installation::InstallationRepository::new(
-            state.db_pool.clone(),
-        )
-        .active(existing.id.as_str())
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: format!("Failed to check installation sessions for: {}", id),
-                }),
-            )
-        })?;
-    if active_installation.is_some() {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "client has an open installation session; finish or close it before requesting an inventory boot"
-                    .to_string(),
-            }),
-        ));
-    }
-    // A Super session also owns the client's next boot: WinPE inventory would
-    // replace the session's image boot. The repository re-checks this and the
-    // installation session atomically with the write, so a session that starts
-    // after this message-selecting read still cannot lose its boot.
-    let active_super: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM super_sessions WHERE client_id = ? AND state != 'completed')",
-    )
-    .bind(existing.id.as_str())
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: 500,
-                error: format!("Failed to check Super sessions for: {}", id),
-            }),
-        )
-    })?;
-    if active_super || existing.is_super_client() {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error:
-                    "client is in a Super session; finish it before requesting an inventory boot"
-                        .to_string(),
-            }),
-        ));
-    }
-    let requested = client::request_inventory_boot(&state.db_pool, &id)
+) -> ApiResult<Json<serde_json::Value>> {
+    let name = client_boot::request_inventory_boot(&state.db_pool, &id)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: format!("Failed to request inventory boot: {error}"),
-                }),
-            )
+            let status = match error {
+                InventoryBootError::NotFound(_) => StatusCode::NOT_FOUND,
+                InventoryBootError::InstallationOpen
+                | InventoryBootError::SuperOpen
+                | InventoryBootError::EligibilityChanged => StatusCode::CONFLICT,
+                InventoryBootError::Internal(source) => {
+                    tracing::error!(client_id = %id, error = %format_args!("{source:#}"), "inventory boot request failed");
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        source.to_string(),
+                        serde_json::Value::Null,
+                    );
+                }
+            };
+            api_error(status, error.to_string(), serde_json::Value::Null)
         })?;
-    if requested == 0 {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "client is no longer eligible for an inventory boot; finish or close its installation or Super session and retry"
-                    .to_string(),
-            }),
-        ));
-    }
-    tracing::info!(client_id = %id, "requested WinPE NIC inventory boot");
     Ok(Json(serde_json::json!({
-        "message": format!("Inventory boot requested for '{}'", existing.name),
+        "message": format!("Inventory boot requested for '{name}'"),
     })))
 }
 
@@ -2732,6 +2658,36 @@ mod error_contract_tests {
     }
 
     #[tokio::test]
+    async fn inventory_boot_refuses_a_direct_master_assignment_without_a_super_flag() {
+        let state = test_state().await;
+        let mut request = client_request("tank/image/windows");
+        request.snapshot = None;
+        let client = super::ClientManager::new(state.db_pool.clone())
+            .create(request)
+            .await
+            .unwrap();
+        let (status, error) = super::request_inventory_boot(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(client.id.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error.0["code"], "state_conflict");
+        assert!(error.0["message"]
+            .as_str()
+            .unwrap()
+            .contains("Super session"));
+        let requested: i64 =
+            sqlx::query_scalar("SELECT inventory_boot_requested FROM clients WHERE id = ?")
+                .bind(&client.id)
+                .fetch_one(&state.db_pool)
+                .await
+                .unwrap();
+        assert_eq!(requested, 0);
+    }
+
+    #[tokio::test]
     async fn inventory_boot_is_refused_while_an_installation_session_is_open() {
         let state = test_state().await;
         let client = super::ClientManager::new(state.db_pool.clone())
@@ -2772,18 +2728,20 @@ mod error_contract_tests {
         .err()
         .unwrap();
         assert_eq!(status, StatusCode::CONFLICT);
-        assert!(
-            error.0.error.contains("open installation session"),
-            "{:?}",
-            error.0.error
-        );
+        assert_eq!(error.0["code"], "state_conflict");
+        assert!(error.0["message"]
+            .as_str()
+            .unwrap()
+            .contains("open installation session"));
     }
 
     #[tokio::test]
     async fn inventory_boot_is_refused_while_a_super_session_is_open() {
         let state = test_state().await;
+        let mut request = client_request("tank/image/windows");
+        request.snapshot = Some("tank/image/windows@clean".into());
         let client = super::ClientManager::new(state.db_pool.clone())
-            .create(client_request("tank/image/windows"))
+            .create(request)
             .await
             .unwrap();
         sqlx::query(
@@ -2802,11 +2760,11 @@ mod error_contract_tests {
         .err()
         .unwrap();
         assert_eq!(status, StatusCode::CONFLICT);
-        assert!(
-            error.0.error.contains("Super session"),
-            "{:?}",
-            error.0.error
-        );
+        assert_eq!(error.0["code"], "state_conflict");
+        assert!(error.0["message"]
+            .as_str()
+            .unwrap()
+            .contains("Super session"));
     }
 
     #[tokio::test]

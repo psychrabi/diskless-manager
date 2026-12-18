@@ -1,9 +1,67 @@
 use crate::{
-    core::reconciliation::storage_spec_for_client, domain::ClientId, persistence::ClientRepository,
+    core::{client::ClientManager, reconciliation::storage_spec_for_client},
+    domain::ClientId,
+    persistence::{
+        repositories::{client, installation::InstallationRepository},
+        ClientRepository,
+    },
     state::AppState,
 };
 use anyhow::{Context, Result};
 use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InventoryBootError {
+    #[error("Client not found: {0}")]
+    NotFound(String),
+    #[error("client has an open installation session; finish or close it before requesting an inventory boot")]
+    InstallationOpen,
+    #[error("client is in a Super session; finish it before requesting an inventory boot")]
+    SuperOpen,
+    #[error("client is no longer eligible for an inventory boot; finish or close its installation or Super session and retry")]
+    EligibilityChanged,
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+/// Request one WinPE inventory boot for an enrolled client, provisioned or not.
+/// The PXE dispatcher consumes the flag; this never modifies client storage.
+/// Installation and Super sessions own the next boot until they close.
+pub(crate) async fn request_inventory_boot(
+    pool: &sqlx::SqlitePool,
+    client_id: &str,
+) -> Result<String, InventoryBootError> {
+    let existing = ClientManager::new(pool.clone())
+        .get(client_id)
+        .await
+        .map_err(|_| InventoryBootError::NotFound(client_id.to_owned()))?;
+    if InstallationRepository::new(pool.clone())
+        .active(&existing.id)
+        .await
+        .context("Failed to check installation sessions")?
+        .is_some()
+    {
+        return Err(InventoryBootError::InstallationOpen);
+    }
+    if client::has_open_super_session(pool, &existing.id)
+        .await
+        .context("Failed to check Super sessions")?
+        || existing.is_super_client()
+    {
+        return Err(InventoryBootError::SuperOpen);
+    }
+    // Re-check session ownership in the write. The lookups above only select
+    // the error to show, and cannot guarantee no session has opened since.
+    if client::request_inventory_boot(pool, client_id)
+        .await
+        .context("Failed to request inventory boot")?
+        == 0
+    {
+        return Err(InventoryBootError::EligibilityChanged);
+    }
+    tracing::info!(%client_id, "requested WinPE NIC inventory boot");
+    Ok(existing.name)
+}
 
 fn boot_server_ip(settings: &crate::core::config::Settings) -> String {
     let next = settings.dhcp.next_server_ip.trim();

@@ -714,6 +714,18 @@ pub(crate) async fn clear_idle_reset_on_policy_change(
     Ok(())
 }
 
+pub(crate) async fn has_open_super_session(
+    pool: &SqlitePool,
+    client_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM super_sessions WHERE client_id = ? AND state != 'completed')",
+    )
+    .bind(client_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Divert the client's next boot to WinPE NIC inventory.
 ///
 /// Eligibility is checked in the same statement as the write: an installation
