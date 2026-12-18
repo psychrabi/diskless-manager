@@ -7,6 +7,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 
+use crate::api::error::internal_status;
 use crate::state::AppState;
 
 /// Snapshot of cumulative ARC counters used to derive per-interval hit rates.
@@ -19,17 +20,6 @@ struct ArcCounterSample {
 
 static LAST_ARC_SAMPLE: OnceLock<Mutex<Option<ArcCounterSample>>> = OnceLock::new();
 
-/// Log a failure with its cause, then report it as a bare 500.
-///
-/// These handlers return bare statuses (the error middleware builds the JSON
-/// body), so the cause would otherwise be lost entirely.
-fn internal<E: std::fmt::Display>(context: &'static str) -> impl FnOnce(E) -> StatusCode {
-    move |error| {
-        tracing::error!(%error, "{context}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    }
-}
-
 pub async fn get_system_info(
     State(_state): State<AppState>,
 ) -> Result<Json<crate::commands::system::SystemInfo>, StatusCode> {
@@ -37,7 +27,7 @@ pub async fn get_system_info(
     crate::commands::system::get_system_info()
         .await
         .map(Json)
-        .map_err(internal("Failed to read system information"))
+        .map_err(internal_status("Failed to read system information"))
 }
 
 pub async fn get_server_status(
@@ -62,11 +52,11 @@ pub async fn get_server_status(
 
     let clients_count = count_clients(&state.db_pool)
         .await
-        .map_err(internal("Failed to count clients"))?;
+        .map_err(internal_status("Failed to count clients"))?;
 
     let images_count = count_available_images(&state.db_pool)
         .await
-        .map_err(internal("Failed to count images"))?;
+        .map_err(internal_status("Failed to count images"))?;
 
     let status = crate::commands::system::ServerStatus {
         initialized: true,
@@ -110,7 +100,7 @@ pub async fn check_dependencies(
     crate::commands::system::check_dependencies()
         .await
         .map(Json)
-        .map_err(internal("Failed to check dependencies"))
+        .map_err(internal_status("Failed to check dependencies"))
 }
 
 pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
@@ -120,9 +110,9 @@ pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
     let sync = Command::new("sync")
         .status()
         .await
-        .map_err(internal("Failed to run sync"))?;
+        .map_err(internal_status("Failed to run sync"))?;
     if !sync.success() {
-        return Err(internal("sync failed before dropping caches")(sync));
+        return Err(internal_status("sync failed before dropping caches")(sync));
     }
 
     let mut child = Command::new("sudo")
@@ -132,7 +122,7 @@ pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(internal("Failed to start cache drop"))?;
+        .map_err(internal_status("Failed to start cache drop"))?;
 
     let mut stdin = child
         .stdin
@@ -141,19 +131,19 @@ pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
     stdin
         .write_all(b"3\n")
         .await
-        .map_err(internal("Failed to request cache drop"))?;
+        .map_err(internal_status("Failed to request cache drop"))?;
     drop(stdin);
     let status = child
         .wait()
         .await
-        .map_err(internal("Failed to wait for cache drop"))?;
+        .map_err(internal_status("Failed to wait for cache drop"))?;
 
     if status.success() {
         Ok(Json(
             serde_json::json!({ "message": "Cache cleared successfully" }),
         ))
     } else {
-        Err(internal("Cache drop failed")(status))
+        Err(internal_status("Cache drop failed")(status))
     }
 }
 
@@ -161,7 +151,7 @@ pub async fn get_network_interfaces() -> Result<Json<Vec<String>>, StatusCode> {
     crate::commands::system::get_network_interfaces()
         .await
         .map(Json)
-        .map_err(internal("Failed to list network interfaces"))
+        .map_err(internal_status("Failed to list network interfaces"))
 }
 
 pub async fn get_interface_ip(
@@ -170,7 +160,7 @@ pub async fn get_interface_ip(
     crate::commands::system::get_interface_ip(name)
         .await
         .map(Json)
-        .map_err(internal("Failed to read interface address"))
+        .map_err(internal_status("Failed to read interface address"))
 }
 
 pub async fn detect_server_network(
@@ -178,7 +168,7 @@ pub async fn detect_server_network(
     crate::commands::system::detect_server_network()
         .await
         .map(Json)
-        .map_err(internal("Failed to detect server network"))
+        .map_err(internal_status("Failed to detect server network"))
 }
 
 pub async fn apply_network_settings(
@@ -203,7 +193,9 @@ pub async fn apply_network_settings(
 
     crate::platform::apply_static_network_config(interface, ip, prefix, gateway, dns)
         .await
-        .map_err(internal("Failed to apply static network configuration"))?;
+        .map_err(internal_status(
+            "Failed to apply static network configuration",
+        ))?;
 
     // Update related service configurations with the new static IP
     settings.tftp.server_ip = ip.clone();
@@ -233,11 +225,13 @@ pub async fn apply_network_settings(
     service_manager
         .generate_all_configs()
         .await
-        .map_err(internal("Failed to regenerate service configuration"))?;
+        .map_err(internal_status(
+            "Failed to regenerate service configuration",
+        ))?;
     service_manager
         .restart_all()
         .await
-        .map_err(internal("Failed to restart services"))?;
+        .map_err(internal_status("Failed to restart services"))?;
 
     Ok(Json(
         serde_json::json!({ "message": "Network settings applied and services updated successfully" }),
@@ -281,7 +275,7 @@ async fn commit_settings(
 ) -> Result<(), StatusCode> {
     let mut config = crate::config::get_config(&state.config);
     let updated =
-        serde_json::to_value(&settings).map_err(internal("Failed to serialize settings"))?;
+        serde_json::to_value(&settings).map_err(internal_status("Failed to serialize settings"))?;
     match (config.settings.as_object_mut(), updated.as_object()) {
         (Some(stored), Some(updated)) => {
             for (key, value) in updated {
@@ -292,7 +286,7 @@ async fn commit_settings(
     }
     crate::config::write_config(&state.db_pool, &config)
         .await
-        .map_err(internal("Failed to persist settings"))?;
+        .map_err(internal_status("Failed to persist settings"))?;
     crate::config::set_config(&state.config, &config);
 
     let toml_path = state.config_path.with_extension("toml");
