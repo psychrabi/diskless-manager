@@ -36,6 +36,10 @@ use crate::api::handlers::{
     dashboard::{get_client_io_metrics, get_client_overview, get_default_image},
     dhcp_reconciliation::{inspect_dhcp_reconciliation, repair_dhcp_reconciliation},
     disks::{create_pool, list_disks, pool_exists, rename_disk},
+    game_disks::{
+        activate_game_disk_version, discard_game_disk_update, save_game_disk_update,
+        start_game_disk_update,
+    },
     image_copy::{cancel_copy, copy_image, list_copies},
     image_versions::image_version_routes,
     images::{
@@ -616,6 +620,10 @@ fn system_routes() -> Router<AppState> {
         .route("/api/zfs/pools/stats", get(get_zpool_stats))
         .route("/api/zfs/datasets", get(list_datasets).post(create_dataset))
         .route("/api/zfs/game-disks", get(list_game_disks))
+        .route("/api/game-disks/update", post(start_game_disk_update))
+        .route("/api/game-disks/save", post(save_game_disk_update))
+        .route("/api/game-disks/discard", post(discard_game_disk_update))
+        .route("/api/game-disks/activate", post(activate_game_disk_version))
         .route("/api/zfs/datasets/{*dataset}", delete(delete_dataset))
         .route("/api/dashboard/clients", get(get_client_overview))
         .route(

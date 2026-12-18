@@ -45,6 +45,9 @@ pub struct StorageService {
     test_game_masters: Option<Vec<GameMaster>>,
     #[cfg(test)]
     test_game_clones: Option<Arc<std::sync::Mutex<Vec<GameCloneRecord>>>>,
+    /// In-memory ZFS user properties, keyed by `(dataset, property)`.
+    #[cfg(test)]
+    test_props: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), String>>>,
 }
 
 /// A game "master" volume: an administrator-managed ZVOL holding game
@@ -68,6 +71,35 @@ pub struct GameCloneRecord {
     pub client_id: String,
     /// Full clone dataset.
     pub clone_dataset: String,
+    /// The clone is the working copy of an open game-disk update session.
+    pub update_session: bool,
+}
+
+/// A published version of a game disk that client clones are created from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GameVersion {
+    /// Snapshot clones are created from, e.g. `pool/games/steam-gv-170@diskless-game-base`.
+    pub snapshot: String,
+    pub label: String,
+    /// Creation time in seconds since the Unix epoch, when known.
+    pub created: Option<i64>,
+    pub current: bool,
+}
+
+/// Whether `snapshot` is a version of game master `master`: its original
+/// base snapshot or the base snapshot of one of its saved version datasets.
+pub fn is_game_version_snapshot(master: &str, snapshot: &str) -> bool {
+    let Some((dataset, name)) = snapshot.split_once('@') else {
+        return false;
+    };
+    if name != StorageService::GAME_BASE_SNAPSHOT {
+        return false;
+    }
+    dataset == master
+        || dataset
+            .strip_prefix(master)
+            .and_then(|rest| rest.strip_prefix(StorageService::GAME_VERSION_INFIX))
+            .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Milliseconds since `stage` was last sampled, resetting the sample point.
@@ -210,6 +242,8 @@ impl StorageService {
             test_game_masters: None,
             #[cfg(test)]
             test_game_clones: None,
+            #[cfg(test)]
+            test_props: Arc::default(),
         }
     }
 
@@ -267,6 +301,381 @@ impl StorageService {
     /// ZFS property value tagging a per-client game clone.
     pub const GAME_CLONE_TYPE: &'static str = "client_game";
 
+    /// ZFS property value tagging a saved game-disk version dataset.
+    pub const GAME_VERSION_TYPE: &'static str = "game_version";
+
+    /// Separates a master's name from the timestamp of a version dataset:
+    /// `pool/games/steam-games-gv-1700000000`.
+    pub const GAME_VERSION_INFIX: &'static str = "-gv-";
+
+    /// Master property naming the version snapshot new clones are created
+    /// from. Absent means the original base snapshot.
+    const GAME_CURRENT_PROP: &'static str = "org.diskless:game-current";
+    /// Clone property marking the working copy of an open update session.
+    const GAME_UPDATE_PROP: &'static str = "org.diskless:game-update";
+    const GAME_LABEL_PROP: &'static str = "org.diskless:label";
+
+    fn zfs_set_props(&self, dataset: &str, properties: &[(&str, &str)]) -> Result<()> {
+        #[cfg(test)]
+        {
+            let mut props = self
+                .test_props
+                .lock()
+                .map_err(|_| anyhow::anyhow!("test property lock poisoned"))?;
+            for (name, value) in properties {
+                props.insert((dataset.to_string(), name.to_string()), value.to_string());
+            }
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            // The image backend has no generic property setter; tag datasets
+            // the same way the dataset API tags masters (sudo -n zfs set).
+            let assignments: Vec<String> = properties
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            let output = std::process::Command::new("sudo")
+                .args(["-n", "zfs", "set"])
+                .args(&assignments)
+                .arg(dataset)
+                .output()
+                .with_context(|| format!("failed to set properties on '{dataset}'"))?;
+            if !output.status.success() {
+                bail!(
+                    "failed to set properties on '{dataset}' ({}): {}",
+                    assignments.join(", "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Read a ZFS user property; unset (`-`) is `None`.
+    fn zfs_get_prop(&self, dataset: &str, property: &str) -> Result<Option<String>> {
+        #[cfg(test)]
+        {
+            Ok(self
+                .test_props
+                .lock()
+                .map_err(|_| anyhow::anyhow!("test property lock poisoned"))?
+                .get(&(dataset.to_string(), property.to_string()))
+                .cloned())
+        }
+        #[cfg(not(test))]
+        {
+            use crate::infrastructure::command::run_command_output_no_sudo;
+            let output =
+                run_command_output_no_sudo(["zfs", "get", "-H", "-o", "value", property, dataset])
+                    .map_err(|error| {
+                        anyhow::anyhow!("failed to read '{property}' of '{dataset}': {error}")
+                    })?;
+            let value = output.trim();
+            Ok((!value.is_empty() && value != "-").then(|| value.to_string()))
+        }
+    }
+
+    /// The version snapshot new clones of `master` are created from.
+    ///
+    /// A master that never published a version uses its original base
+    /// snapshot, created on demand. A recorded version that is not a version
+    /// of this master is an error rather than a silent fallback.
+    pub fn current_game_snapshot(&self, master: &str) -> Result<String> {
+        match self.zfs_get_prop(master, Self::GAME_CURRENT_PROP)? {
+            Some(snapshot) => {
+                anyhow::ensure!(
+                    is_game_version_snapshot(master, &snapshot),
+                    "game disk '{master}' records an invalid current version '{snapshot}'"
+                );
+                Ok(snapshot)
+            }
+            None => self.ensure_game_base_snapshot(master),
+        }
+    }
+
+    fn open_game_update(&self, master: &str) -> Result<Option<GameCloneRecord>> {
+        Ok(self
+            .list_game_clones()?
+            .into_iter()
+            .find(|record| record.update_session && record.master_dataset == master))
+    }
+
+    /// Whether `client_id` owns the working copy of an open update session.
+    pub fn client_has_game_update(&self, client_id: &str) -> Result<bool> {
+        Ok(self
+            .list_game_clones()?
+            .iter()
+            .any(|record| record.update_session && record.client_id == client_id))
+    }
+
+    /// Detach a client's game LUN for `master` so its clone can be replaced.
+    fn detach_game_lun(
+        &self,
+        client_id: &str,
+        target_iqn: Option<&str>,
+        master: &str,
+    ) -> Result<()> {
+        let Some(target_iqn) = target_iqn.filter(|iqn| !iqn.trim().is_empty()) else {
+            return Ok(());
+        };
+        if !self.iscsi.target_exists(target_iqn)? {
+            return Ok(());
+        }
+        let backstore = Self::game_backstore_name(client_id, master);
+        if self
+            .iscsi
+            .list_target_backstores(target_iqn)?
+            .contains(&backstore)
+        {
+            self.iscsi
+                .remove_target_with_backstores(target_iqn, &[backstore])
+                .with_context(|| format!("failed to detach game LUN from '{target_iqn}'"))?;
+        }
+        Ok(())
+    }
+
+    fn set_update_session(&self, clone: &str, open: bool) -> Result<()> {
+        self.zfs_set_props(
+            clone,
+            &[(Self::GAME_UPDATE_PROP, if open { "on" } else { "off" })],
+        )?;
+        #[cfg(test)]
+        if let Some(records) = &self.test_game_clones {
+            for record in records
+                .lock()
+                .map_err(|_| anyhow::anyhow!("test clone registry lock poisoned"))?
+                .iter_mut()
+                .filter(|record| record.clone_dataset == clone)
+            {
+                record.update_session = open;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn forget_test_clone(&self, clone: &str) {
+        if let Some(records) = &self.test_game_clones {
+            records
+                .lock()
+                .expect("test clone registry lock")
+                .retain(|record| record.clone_dataset != clone);
+        }
+    }
+
+    /// Open an update session: `client_id` gets a fresh writable copy of the
+    /// current version that survives its reboots until Save or Discard.
+    ///
+    /// The caller holds the client's mutation lock and has confirmed the
+    /// client has no active iSCSI session. The LUN is attached again by the
+    /// client's next boot.
+    pub fn start_game_update(
+        &self,
+        client_id: &str,
+        target_iqn: Option<&str>,
+        master: &str,
+    ) -> Result<()> {
+        if let Some(open) = self.open_game_update(master)? {
+            bail!(
+                "game disk '{master}' already has an update session on client '{}'",
+                open.client_id
+            );
+        }
+        let clone = game_clone_dataset(client_id, master);
+        self.detach_game_lun(client_id, target_iqn, master)?;
+        if self.image_backend.exists(&clone)? {
+            // Whatever the client changed in ordinary use is not part of the
+            // version being built.
+            self.image_backend.destroy(&clone)?;
+            #[cfg(test)]
+            self.forget_test_clone(&clone);
+        }
+        self.ensure_game_clone(client_id, master)?;
+        self.set_update_session(&clone, true)
+    }
+
+    /// Publish the open update session as the new current version.
+    ///
+    /// The working copy is renamed into a version dataset, so nothing is
+    /// copied. If a step after the rename fails, the version still exists
+    /// and can be made current with [`Self::activate_game_version`].
+    pub fn save_game_update(
+        &self,
+        target_iqn: Option<&str>,
+        master: &str,
+        label: &str,
+        timestamp: i64,
+    ) -> Result<String> {
+        let open = self
+            .open_game_update(master)?
+            .with_context(|| format!("game disk '{master}' has no open update session"))?;
+        let version = format!("{master}{}{timestamp}", Self::GAME_VERSION_INFIX);
+        anyhow::ensure!(
+            !self.image_backend.exists(&version)?,
+            "game version '{version}' already exists"
+        );
+        self.detach_game_lun(&open.client_id, target_iqn, master)?;
+        self.image_backend
+            .rename(&open.clone_dataset, &version)
+            .with_context(|| format!("failed to publish update of game disk '{master}'"))?;
+        #[cfg(test)]
+        self.forget_test_clone(&open.clone_dataset);
+        self.zfs_set_props(
+            &version,
+            &[
+                ("org.diskless:type", Self::GAME_VERSION_TYPE),
+                ("org.diskless:master", master),
+                (Self::GAME_UPDATE_PROP, "off"),
+                (Self::GAME_LABEL_PROP, label),
+            ],
+        )?;
+        self.image_backend
+            .create_snapshot(&version, Self::GAME_BASE_SNAPSHOT)?;
+        let snapshot = format!("{version}@{}", Self::GAME_BASE_SNAPSHOT);
+        self.zfs_set_props(master, &[(Self::GAME_CURRENT_PROP, &snapshot)])?;
+        Ok(snapshot)
+    }
+
+    /// Throw away the open update session's working copy.
+    pub fn discard_game_update(&self, target_iqn: Option<&str>, master: &str) -> Result<()> {
+        let open = self
+            .open_game_update(master)?
+            .with_context(|| format!("game disk '{master}' has no open update session"))?;
+        self.detach_game_lun(&open.client_id, target_iqn, master)?;
+        self.image_backend.destroy(&open.clone_dataset)?;
+        #[cfg(test)]
+        self.forget_test_clone(&open.clone_dataset);
+        Ok(())
+    }
+
+    /// Every version of `master`, oldest first, starting with the original.
+    pub fn list_game_versions(&self, master: &str) -> Result<Vec<GameVersion>> {
+        let current = self.current_game_snapshot(master)?;
+        let mut versions = vec![(
+            format!("{master}@{}", Self::GAME_BASE_SNAPSHOT),
+            "Original".to_string(),
+            None,
+        )];
+        #[cfg(test)]
+        {
+            let props = self
+                .test_props
+                .lock()
+                .map_err(|_| anyhow::anyhow!("test property lock poisoned"))?;
+            let mut saved: Vec<_> = props
+                .iter()
+                .filter(|((_, name), value)| name == "org.diskless:master" && *value == master)
+                .map(|((dataset, _), _)| dataset.clone())
+                .collect();
+            saved.sort();
+            for dataset in saved {
+                let label = props
+                    .get(&(dataset.clone(), Self::GAME_LABEL_PROP.to_string()))
+                    .cloned()
+                    .unwrap_or_default();
+                versions.push((
+                    format!("{dataset}@{}", Self::GAME_BASE_SNAPSHOT),
+                    label,
+                    None,
+                ));
+            }
+        }
+        #[cfg(not(test))]
+        {
+            use crate::infrastructure::command::run_command_output_no_sudo;
+            let pool = crate::config::get_zpool_name(&self.config);
+            let output = run_command_output_no_sudo([
+                "zfs",
+                "list",
+                "-H",
+                "-p",
+                "-t",
+                "volume",
+                "-s",
+                "creation",
+                "-o",
+                "name,org.diskless:type,org.diskless:master,creation,org.diskless:label",
+                "-r",
+                &pool,
+            ])
+            .map_err(|error| anyhow::anyhow!("failed to list game versions: {error}"))?;
+            for line in output.lines() {
+                let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+                let [dataset, disk_type, owner, created, label] = fields[..] else {
+                    continue;
+                };
+                if disk_type != Self::GAME_VERSION_TYPE || owner != master {
+                    continue;
+                }
+                let label = if label == "-" { "" } else { label };
+                versions.push((
+                    format!("{dataset}@{}", Self::GAME_BASE_SNAPSHOT),
+                    label.to_string(),
+                    created.parse().ok(),
+                ));
+            }
+        }
+        Ok(versions
+            .into_iter()
+            .filter(|(snapshot, _, _)| is_game_version_snapshot(master, snapshot))
+            .map(|(snapshot, label, created)| GameVersion {
+                current: snapshot == current,
+                snapshot,
+                label,
+                created,
+            })
+            .collect())
+    }
+
+    /// Make an existing version the one new client clones are created from.
+    pub fn activate_game_version(&self, master: &str, snapshot: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.list_game_versions(master)?
+                .iter()
+                .any(|version| version.snapshot == snapshot),
+            "'{snapshot}' is not a version of game disk '{master}'"
+        );
+        self.zfs_set_props(master, &[(Self::GAME_CURRENT_PROP, snapshot)])
+    }
+
+    /// Destroy a client's game clones that were created from an older
+    /// version, so provisioning recreates them from the current one.
+    ///
+    /// Only for a client that discards its changes and has no active iSCSI
+    /// session. The working copy of an update session is never touched.
+    pub fn refresh_stale_game_clones(
+        &self,
+        client_id: &str,
+        target_iqn: Option<&str>,
+        masters: &[String],
+    ) -> Result<()> {
+        let owned = self.list_game_clones()?;
+        for master in masters {
+            let clone = game_clone_dataset(client_id, master);
+            let Some(record) = owned.iter().find(|record| {
+                record.client_id == client_id
+                    && record.master_dataset == *master
+                    && record.clone_dataset == clone
+            }) else {
+                continue;
+            };
+            if record.update_session || !self.image_backend.exists(&clone)? {
+                continue;
+            }
+            let current = self.current_game_snapshot(master)?;
+            if self.image_backend.clone_origin(&clone)?.as_deref() == Some(current.as_str()) {
+                continue;
+            }
+            tracing::info!(client_id, clone = %clone, version = %current, "replacing game clone from an older version");
+            self.detach_game_lun(client_id, target_iqn, master)?;
+            self.image_backend.destroy(&clone)?;
+            #[cfg(test)]
+            self.forget_test_clone(&clone);
+        }
+        Ok(())
+    }
+
     /// Discover all ZFS game-master volumes.
     ///
     /// Only volumes tagged `game`/`game_disk` are masters; see
@@ -317,7 +726,7 @@ impl StorageService {
             "-t",
             "volume",
             "-o",
-            "name,org.diskless:type,org.diskless:client,org.diskless:master",
+            "name,org.diskless:type,org.diskless:client,org.diskless:master,org.diskless:game-update",
             "-r",
             &zpool,
         ])
@@ -331,6 +740,7 @@ impl StorageService {
                 let disk_type = fields.next().map(str::trim).unwrap_or_default();
                 let client = fields.next().map(str::trim).unwrap_or_default();
                 let master = fields.next().map(str::trim).unwrap_or_default();
+                let update = fields.next().map(str::trim).unwrap_or_default();
                 if dataset.is_empty()
                     || disk_type != Self::GAME_CLONE_TYPE
                     || client.is_empty()
@@ -344,6 +754,7 @@ impl StorageService {
                     master_dataset: master.to_string(),
                     client_id: client.to_string(),
                     clone_dataset: dataset.to_string(),
+                    update_session: update == "on",
                 })
             })
             .collect())
@@ -636,40 +1047,19 @@ impl StorageService {
             .context("failed to remove session-owned target resources")
     }
 
-    fn set_game_clone_props(client_id: &str, master: &str, clone: &str) -> Result<()> {
-        #[cfg(test)]
-        {
-            let _ = (client_id, master, clone);
-            Ok(())
-        }
-        #[cfg(not(test))]
-        {
-            // The image backend has no generic property setter; tag clones the
-            // same way the dataset API tags masters (sudo -n zfs set). ZFS
-            // accepts several property assignments in one invocation.
-            let properties = [
-                format!("org.diskless:type={}", Self::GAME_CLONE_TYPE),
-                format!("org.diskless:client={client_id}"),
-                format!("org.diskless:master={master}"),
-            ];
-            let output = std::process::Command::new("sudo")
-                .args(["-n", "zfs", "set"])
-                .args(&properties)
-                .arg(clone)
-                .output()
-                .with_context(|| format!("failed to tag game clone '{clone}'"))?;
-            if !output.status.success() {
-                bail!(
-                    "failed to tag game clone '{clone}' ({}): {}",
-                    properties.join(", "),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
-            Ok(())
-        }
+    fn set_game_clone_props(&self, client_id: &str, master: &str, clone: &str) -> Result<()> {
+        self.zfs_set_props(
+            clone,
+            &[
+                ("org.diskless:type", Self::GAME_CLONE_TYPE),
+                ("org.diskless:client", client_id),
+                ("org.diskless:master", master),
+                (Self::GAME_UPDATE_PROP, "off"),
+            ],
+        )
     }
 
-    /// Ensure the base snapshot a client's clone is created from.
+    /// Ensure the original base snapshot of a master, its first version.
     ///
     /// Snapshot creation is idempotent; an existing snapshot is reused so
     /// established clones keep their origin.
@@ -688,13 +1078,13 @@ impl StorageService {
             .exists(&clone)
             .with_context(|| format!("failed to inspect game clone '{clone}'"))?
         {
-            let snapshot = self.ensure_game_base_snapshot(master)?;
+            let snapshot = self.current_game_snapshot(master)?;
             self.image_backend
                 .clone_image(&snapshot, &clone)
                 .with_context(|| {
                     format!("failed to clone game master '{master}' for client '{client_id}'")
                 })?;
-            Self::set_game_clone_props(client_id, master, &clone)?;
+            self.set_game_clone_props(client_id, master, &clone)?;
             #[cfg(test)]
             if let Some(records) = &self.test_game_clones {
                 records
@@ -704,6 +1094,7 @@ impl StorageService {
                         master_dataset: master.to_string(),
                         client_id: client_id.to_string(),
                         clone_dataset: clone.clone(),
+                        update_session: false,
                     });
             }
         }
@@ -951,9 +1342,10 @@ impl StorageService {
                     );
                     self.image_backend.validate_unmounted(&clone)?;
                     let origin = self.image_backend.clone_origin(&clone)?;
-                    let expected = format!("{master}@{}", Self::GAME_BASE_SNAPSHOT);
                     anyhow::ensure!(
-                        origin.as_deref() == Some(expected.as_str()),
+                        origin
+                            .as_deref()
+                            .is_some_and(|origin| is_game_version_snapshot(master, origin)),
                         "game clone '{}' has unexpected origin",
                         clone
                     );
@@ -975,9 +1367,10 @@ impl StorageService {
             let clone = self.ensure_game_clone(&spec.client_id, master)?;
             self.image_backend.validate_unmounted(&clone)?;
             let origin = self.image_backend.clone_origin(&clone)?;
-            let expected = format!("{master}@{}", Self::GAME_BASE_SNAPSHOT);
             anyhow::ensure!(
-                origin.as_deref() == Some(expected.as_str()),
+                origin
+                    .as_deref()
+                    .is_some_and(|origin| is_game_version_snapshot(master, origin)),
                 "game clone '{}' has unexpected origin",
                 clone
             );
@@ -1846,5 +2239,274 @@ mod game_storage_tests {
             StorageService::super_session_backstores("PC 001", "pool/super-session-123", false),
             vec!["super_super-session-123"]
         );
+    }
+}
+
+#[cfg(test)]
+mod game_version_tests {
+    use super::{
+        game_clone_dataset, is_game_version_snapshot, GameMaster, ImageBackend, StorageService,
+    };
+    use crate::infrastructure::iscsi::{
+        ChapCredentials, IscsiLunState, IscsiProvisioner, IscsiTargetSpec, IscsiTargetState,
+    };
+    use anyhow::{bail, Context, Result};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    const MASTER: &str = "pool/games/steam-games";
+    const TARGET: &str = "iqn.test:pc1";
+
+    /// Volumes by name with their clone origin (empty for none).
+    #[derive(Default)]
+    struct Disks(Mutex<HashMap<String, String>>);
+
+    impl ImageBackend for Disks {
+        fn clone_origin(&self, name: &str) -> Result<Option<String>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(name)
+                .filter(|origin| !origin.is_empty())
+                .cloned())
+        }
+        fn exists(&self, name: &str) -> Result<bool> {
+            Ok(self.0.lock().unwrap().contains_key(name))
+        }
+        fn verify(&self, name: &str) -> Result<bool> {
+            self.exists(name)
+        }
+        fn create_volume(&self, _: &str, _: u64) -> Result<()> {
+            bail!("unexpected create")
+        }
+        fn destroy(&self, name: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
+        fn rename(&self, source: &str, destination: &str) -> Result<()> {
+            let mut volumes = self.0.lock().unwrap();
+            let origin = volumes.remove(source).context("missing source")?;
+            volumes.insert(destination.into(), origin);
+            Ok(())
+        }
+        fn clone_image(&self, source: &str, destination: &str) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(destination.into(), source.into());
+            Ok(())
+        }
+        fn create_snapshot(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn destroy_snapshot(&self, _: &str, _: &str) -> Result<()> {
+            bail!("unexpected destroy snapshot")
+        }
+        fn rollback_snapshot(&self, _: &str, _: &str) -> Result<()> {
+            bail!("unexpected rollback")
+        }
+        fn resize(&self, _: &str, _: u64) -> Result<()> {
+            bail!("unexpected resize")
+        }
+        fn import_raw(&self, _: &std::path::Path, _: &str, _: u64) -> Result<()> {
+            bail!("unexpected import")
+        }
+        fn info(&self, _: &str) -> Result<crate::infrastructure::image::ImageBackendInfo> {
+            bail!("unexpected info")
+        }
+        fn set_os_type(&self, _: &str, _: &str) -> Result<()> {
+            bail!("unexpected OS")
+        }
+        fn image_parent(&self) -> Result<String> {
+            bail!("unexpected parent")
+        }
+    }
+
+    /// One existing target whose attached backstores are tracked.
+    #[derive(Default)]
+    struct Target(Mutex<Vec<String>>);
+
+    impl IscsiProvisioner for Target {
+        fn create_target(&self, _: &IscsiTargetSpec) -> Result<()> {
+            bail!("unexpected create")
+        }
+        fn remove_target(&self, _: &str) -> Result<()> {
+            bail!("unexpected target removal")
+        }
+        fn remove_target_with_backstores(&self, _: &str, backstores: &[String]) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .retain(|backstore| !backstores.contains(backstore));
+            Ok(())
+        }
+        fn target_exists(&self, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn set_chap_auth(&self, _: &str, _: Option<&ChapCredentials>) -> Result<()> {
+            Ok(())
+        }
+        fn list_target_luns(&self, _: &str) -> Result<Vec<IscsiLunState>> {
+            bail!("unexpected LUN listing")
+        }
+        fn list_target_backstores(&self, _: &str) -> Result<Vec<String>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn inspect_target(&self, _: &IscsiTargetSpec) -> Result<IscsiTargetState> {
+            bail!("unexpected inspection")
+        }
+        fn reconcile(&self, _: &IscsiTargetSpec) -> Result<()> {
+            bail!("unexpected reconcile")
+        }
+    }
+
+    fn service() -> (StorageService, Arc<Disks>, Arc<Target>) {
+        let disks = Arc::new(Disks::default());
+        disks.0.lock().unwrap().insert(MASTER.into(), String::new());
+        let target = Arc::new(Target::default());
+        let service =
+            StorageService::new(disks.clone(), target.clone()).with_test_game_masters(vec![
+                GameMaster {
+                    dataset: MASTER.into(),
+                    disk_type: "game".into(),
+                    size_bytes: None,
+                },
+            ]);
+        (service, disks, target)
+    }
+
+    #[test]
+    fn only_a_masters_own_base_snapshots_are_its_versions() {
+        assert!(is_game_version_snapshot(
+            MASTER,
+            "pool/games/steam-games@diskless-game-base"
+        ));
+        assert!(is_game_version_snapshot(
+            MASTER,
+            "pool/games/steam-games-gv-1700000000@diskless-game-base"
+        ));
+        for foreign in [
+            "pool/games/steam-games@other",
+            "pool/games/steam-games-gv-@diskless-game-base",
+            "pool/games/steam-games-gv-12x@diskless-game-base",
+            "pool/games/steam-games2@diskless-game-base",
+            "pool/games/pc1-steam-games@diskless-game-base",
+            "pool/games/steam-games",
+        ] {
+            assert!(!is_game_version_snapshot(MASTER, foreign), "{foreign}");
+        }
+    }
+
+    #[test]
+    fn saving_an_update_publishes_a_version_other_clients_clone_from() {
+        let (service, disks, target) = service();
+        let original = format!("{MASTER}@diskless-game-base");
+
+        // PC1 already played on an ordinary clone; the session starts clean.
+        let pc1 = service.ensure_game_clone("pc1", MASTER).unwrap();
+        let backstore = StorageService::game_backstore_name("pc1", MASTER);
+        target.0.lock().unwrap().push(backstore.clone());
+        service
+            .start_game_update("pc1", Some(TARGET), MASTER)
+            .unwrap();
+        assert!(
+            target.0.lock().unwrap().is_empty(),
+            "LUN detached before replacing the clone"
+        );
+        assert!(service.client_has_game_update("pc1").unwrap());
+        assert!(service
+            .start_game_update("pc2", None, MASTER)
+            .unwrap_err()
+            .to_string()
+            .contains("already has an update session"));
+
+        // The working copy survives a stale-clone refresh at boot.
+        service
+            .refresh_stale_game_clones("pc1", Some(TARGET), &[MASTER.to_string()])
+            .unwrap();
+        assert!(disks.exists(&pc1).unwrap());
+
+        let version = service
+            .save_game_update(Some(TARGET), MASTER, "Season 2", 1_700_000_000)
+            .unwrap();
+        assert_eq!(
+            version,
+            format!("{MASTER}-gv-1700000000@diskless-game-base")
+        );
+        assert!(
+            !disks.exists(&pc1).unwrap(),
+            "working copy became the version"
+        );
+        assert!(!service.client_has_game_update("pc1").unwrap());
+        assert_eq!(service.current_game_snapshot(MASTER).unwrap(), version);
+
+        let versions = service.list_game_versions(MASTER).unwrap();
+        let summary: Vec<_> = versions
+            .iter()
+            .map(|v| (v.snapshot.as_str(), v.label.as_str(), v.current))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (original.as_str(), "Original", false),
+                (version.as_str(), "Season 2", true)
+            ]
+        );
+
+        // A new clone comes from the published version.
+        let pc2 = service.ensure_game_clone("pc2", MASTER).unwrap();
+        assert_eq!(
+            disks.clone_origin(&pc2).unwrap().as_deref(),
+            Some(version.as_str())
+        );
+    }
+
+    #[test]
+    fn a_clone_from_an_older_version_is_replaced_at_boot() {
+        let (service, disks, target) = service();
+        let pc2 = service.ensure_game_clone("pc2", MASTER).unwrap();
+        target
+            .0
+            .lock()
+            .unwrap()
+            .push(StorageService::game_backstore_name("pc2", MASTER));
+
+        service.start_game_update("pc1", None, MASTER).unwrap();
+        service.save_game_update(None, MASTER, "v2", 42).unwrap();
+
+        service
+            .refresh_stale_game_clones("pc2", Some(TARGET), &[MASTER.to_string()])
+            .unwrap();
+        assert!(!disks.exists(&pc2).unwrap());
+        assert!(target.0.lock().unwrap().is_empty());
+
+        // Up to date: left alone.
+        let pc2 = service.ensure_game_clone("pc2", MASTER).unwrap();
+        service
+            .refresh_stale_game_clones("pc2", Some(TARGET), &[MASTER.to_string()])
+            .unwrap();
+        assert!(disks.exists(&pc2).unwrap());
+    }
+
+    #[test]
+    fn discard_drops_the_working_copy_and_activate_rolls_back() {
+        let (service, disks, _) = service();
+        let original = format!("{MASTER}@diskless-game-base");
+        service.start_game_update("pc1", None, MASTER).unwrap();
+        let version = service.save_game_update(None, MASTER, "v2", 7).unwrap();
+
+        service.start_game_update("pc1", None, MASTER).unwrap();
+        service.discard_game_update(None, MASTER).unwrap();
+        assert!(!disks.exists(&game_clone_dataset("pc1", MASTER)).unwrap());
+        assert_eq!(service.current_game_snapshot(MASTER).unwrap(), version);
+        assert!(service.discard_game_update(None, MASTER).is_err());
+        assert!(service.save_game_update(None, MASTER, "x", 8).is_err());
+
+        service.activate_game_version(MASTER, &original).unwrap();
+        assert_eq!(service.current_game_snapshot(MASTER).unwrap(), original);
+        assert!(service
+            .activate_game_version(MASTER, "pool/games/other@diskless-game-base")
+            .is_err());
     }
 }
