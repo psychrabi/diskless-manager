@@ -444,18 +444,9 @@ pub(super) fn power_ssh_user(username: Option<&str>) -> Result<String, String> {
     Ok(user.into())
 }
 
-/// Request to perform a shutdown operation
+/// Request to shut down or reboot a client
 #[derive(Deserialize)]
-pub struct ShutdownRequest {
-    pub force: Option<bool>,
-    pub delay_minutes: Option<u32>,
-    pub ssh_username: Option<String>,
-    pub ssh_password: Option<String>,
-}
-
-/// Request to perform a reboot operation
-#[derive(Deserialize)]
-pub struct RebootRequest {
+pub struct PowerRequest {
     pub force: Option<bool>,
     pub delay_minutes: Option<u32>,
     pub ssh_username: Option<String>,
@@ -989,201 +980,39 @@ async fn load_control_client(
     })
 }
 
+/// Power operation requested through the client control endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerAction {
+    Shutdown,
+    Reboot,
+}
+
+impl PowerAction {
+    /// Identifier stored in scheduled operations and audit records.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Reboot => "reboot",
+        }
+    }
+
+    /// Capitalized name used at the start of log and response messages.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Shutdown => "Shutdown",
+            Self::Reboot => "Reboot",
+        }
+    }
+}
+
 /// Handle shutdown request for a client
 pub async fn shutdown_client(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(client_id): Path<String>,
-    Json(request): Json<ShutdownRequest>,
+    Json(request): Json<PowerRequest>,
 ) -> Result<Json<ControlOperationResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let force = request.force.unwrap_or(false);
-    let delay_minutes = request.delay_minutes;
-
-    info!(
-        "Shutdown request for client {} (force={}, delay={:?})",
-        client_id, force, delay_minutes
-    );
-
-    let client = load_control_client(&state, &client_id).await?;
-
-    let ip = &client.ip;
-    if ip.is_empty() {
-        let error_msg = format!("IP address not found for '{}'", client.name);
-        error!("{}", error_msg);
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: error_msg,
-                details: None,
-            }),
-        ));
-    }
-
-    let master_os = resolve_master_os(&state.db_pool, &client.master)
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error,
-                    details: None,
-                }),
-            )
-        })?;
-
-    validate_power_password(request.ssh_password.as_deref(), &master_os, delay_minutes)?;
-    let credentials = resolve_power_credentials(
-        &state.db_pool,
-        &claims,
-        &client,
-        &master_os,
-        delay_minutes,
-        request.ssh_username.as_deref(),
-        request.ssh_password,
-    )
-    .await?;
-
-    if let Some(delay_minutes) = delay_minutes {
-        if delay_minutes > 0 {
-            let operation_id = uuid::Uuid::new_v4().to_string();
-            let now = Utc::now();
-            let scheduled_time = now + chrono::Duration::minutes(i64::from(delay_minutes));
-            let op_mode = if force { "force" } else { "graceful" };
-
-            scheduled_operation::insert(
-                &state.db_pool,
-                scheduled_operation::NewScheduledOperation {
-                    id: &operation_id,
-                    client_id: &client.id,
-                    operation_type: "shutdown",
-                    mode: op_mode,
-                    scheduled_time: &scheduled_time.to_rfc3339(),
-                    created_at: &now.to_rfc3339(),
-                },
-            )
-            .await
-            .map_err(|e| {
-                error!(
-                    "Failed to schedule shutdown operation for {}: {}",
-                    client.name, e
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: "Failed to schedule shutdown operation".to_string(),
-                        details: Some(e.to_string()),
-                    }),
-                )
-            })?;
-
-            let pool = state.db_pool.clone();
-            let op = ScheduledPowerOp {
-                operation_id: operation_id.clone(),
-                client_id: client.id.clone(),
-                client_name: client.name.clone(),
-                client_ip: client.ip.clone(),
-                operation_type: "shutdown".to_string(),
-                master_os: master_os.clone(),
-                force,
-                ssh_username: credentials.username.clone(),
-            };
-            let delay_secs = u64::from(delay_minutes) * 60;
-            tokio::spawn(async move {
-                run_scheduled_power_op(pool, op, delay_secs).await;
-            });
-
-            let message = format!(
-                "Shutdown for {} ({}) scheduled for {}",
-                client.name,
-                client.ip,
-                scheduled_time.format("%Y-%m-%d %H:%M:%S")
-            );
-            info!("{}", message);
-            return Ok(Json(ControlOperationResponse {
-                success: true,
-                message,
-                operation_id: Some(operation_id),
-                timestamp: now.to_rfc3339(),
-            }));
-        }
-    }
-
-    let (success, message) =
-        match run_immediate_power("shutdown", ip, &master_os, force, credentials).await {
-            Ok((true, _)) => {
-                let msg = format!("Shutdown command sent to {} ({})", client.name, ip);
-                info!("{}", msg);
-                (true, msg)
-            }
-            Ok((false, stderr)) => {
-                let msg = format!(
-                    "Failed to shutdown {} client ({}): {}",
-                    if master_os.contains("linux") {
-                        "Linux"
-                    } else {
-                        "Windows"
-                    },
-                    ip,
-                    stderr
-                );
-                error!("{}", msg);
-                (false, msg)
-            }
-            Err(e) => {
-                error!("Failed to execute SSH: {}", e);
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to execute SSH: {}", e),
-                        details: None,
-                    }),
-                ));
-            }
-        };
-
-    // Log the operation
-    let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));
-    let operation = ControlOperation {
-        client_id: client.id.clone(),
-        client_name: client.name.clone(),
-        client_ip: client.ip.clone(),
-        os_type: master_os.clone(),
-        operation_type: "shutdown".to_string(),
-        operation_mode: if force { "force" } else { "graceful" }.to_string(),
-        delay_minutes,
-        timestamp: Utc::now(),
-        administrator: "system".to_string(),
-        result: if success {
-            OperationResult::Success
-        } else {
-            OperationResult::Failed(message.clone())
-        },
-    };
-
-    if let Err(e) = audit_logger.log_operation(&operation).await {
-        error!("Failed to log shutdown operation: {}", e);
-    }
-
-    if !success {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                status: 502,
-                error: message,
-                details: None,
-            }),
-        ));
-    }
-    Ok(Json(ControlOperationResponse {
-        success,
-        message,
-        operation_id: None,
-        timestamp: chrono::Utc::now().to_rfc3339(),
-    }))
+    run_power_request(state, claims, client_id, request, PowerAction::Shutdown).await
 }
 
 /// Handle reboot request for a client
@@ -1191,14 +1020,28 @@ pub async fn reboot_client(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(client_id): Path<String>,
-    Json(request): Json<RebootRequest>,
+    Json(request): Json<PowerRequest>,
+) -> Result<Json<ControlOperationResponse>, (StatusCode, Json<ErrorResponse>)> {
+    run_power_request(state, claims, client_id, request, PowerAction::Reboot).await
+}
+
+/// Run or schedule a power action for a client and audit immediate attempts.
+async fn run_power_request(
+    state: AppState,
+    claims: Claims,
+    client_id: String,
+    request: PowerRequest,
+    action: PowerAction,
 ) -> Result<Json<ControlOperationResponse>, (StatusCode, Json<ErrorResponse>)> {
     let force = request.force.unwrap_or(false);
     let delay_minutes = request.delay_minutes;
 
     info!(
-        "Reboot request for client {} (force={}, delay={:?})",
-        client_id, force, delay_minutes
+        "{} request for client {} (force={}, delay={:?})",
+        action.label(),
+        client_id,
+        force,
+        delay_minutes
     );
 
     let client = load_control_client(&state, &client_id).await?;
@@ -1254,7 +1097,7 @@ pub async fn reboot_client(
                 scheduled_operation::NewScheduledOperation {
                     id: &operation_id,
                     client_id: &client.id,
-                    operation_type: "reboot",
+                    operation_type: action.as_str(),
                     mode: op_mode,
                     scheduled_time: &scheduled_time.to_rfc3339(),
                     created_at: &now.to_rfc3339(),
@@ -1263,14 +1106,16 @@ pub async fn reboot_client(
             .await
             .map_err(|e| {
                 error!(
-                    "Failed to schedule reboot operation for {}: {}",
-                    client.name, e
+                    "Failed to schedule {} operation for {}: {}",
+                    action.as_str(),
+                    client.name,
+                    e
                 );
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse {
                         status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: "Failed to schedule reboot operation".to_string(),
+                        error: format!("Failed to schedule {} operation", action.as_str()),
                         details: Some(e.to_string()),
                     }),
                 )
@@ -1282,7 +1127,7 @@ pub async fn reboot_client(
                 client_id: client.id.clone(),
                 client_name: client.name.clone(),
                 client_ip: client.ip.clone(),
-                operation_type: "reboot".to_string(),
+                operation_type: action.as_str().to_string(),
                 master_os: master_os.clone(),
                 force,
                 ssh_username: credentials.username.clone(),
@@ -1293,7 +1138,8 @@ pub async fn reboot_client(
             });
 
             let message = format!(
-                "Reboot for {} ({}) scheduled for {}",
+                "{} for {} ({}) scheduled for {}",
+                action.label(),
                 client.name,
                 client.ip,
                 scheduled_time.format("%Y-%m-%d %H:%M:%S")
@@ -1309,15 +1155,21 @@ pub async fn reboot_client(
     }
 
     let (success, message) =
-        match run_immediate_power("reboot", ip, &master_os, force, credentials).await {
+        match run_immediate_power(action.as_str(), ip, &master_os, force, credentials).await {
             Ok((true, _)) => {
-                let msg = format!("Reboot command sent to {} ({})", client.name, ip);
+                let msg = format!(
+                    "{} command sent to {} ({})",
+                    action.label(),
+                    client.name,
+                    ip
+                );
                 info!("{}", msg);
                 (true, msg)
             }
             Ok((false, stderr)) => {
                 let msg = format!(
-                    "Failed to reboot {} client ({}): {}",
+                    "Failed to {} {} client ({}): {}",
+                    action.as_str(),
                     if master_os.contains("linux") {
                         "Linux"
                     } else {
@@ -1349,7 +1201,7 @@ pub async fn reboot_client(
         client_name: client.name.clone(),
         client_ip: client.ip.clone(),
         os_type: master_os.clone(),
-        operation_type: "reboot".to_string(),
+        operation_type: action.as_str().to_string(),
         operation_mode: if force { "force" } else { "graceful" }.to_string(),
         delay_minutes,
         timestamp: Utc::now(),
@@ -1362,7 +1214,7 @@ pub async fn reboot_client(
     };
 
     if let Err(e) = audit_logger.log_operation(&operation).await {
-        error!("Failed to log reboot operation: {}", e);
+        error!("Failed to log {} operation: {}", action.as_str(), e);
     }
 
     if !success {
@@ -2254,4 +2106,126 @@ pub async fn get_scheduled_operations(
     operations = operations.into_iter().skip(offset).take(limit).collect();
 
     Ok(Json(ScheduledOperationsResponse { operations, total }))
+}
+
+#[cfg(test)]
+mod power_request_tests {
+    use super::*;
+
+    async fn state_with_linux_client() -> AppState {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('client-1', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/linux', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        AppState {
+            config: crate::config::RuntimeConfig::default(),
+            client_mutations: crate::state::ClientMutationLocks::default(),
+            settings: Arc::new(tokio::sync::RwLock::new(
+                crate::core::config::Settings::default(),
+            )),
+            db_pool: pool.clone(),
+            config_path: PathBuf::new(),
+            client_ips: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
+            ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
+            application: Arc::new(crate::application::ApplicationServices::new(pool)),
+        }
+    }
+
+    fn admin() -> Claims {
+        Claims {
+            sub: "admin".into(),
+            username: "admin".into(),
+            role: "admin".into(),
+            exp: i64::MAX,
+            iat: 0,
+            session_version: 0,
+        }
+    }
+
+    fn delayed(force: bool, with_password: bool) -> PowerRequest {
+        PowerRequest {
+            force: Some(force),
+            // Long enough that the detached job never runs during the test.
+            delay_minutes: Some(600),
+            ssh_username: None,
+            ssh_password: with_password.then(|| uuid::Uuid::new_v4().to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_shutdown_and_reboot_record_their_own_operation() {
+        let state = state_with_linux_client().await;
+        let shutdown = shutdown_client(
+            State(state.clone()),
+            Extension(admin()),
+            Path("client-1".into()),
+            Json(delayed(true, false)),
+        )
+        .await
+        .unwrap()
+        .0;
+        let reboot = reboot_client(
+            State(state.clone()),
+            Extension(admin()),
+            Path("client-1".into()),
+            Json(delayed(false, false)),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert!(shutdown
+            .message
+            .starts_with("Shutdown for PC001 (192.0.2.10)"));
+        assert!(reboot.message.starts_with("Reboot for PC001 (192.0.2.10)"));
+        for (response, operation, mode) in [
+            (&shutdown, "shutdown", "force"),
+            (&reboot, "reboot", "graceful"),
+        ] {
+            let stored: (String, String, String) = sqlx::query_as(
+                "SELECT client_id, operation_type, operation_mode FROM scheduled_operations WHERE id = ?",
+            )
+            .bind(response.operation_id.as_deref().unwrap())
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, ("client-1".into(), operation.into(), mode.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn both_actions_reject_passwords_for_delayed_operations() {
+        let state = state_with_linux_client().await;
+        let shutdown = shutdown_client(
+            State(state.clone()),
+            Extension(admin()),
+            Path("client-1".into()),
+            Json(delayed(false, true)),
+        )
+        .await;
+        let reboot = reboot_client(
+            State(state.clone()),
+            Extension(admin()),
+            Path("client-1".into()),
+            Json(delayed(false, true)),
+        )
+        .await;
+
+        for result in [shutdown, reboot] {
+            let (status, _) = result.err().unwrap();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let scheduled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_operations")
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(scheduled, 0);
+    }
 }
