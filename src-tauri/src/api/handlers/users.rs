@@ -9,11 +9,13 @@ use axum::{
 use chrono::Utc;
 use log::info;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
+    api::error::{api_error, ApiResult},
     state::AppState,
-    types::{AuthError, Claims, UserResponse},
+    types::{Claims, UserResponse},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -34,39 +36,29 @@ pub struct UpdateUserPasswordRequest {
     pub password: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ErrorResponse {
-    pub error: String,
-}
-
-impl From<AuthError> for ErrorResponse {
-    fn from(err: AuthError) -> Self {
-        ErrorResponse { error: err.message }
-    }
+/// Error body in the shared API contract. `details` stays null, as the error
+/// middleware previously filled in for these handlers.
+fn reply(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Value>) {
+    api_error(status, message, Value::Null)
 }
 
 /// Authentication middleware supplies claims checked against the current account.
-fn require_admin(claims: &Claims) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+fn require_admin(claims: &Claims) -> ApiResult<()> {
     if !claims.is_admin() {
-        return Err((
+        return Err(reply(
             StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "Forbidden: admin role required".to_string(),
-            }),
+            "Forbidden: admin role required",
         ));
     }
 
     Ok(())
 }
 
-fn validate_password(password: &str) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+fn validate_password(password: &str) -> ApiResult<()> {
     if !crate::auth::valid_password(password) {
-        return Err((
+        return Err(reply(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "Password must be 8-72 bytes and contain uppercase, lowercase, and a digit"
-                    .into(),
-            }),
+            "Password must be 8-72 bytes and contain uppercase, lowercase, and a digit",
         ));
     }
     Ok(())
@@ -76,15 +68,13 @@ fn validate_password(password: &str) -> Result<(), (StatusCode, Json<ErrorRespon
 pub async fn list_users(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
-) -> Result<Json<Vec<UserResponse>>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Vec<UserResponse>>> {
     require_admin(&claims)?;
 
     let users = user::list(&state.db_pool).await.map_err(|e| {
-        (
+        reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to fetch users: {}", e),
-            }),
+            format!("Failed to fetch users: {}", e),
         )
     })?;
 
@@ -105,17 +95,12 @@ pub async fn get_user(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(user_id): Path<String>,
-) -> Result<Json<UserResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<UserResponse>> {
     require_admin(&claims)?;
 
-    let user = user::get(&state.db_pool, &user_id).await.map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: "User not found".to_string(),
-            }),
-        )
-    })?;
+    let user = user::get(&state.db_pool, &user_id)
+        .await
+        .map_err(|_| reply(StatusCode::NOT_FOUND, "User not found"))?;
 
     Ok(Json(UserResponse {
         id: user.id,
@@ -129,16 +114,14 @@ pub async fn create_user(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Json(request): Json<CreateUserRequest>,
-) -> Result<(StatusCode, Json<UserResponse>), (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<(StatusCode, Json<UserResponse>)> {
     require_admin(&claims)?;
 
     // Validate role
     if request.role != "admin" && request.role != "user" {
-        return Err((
+        return Err(reply(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "Invalid role. Must be 'admin' or 'user'".to_string(),
-            }),
+            "Invalid role. Must be 'admin' or 'user'",
         ));
     }
 
@@ -146,11 +129,9 @@ pub async fn create_user(
 
     // Hash password
     let password_hash = hash_password(&request.password).await.map_err(|e| {
-        (
+        reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to hash password: {}", e),
-            }),
+            format!("Failed to hash password: {}", e),
         )
     })?;
 
@@ -167,11 +148,9 @@ pub async fn create_user(
     )
     .await
     .map_err(|e| {
-        (
+        reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to create user: {}", e),
-            }),
+            format!("Failed to create user: {}", e),
         )
     })?;
 
@@ -196,29 +175,22 @@ pub async fn update_user(
     Extension(claims): Extension<Claims>,
     Path(user_id): Path<String>,
     Json(request): Json<UpdateUserRequest>,
-) -> Result<Json<UserResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<UserResponse>> {
     require_admin(&claims)?;
 
     // Fetch current user
-    let user = user::get(&state.db_pool, &user_id).await.map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: "User not found".to_string(),
-            }),
-        )
-    })?;
+    let user = user::get(&state.db_pool, &user_id)
+        .await
+        .map_err(|_| reply(StatusCode::NOT_FOUND, "User not found"))?;
 
     let username = request.username.unwrap_or(user.username);
     let role = request.role.unwrap_or(user.role);
 
     // Validate role
     if role != "admin" && role != "user" {
-        return Err((
+        return Err(reply(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "Invalid role. Must be 'admin' or 'user'".to_string(),
-            }),
+            "Invalid role. Must be 'admin' or 'user'",
         ));
     }
 
@@ -227,19 +199,15 @@ pub async fn update_user(
     let result = user::update(&state.db_pool, &user_id, &username, &role, &now)
         .await
         .map_err(|e| {
-            (
+            reply(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: format!("Failed to update user: {}", e),
-                }),
+                format!("Failed to update user: {}", e),
             )
         })?;
     if result.rows_affected() == 0 {
-        return Err((
+        return Err(reply(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "Account changed or removal would leave no administrator".into(),
-            }),
+            "Account changed or removal would leave no administrator",
         ));
     }
 
@@ -258,18 +226,16 @@ pub async fn update_user_password(
     Extension(claims): Extension<Claims>,
     Path(user_id): Path<String>,
     Json(request): Json<UpdateUserPasswordRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<serde_json::Value>> {
     require_admin(&claims)?;
 
     validate_password(&request.password)?;
 
     // Hash new password
     let password_hash = hash_password(&request.password).await.map_err(|e| {
-        (
+        reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to hash password: {}", e),
-            }),
+            format!("Failed to hash password: {}", e),
         )
     })?;
 
@@ -278,21 +244,14 @@ pub async fn update_user_password(
     let result = user::update_password(&state.db_pool, &user_id, &password_hash, &now)
         .await
         .map_err(|e| {
-            (
+            reply(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: format!("Failed to update password: {}", e),
-                }),
+                format!("Failed to update password: {}", e),
             )
         })?;
 
     if result.rows_affected() == 0 {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: "User not found".to_string(),
-            }),
-        ));
+        return Err(reply(StatusCode::NOT_FOUND, "User not found"));
     }
 
     info!("password updated for user id: {}", user_id);
@@ -307,43 +266,32 @@ pub async fn delete_user(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(user_id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<serde_json::Value>> {
     require_admin(&claims)?;
 
     // Prevent deleting yourself
     if claims.sub == user_id {
-        return Err((
+        return Err(reply(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "Cannot delete your own account".to_string(),
-            }),
+            "Cannot delete your own account",
         ));
     }
 
     // Fetch user to get username for logging
-    let user = user::get(&state.db_pool, &user_id).await.map_err(|_| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: "User not found".to_string(),
-            }),
-        )
-    })?;
+    let user = user::get(&state.db_pool, &user_id)
+        .await
+        .map_err(|_| reply(StatusCode::NOT_FOUND, "User not found"))?;
 
     let result = user::delete(&state.db_pool, &user_id).await.map_err(|e| {
-        (
+        reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to delete user: {}", e),
-            }),
+            format!("Failed to delete user: {}", e),
         )
     })?;
     if result.rows_affected() == 0 {
-        return Err((
+        return Err(reply(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "Account changed or removal would leave no administrator".into(),
-            }),
+            "Account changed or removal would leave no administrator",
         ));
     }
 
@@ -352,4 +300,66 @@ pub async fn delete_user(
     Ok(Json(serde_json::json!({
         "message": "User deleted successfully"
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn state() -> AppState {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        AppState {
+            config: crate::config::RuntimeConfig::default(),
+            client_mutations: crate::state::ClientMutationLocks::default(),
+            settings: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::core::config::Settings::default(),
+            )),
+            db_pool: pool.clone(),
+            config_path: std::path::PathBuf::new(),
+            client_ips: std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            metrics_collector: std::sync::Arc::new(crate::metrics::MetricsCollector::default()),
+            ssh_executor: std::sync::Arc::new(crate::ssh_executor::SshExecutor::new()),
+            application: std::sync::Arc::new(crate::application::ApplicationServices::new(pool)),
+        }
+    }
+
+    fn claims(role: &str) -> Claims {
+        Claims {
+            sub: "caller".into(),
+            username: "caller".into(),
+            role: role.into(),
+            exp: i64::MAX,
+            iat: 0,
+            session_version: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn user_errors_use_the_shared_contract_with_their_status_code() {
+        let state = state().await;
+
+        let (status, Json(denied)) = list_users(State(state.clone()), Extension(claims("viewer")))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(denied["code"], "forbidden");
+        assert_eq!(denied["message"], "Forbidden: admin role required");
+        assert!(denied["operation_id"].as_str().is_some());
+        assert_eq!(denied["details"], Value::Null);
+
+        let (status, Json(missing)) = get_user(
+            State(state),
+            Extension(claims("admin")),
+            Path("no-such-user".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["code"], "not_found");
+    }
 }
