@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
- * Load on mount and optionally poll. Polls skip an active load; an explicit
+ * Load when enabled and optionally poll while `shouldPoll` accepts the last
+ * successful result. Polls skip an active load; an explicit
  * reload can supersede it, for example after a mutation. Only the latest
  * request may update the view, and cleanup ignores outstanding responses.
- * Keep `fetchData` stable unless the data source changes.
+ * Keep `fetchData` and `shouldPoll` stable unless their behavior changes.
  */
-export function useRefreshableData(fetchData, { pollIntervalMs } = {}) {
+export function useRefreshableData(fetchData, {
+  enabled = true,
+  pollIntervalMs,
+  shouldPoll,
+} = {}) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -22,7 +27,10 @@ export function useRefreshableData(fetchData, { pollIntervalMs } = {}) {
     setError(null);
     try {
       const value = await fetchData(refresh);
-      if (isLatest()) setData(value);
+      if (isLatest()) {
+        current.data = value;
+        setData(value);
+      }
     } catch (cause) {
       if (isLatest()) setError(cause || new Error());
     } finally {
@@ -34,19 +42,22 @@ export function useRefreshableData(fetchData, { pollIntervalMs } = {}) {
   }, [fetchData]);
 
   useEffect(() => {
-    const current = { requestId: 0, loading: false };
+    if (!enabled) return;
+    const current = { requestId: 0, loading: false, data: null };
     lifecycle.current = current;
     const tick = () => {
       if (!current.loading) void reload();
     };
     const initialLoad = setTimeout(tick, 0);
-    const poll = pollIntervalMs ? setInterval(tick, pollIntervalMs) : null;
+    const poll = pollIntervalMs ? setInterval(() => {
+      if (!shouldPoll || shouldPoll(current.data)) tick();
+    }, pollIntervalMs) : null;
     return () => {
       lifecycle.current = null;
       clearTimeout(initialLoad);
       if (poll !== null) clearInterval(poll);
     };
-  }, [pollIntervalMs, reload]);
+  }, [enabled, pollIntervalMs, reload, shouldPoll]);
 
   return { data, error, loading, reload };
 }
