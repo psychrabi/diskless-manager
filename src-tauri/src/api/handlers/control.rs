@@ -317,6 +317,8 @@ struct ScheduledPowerOp {
     master_os: String,
     force: bool,
     ssh_username: String,
+    /// Account that scheduled the action, recorded when it runs.
+    administrator: String,
 }
 
 fn linux_power_action(operation: &str, force: bool) -> String {
@@ -618,7 +620,7 @@ async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_se
         operation_mode: if op.force { "force" } else { "graceful" }.to_string(),
         delay_minutes: Some((delay_secs / 60) as u32),
         timestamp: Utc::now(),
-        administrator: "system".to_string(),
+        administrator: op.administrator.clone(),
         result: if success {
             OperationResult::Success
         } else {
@@ -898,6 +900,7 @@ async fn run_power_request(
                 master_os: master_os.clone(),
                 force,
                 ssh_username: credentials.username.clone(),
+                administrator: claims.username.clone(),
             };
             let delay_secs = u64::from(delay_minutes) * 60;
             tokio::spawn(async move {
@@ -968,7 +971,7 @@ async fn run_power_request(
         operation_mode: if force { "force" } else { "graceful" }.to_string(),
         delay_minutes,
         timestamp: Utc::now(),
-        administrator: "system".to_string(),
+        administrator: claims.username.clone(),
         result: if success {
             OperationResult::Success
         } else {
@@ -994,6 +997,7 @@ async fn run_power_request(
 /// Start the FreeRDP viewer on the Diskless Manager server's desktop.
 pub async fn remote_desktop_client(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(client_id): Path<String>,
     Json(request): Json<RemoteDesktopRequest>,
 ) -> Result<Json<RemoteDesktopResponse>, (StatusCode, Json<ErrorResponse>)> {
@@ -1061,7 +1065,7 @@ pub async fn remote_desktop_client(
         operation_mode: "interactive".to_string(),
         delay_minutes: None,
         timestamp: Utc::now(),
-        administrator: "system".to_string(),
+        administrator: claims.username.clone(),
         result: if success {
             OperationResult::Success
         } else {
