@@ -361,14 +361,9 @@ impl AppState {
 #[cfg(test)]
 mod migration_tests {
     use super::AppState;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn memory_pool() -> sqlx::SqlitePool {
-        SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open")
+        crate::test_support::memory_pool().await
     }
 
     #[tokio::test]

@@ -257,15 +257,7 @@ mod tests {
     }
 
     async fn pool() -> sqlx::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("database");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("schema");
+        let pool = crate::test_support::migrated_memory_pool().await;
         pool
     }
 

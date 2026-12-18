@@ -176,12 +176,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_list_includes_boot_failures_separately_from_storage_recovery() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id, name, mac, ip, master, created_at, updated_at) VALUES ('client', 'client-one', '02:00:00:00:00:01', '192.0.2.1', 'pool/master', 'now', 'now')")
             .execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO client_boot_failures (client_id, failures, last_failed_at, last_error) VALUES ('client', 2, 123, 'PXE target unavailable')")

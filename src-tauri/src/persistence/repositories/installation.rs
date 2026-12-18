@@ -462,11 +462,7 @@ pub(crate) async fn has_revision_in_configuration(
 mod tests {
     use super::*;
     async fn database() -> InstallationRepository {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE clients(id TEXT PRIMARY KEY,installer_media_id TEXT); CREATE TABLE images(id TEXT PRIMARY KEY); CREATE TABLE installer_media(id TEXT PRIMARY KEY); INSERT INTO clients(id) VALUES ('client-a'),('client-b'); INSERT INTO images VALUES('image-a'); INSERT INTO installer_media VALUES('media-a');").execute(&pool).await.unwrap();
         sqlx::raw_sql(include_str!(
             "../../../migrations/0023_installer_sessions.sql"
@@ -484,11 +480,7 @@ mod tests {
     }
 
     async fn legacy_database() -> sqlx::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE clients(id TEXT PRIMARY KEY,installer_media_id TEXT); CREATE TABLE images(id TEXT PRIMARY KEY); CREATE TABLE installer_media(id TEXT PRIMARY KEY); INSERT INTO clients(id,installer_media_id) VALUES ('client-a','media-a'),('client-b',NULL); INSERT INTO images VALUES('image-a'); INSERT INTO installer_media VALUES('media-a');")
             .execute(&pool)
             .await

@@ -271,11 +271,7 @@ mod setup_tests {
 
     #[tokio::test]
     async fn created_pool_selection_is_persisted_for_setup_and_storage() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query("CREATE TABLE app_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             .execute(&pool)
             .await

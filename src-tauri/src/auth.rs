@@ -326,15 +326,10 @@ mod bootstrap_tests {
         authenticate_user, bootstrap_admin, load_or_create_jwt_secret, valid_password,
         BootstrapAdminError,
     };
-    use sqlx::sqlite::SqlitePoolOptions;
     use std::path::PathBuf;
 
     async fn users_pool() -> sqlx::SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory database should open");
+        let pool = crate::test_support::memory_pool().await;
 
         sqlx::query(
             r#"

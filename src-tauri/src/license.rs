@@ -135,12 +135,7 @@ mod tests {
 
     #[tokio::test]
     async fn activation_waits_for_settings_writers_before_touching_the_config() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         let state = crate::state::AppState::for_tests(pool);
         let settings_writer = state.client_mutations.lock().await;
 

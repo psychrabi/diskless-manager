@@ -17,12 +17,7 @@ use crate::{
 };
 
 pub(crate) async fn setup() -> (AppState, Router, String, String) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let pool = crate::test_support::migrated_memory_pool().await;
     let password_hash = bcrypt::hash("StrongPass1", 4).unwrap();
     for (id, role) in [("admin", "admin"), ("operator", "user")] {
         sqlx::query("INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, '', '')")

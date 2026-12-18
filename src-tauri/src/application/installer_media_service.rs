@@ -569,19 +569,13 @@ mod tests {
     use crate::persistence::repositories::{InstallerMediaType, StructuralValidationState};
     use crate::persistence::{InstallerMediaRepository, SuperSessionRepository};
     use sha2::Digest;
-    use sqlx::sqlite::SqlitePoolOptions;
     use tokio::io::AsyncWriteExt;
 
     async fn service(
         root: &std::path::Path,
         max_bytes: u64,
     ) -> (InstallerMediaService, sqlx::SqlitePool) {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         (
             InstallerMediaService::new(
                 root.to_owned(),

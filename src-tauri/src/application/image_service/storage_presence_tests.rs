@@ -125,8 +125,7 @@ async fn service_with_virtual_size(
     fail: bool,
     virtual_size: u64,
 ) -> ImageService {
-    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let pool = crate::test_support::migrated_memory_pool().await;
     ImageService::with_backend(
         ImageRepository::new(pool),
         Arc::new(FakeStorage {
@@ -147,8 +146,7 @@ async fn service_with_log(
     present: &[&str],
     log: Arc<std::sync::Mutex<Vec<String>>>,
 ) -> ImageService {
-    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let pool = crate::test_support::migrated_memory_pool().await;
     ImageService::with_backend(
         ImageRepository::new(pool),
         Arc::new(FakeStorage {
@@ -890,8 +888,7 @@ async fn awaiting_windows_revision_can_replace_the_default() {
 
 #[tokio::test]
 async fn revision_can_be_default_without_a_matching_test_for_every_recorded_nic() {
-    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let pool = crate::test_support::migrated_memory_pool().await;
     let service = ImageService::with_backend(
         ImageRepository::new(pool.clone()),
         Arc::new(FakeStorage {
@@ -957,8 +954,7 @@ async fn revision_can_be_default_without_a_matching_test_for_every_recorded_nic(
 
 #[tokio::test]
 async fn deleting_boot_test_candidate_preserves_history() {
-    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let pool = crate::test_support::migrated_memory_pool().await;
     let mut service = service(&[], false).await;
     service.repository = ImageRepository::new(pool.clone());
     for id in ["source", "candidate"] {

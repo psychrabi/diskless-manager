@@ -33,7 +33,7 @@ mod linux_control_tests {
 
     #[tokio::test]
     async fn image_credentials_are_admin_only_and_never_cross_accounts() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::raw_sql(
             "CREATE TABLE images (id TEXT PRIMARY KEY, name TEXT, os_type TEXT, status TEXT);
              INSERT INTO images VALUES ('image', 'pool/windows', 'windows', 'ready');
@@ -110,7 +110,7 @@ mod linux_control_tests {
 
     #[tokio::test]
     async fn metadata_wins_and_legacy_distros_resolve_without_windows_fallback() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::memory_pool().await;
         sqlx::query("CREATE TABLE images (id TEXT, name TEXT, os_type TEXT)")
             .execute(&pool)
             .await
@@ -1305,12 +1305,7 @@ mod power_request_tests {
     use super::*;
 
     async fn state_with_linux_client() -> AppState {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('client-1', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/linux', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
             .execute(&pool)
             .await

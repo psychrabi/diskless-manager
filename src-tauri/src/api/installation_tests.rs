@@ -449,15 +449,7 @@ impl Fixture {
 
 async fn fixture() -> Fixture {
     let root = tempfile::tempdir().expect("media root");
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .expect("database");
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await
-        .expect("schema");
+    let pool = crate::test_support::migrated_memory_pool().await;
 
     let password_hash = bcrypt::hash("StrongPass1", 4).expect("hash");
     sqlx::query("INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES ('admin', 'admin', ?, 'admin', '', '')")
