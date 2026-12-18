@@ -243,6 +243,17 @@ impl AppState {
         if interrupted > 0 {
             warn!("Abandoned {interrupted} interrupted Windows driver revision(s)");
         }
+        let unscheduled =
+            crate::persistence::repositories::scheduled_operation::fail_interrupted(&state.db_pool)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "failed to fail scheduled operations interrupted by a restart: {error}"
+                    )
+                })?;
+        if unscheduled > 0 {
+            warn!("Failed {unscheduled} scheduled power operation(s) interrupted by a restart");
+        }
         Ok(state)
     }
 

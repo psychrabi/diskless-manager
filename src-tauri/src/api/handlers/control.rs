@@ -535,20 +535,25 @@ pub(super) fn build_power_command(
 async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_secs: u64) {
     tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
 
-    // Bail out if the operation was cancelled while we were waiting.
-    let pending = match scheduled_operation::pending_result(&pool, &op.operation_id).await {
-        Ok(Some(result)) => {
-            let result = result.unwrap_or_default();
-            result.is_empty() || result == "pending"
+    // Claim the operation atomically so a concurrent cancellation either
+    // wins before this point or is refused; never run an unclaimed action.
+    match scheduled_operation::claim_pending(&pool, &op.operation_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!(
+                "Scheduled operation {} skipped (no longer pending)",
+                op.operation_id
+            );
+            return;
         }
-        _ => true,
-    };
-    if !pending {
-        debug!(
-            "Scheduled operation {} skipped (no longer pending)",
-            op.operation_id
-        );
-        return;
+        Err(error) => {
+            error!(
+                operation_id = %op.operation_id,
+                %error,
+                "could not claim scheduled operation; not running it"
+            );
+            return;
+        }
     }
 
     let os_label = if op.master_os.contains("linux") {
@@ -1101,47 +1106,13 @@ pub async fn cancel_operation(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let existing = scheduled_operation::result_for_cancellation(&state.db_pool, &operation_id)
-        .await
-        .map_err(|e| {
-            error!(
-                "Failed to query scheduled operation {}: {}",
-                operation_id, e
-            );
-            ErrorResponse::reply_with_details(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to query scheduled operation",
-                e.to_string(),
-            )
-        })?;
-
-    let Some((current_result,)) = existing else {
-        return Err(ErrorResponse::reply(
-            StatusCode::NOT_FOUND,
-            format!("Scheduled operation {} not found", operation_id),
-        ));
-    };
-
-    if current_result
-        .as_deref()
-        .is_some_and(|result| result != "pending")
-    {
-        return Err(ErrorResponse::reply(
-            StatusCode::CONFLICT,
-            format!(
-                "Scheduled operation {} is already finalized and cannot be cancelled",
-                operation_id
-            ),
-        ));
-    }
-
     let now = Utc::now().to_rfc3339();
     let result_value = reason
         .as_ref()
         .map(|r| format!("cancelled: {}", r))
         .unwrap_or_else(|| "cancelled".to_string());
 
-    scheduled_operation::cancel(&state.db_pool, &operation_id, &result_value, &now)
+    let outcome = scheduled_operation::cancel(&state.db_pool, &operation_id, &result_value, &now)
         .await
         .map_err(|e| {
             error!(
@@ -1154,6 +1125,24 @@ pub async fn cancel_operation(
                 e.to_string(),
             )
         })?;
+    match outcome {
+        scheduled_operation::Cancellation::Cancelled => {}
+        scheduled_operation::Cancellation::NotFound => {
+            return Err(ErrorResponse::reply(
+                StatusCode::NOT_FOUND,
+                format!("Scheduled operation {} not found", operation_id),
+            ));
+        }
+        scheduled_operation::Cancellation::Finalized => {
+            return Err(ErrorResponse::reply(
+                StatusCode::CONFLICT,
+                format!(
+                    "Scheduled operation {} has already started or finished and cannot be cancelled",
+                    operation_id
+                ),
+            ));
+        }
+    }
 
     Ok(Json(ControlOperationResponse {
         success: true,
