@@ -19,14 +19,25 @@ struct ArcCounterSample {
 
 static LAST_ARC_SAMPLE: OnceLock<Mutex<Option<ArcCounterSample>>> = OnceLock::new();
 
+/// Log a failure with its cause, then report it as a bare 500.
+///
+/// These handlers return bare statuses (the error middleware builds the JSON
+/// body), so the cause would otherwise be lost entirely.
+fn internal<E: std::fmt::Display>(context: &'static str) -> impl FnOnce(E) -> StatusCode {
+    move |error| {
+        tracing::error!(%error, "{context}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 pub async fn get_system_info(
     State(_state): State<AppState>,
 ) -> Result<Json<crate::commands::system::SystemInfo>, StatusCode> {
     // Call the existing Tauri command function directly - it doesn't need state
-    match crate::commands::system::get_system_info().await {
-        Ok(info) => Ok(Json(info)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    crate::commands::system::get_system_info()
+        .await
+        .map(Json)
+        .map_err(internal("Failed to read system information"))
 }
 
 pub async fn get_server_status(
@@ -49,15 +60,13 @@ pub async fn get_server_status(
         }
     }
 
-    let clients_count = match count_clients(&state.db_pool).await {
-        Ok(count) => count,
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-    };
+    let clients_count = count_clients(&state.db_pool)
+        .await
+        .map_err(internal("Failed to count clients"))?;
 
-    let images_count = match count_available_images(&state.db_pool).await {
-        Ok(count) => count,
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-    };
+    let images_count = count_available_images(&state.db_pool)
+        .await
+        .map_err(internal("Failed to count images"))?;
 
     let status = crate::commands::system::ServerStatus {
         initialized: true,
@@ -98,10 +107,10 @@ pub async fn initialize_server(
 
 pub async fn check_dependencies(
 ) -> Result<Json<Vec<crate::commands::system::DependencyStatus>>, StatusCode> {
-    match crate::commands::system::check_dependencies().await {
-        Ok(deps) => Ok(Json(deps)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    crate::commands::system::check_dependencies()
+        .await
+        .map(Json)
+        .map_err(internal("Failed to check dependencies"))
 }
 
 pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
@@ -111,9 +120,9 @@ pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
     let sync = Command::new("sync")
         .status()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal("Failed to run sync"))?;
     if !sync.success() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(internal("sync failed before dropping caches")(sync));
     }
 
     let mut child = Command::new("sudo")
@@ -123,7 +132,7 @@ pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal("Failed to start cache drop"))?;
 
     let mut stdin = child
         .stdin
@@ -132,44 +141,44 @@ pub async fn clear_cache() -> Result<Json<serde_json::Value>, StatusCode> {
     stdin
         .write_all(b"3\n")
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal("Failed to request cache drop"))?;
     drop(stdin);
     let status = child
         .wait()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal("Failed to wait for cache drop"))?;
 
     if status.success() {
         Ok(Json(
             serde_json::json!({ "message": "Cache cleared successfully" }),
         ))
     } else {
-        Err(StatusCode::INTERNAL_SERVER_ERROR)
+        Err(internal("Cache drop failed")(status))
     }
 }
 
 pub async fn get_network_interfaces() -> Result<Json<Vec<String>>, StatusCode> {
-    match crate::commands::system::get_network_interfaces().await {
-        Ok(interfaces) => Ok(Json(interfaces)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    crate::commands::system::get_network_interfaces()
+        .await
+        .map(Json)
+        .map_err(internal("Failed to list network interfaces"))
 }
 
 pub async fn get_interface_ip(
     Path(name): Path<String>,
 ) -> Result<Json<Option<String>>, StatusCode> {
-    match crate::commands::system::get_interface_ip(name).await {
-        Ok(ip) => Ok(Json(ip)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    crate::commands::system::get_interface_ip(name)
+        .await
+        .map(Json)
+        .map_err(internal("Failed to read interface address"))
 }
 
 pub async fn detect_server_network(
 ) -> Result<Json<crate::commands::system::NetworkDetection>, StatusCode> {
-    match crate::commands::system::detect_server_network().await {
-        Ok(detection) => Ok(Json(detection)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    crate::commands::system::detect_server_network()
+        .await
+        .map(Json)
+        .map_err(internal("Failed to detect server network"))
 }
 
 pub async fn apply_network_settings(
@@ -192,12 +201,9 @@ pub async fn apply_network_settings(
     // Convert dotted mask to prefix
     let prefix = mask_to_prefix(mask).unwrap_or(24);
 
-    if crate::platform::apply_static_network_config(interface, ip, prefix, gateway, dns)
+    crate::platform::apply_static_network_config(interface, ip, prefix, gateway, dns)
         .await
-        .is_err()
-    {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
+        .map_err(internal("Failed to apply static network configuration"))?;
 
     // Update related service configurations with the new static IP
     settings.tftp.server_ip = ip.clone();
@@ -217,57 +223,21 @@ pub async fn apply_network_settings(
         settings.dhcp.broadcast_ip = broadcast;
     }
 
-    // Persist the updated settings
-    {
-        // 1. Update in-memory state
-        let mut write_lock = state.settings.write().await;
-        *write_lock = settings.clone();
-
-        // 2. Save to TOML
-        if write_lock.save(&state.config_path).is_err() {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-
-        // 3. Save to Database to ensure consistency on restart
-        let current_config = crate::config::get_config(&state.config);
-        let mut new_config = current_config;
-
-        let new_settings_value = match serde_json::to_value(&settings) {
-            Ok(v) => v,
-            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-        };
-
-        if let (Some(obj), Some(new_obj)) = (
-            new_config.settings.as_object_mut(),
-            new_settings_value.as_object(),
-        ) {
-            for (k, v) in new_obj {
-                obj.insert(k.clone(), v.clone());
-            }
-        } else {
-            new_config.settings = new_settings_value;
-        }
-
-        if crate::config::write_config(&state.db_pool, &new_config)
-            .await
-            .is_err()
-        {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        crate::config::set_config(&state.config, &new_config);
-    }
+    commit_settings(&state, settings.clone()).await?;
 
     // Regenerate and reload all services with the backend active at startup.
     let mut active_settings = settings;
     active_settings.iscsi.backend = state.application.iscsi_backend;
     let service_manager =
         crate::services::ServiceManager::new(active_settings, state.db_pool.clone());
-    if service_manager.generate_all_configs().await.is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    if service_manager.restart_all().await.is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
+    service_manager
+        .generate_all_configs()
+        .await
+        .map_err(internal("Failed to regenerate service configuration"))?;
+    service_manager
+        .restart_all()
+        .await
+        .map_err(internal("Failed to restart services"))?;
 
     Ok(Json(
         serde_json::json!({ "message": "Network settings applied and services updated successfully" }),
@@ -291,56 +261,49 @@ pub async fn save_settings(
         StatusCode::BAD_REQUEST
     })?;
 
-    // Update the settings in the database (merging with existing fields to avoid losing zpool_name etc)
-    let current_config = crate::config::get_config(&state.config);
-    let mut new_config = current_config;
-
-    let new_settings_value = match serde_json::to_value(&settings) {
-        Ok(v) => v,
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-    };
-
-    if let (Some(obj), Some(new_obj)) = (
-        new_config.settings.as_object_mut(),
-        new_settings_value.as_object(),
-    ) {
-        for (k, v) in new_obj {
-            obj.insert(k.clone(), v.clone());
-        }
-    } else {
-        new_config.settings = new_settings_value;
-    }
-
-    // Persist settings only. Rewriting cached client rows here could resurrect
-    // deleted clients or overwrite their persistence choice.
-    persist_settings_snapshot(&state, &new_config, &settings).await?;
-    *state.settings.write().await = settings.clone();
+    commit_settings(&state, settings).await?;
 
     Ok(Json(
         serde_json::json!({ "message": "Settings saved successfully" }),
     ))
 }
 
-/// Write settings to the database, the global config, and the TOML mirror.
+/// Persist `settings` and publish them to the running server.
 ///
-/// Shared by full settings saves and surgical mutations (e.g. enrollment
-/// window open/close) so every path persists identically.
-async fn persist_settings_snapshot(
+/// Every settings write goes through here. The serialized settings are merged
+/// into the stored configuration so keys kept only there, such as
+/// `zpool_name`, survive. The database is written first; the runtime snapshot
+/// and in-memory settings change only after it succeeds. The TOML mirror next
+/// to the config file is best effort and a failure there is logged.
+async fn commit_settings(
     state: &AppState,
-    new_config: &crate::types::AppConfig,
-    settings: &crate::core::config::Settings,
+    settings: crate::core::config::Settings,
 ) -> Result<(), StatusCode> {
-    crate::config::write_config(&state.db_pool, new_config)
+    let mut config = crate::config::get_config(&state.config);
+    let updated =
+        serde_json::to_value(&settings).map_err(internal("Failed to serialize settings"))?;
+    match (config.settings.as_object_mut(), updated.as_object()) {
+        (Some(stored), Some(updated)) => {
+            for (key, value) in updated {
+                stored.insert(key.clone(), value.clone());
+            }
+        }
+        _ => config.settings = updated,
+    }
+    crate::config::write_config(&state.db_pool, &config)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    crate::config::set_config(&state.config, new_config);
+        .map_err(internal("Failed to persist settings"))?;
+    crate::config::set_config(&state.config, &config);
 
-    // Also persist to config.toml for redundancy and manual editing support
     let toml_path = state.config_path.with_extension("toml");
-    if settings.save(&toml_path).is_err() {
-        // Log but don't fail if TOML save fails
+    let mirrored = settings.clone();
+    match tokio::task::spawn_blocking(move || mirrored.save(&toml_path)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "Failed to mirror settings to config.toml"),
+        Err(error) => tracing::warn!(%error, "Settings mirror task failed"),
     }
 
+    *state.settings.write().await = settings;
     Ok(())
 }
 
@@ -366,18 +329,9 @@ pub async fn open_enrollment(
     let minutes = request.minutes.unwrap_or(default_minutes).clamp(1, 60);
     let open_until = chrono::Utc::now().timestamp() + i64::from(minutes) * 60;
 
-    let settings = {
-        let mut guard = state.settings.write().await;
-        guard.enrollment.open_until = Some(open_until);
-        guard.clone()
-    };
-
-    let current_config = crate::config::get_config(&state.config);
-    let mut new_config = current_config;
-    new_config.settings =
-        serde_json::to_value(&settings).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    persist_settings_snapshot(&state, &new_config, &settings).await?;
-    *state.settings.write().await = settings.clone();
+    let mut settings = state.settings.read().await.clone();
+    settings.enrollment.open_until = Some(open_until);
+    commit_settings(&state, settings).await?;
 
     tracing::info!(
         open_until = open_until,
@@ -400,18 +354,9 @@ pub async fn close_enrollment(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let _client_guard = state.client_mutations.lock().await;
 
-    let settings = {
-        let mut guard = state.settings.write().await;
-        guard.enrollment.open_until = None;
-        guard.clone()
-    };
-
-    let current_config = crate::config::get_config(&state.config);
-    let mut new_config = current_config;
-    new_config.settings =
-        serde_json::to_value(&settings).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    persist_settings_snapshot(&state, &new_config, &settings).await?;
-    *state.settings.write().await = settings.clone();
+    let mut settings = state.settings.read().await.clone();
+    settings.enrollment.open_until = None;
+    commit_settings(&state, settings).await?;
 
     tracing::info!("enrollment window closed");
     Ok(Json(serde_json::json!({
@@ -705,6 +650,70 @@ pub async fn get_zfs_arcstat(
             // Return default values if ARC stats not available
             Ok(Json(empty()))
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_persistence_tests {
+    use super::*;
+
+    async fn state_with_pool_named(dir: &std::path::Path, pool_name: &str) -> AppState {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let state = AppState {
+            config_path: dir.join("config.json"),
+            ..AppState::for_tests(pool)
+        };
+        let config = crate::types::AppConfig {
+            settings: serde_json::json!({ "zpool_name": pool_name }),
+            ..Default::default()
+        };
+        crate::config::write_config(&state.db_pool, &config)
+            .await
+            .unwrap();
+        crate::config::set_config(&state.config, &config);
+        state
+    }
+
+    #[tokio::test]
+    async fn enrollment_toggles_keep_the_configured_zfs_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_pool_named(dir.path(), "tank").await;
+
+        let _ = open_enrollment(
+            State(state.clone()),
+            Json(OpenEnrollmentRequest { minutes: Some(5) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::config::get_zpool_name(&state.config), "tank");
+
+        let _ = close_enrollment(State(state.clone())).await.unwrap();
+        assert_eq!(crate::config::get_zpool_name(&state.config), "tank");
+        assert!(state.settings.read().await.enrollment.open_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn committed_settings_mirror_to_toml_and_never_touch_config_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_pool_named(dir.path(), "tank").await;
+        let mut settings = state.settings.read().await.clone();
+        settings.server.ip_address = "192.0.2.50".into();
+
+        commit_settings(&state, settings).await.unwrap();
+
+        assert!(!dir.path().join("config.json").exists());
+        let mirrored =
+            crate::core::config::Settings::load(&dir.path().join("config.toml")).unwrap();
+        assert_eq!(mirrored.server.ip_address, "192.0.2.50");
+        assert_eq!(state.settings.read().await.server.ip_address, "192.0.2.50");
+        let stored = crate::config::read_config_db(&state.db_pool).await.unwrap();
+        assert_eq!(stored.settings["zpool_name"], "tank");
+        assert_eq!(stored.settings["server"]["ip_address"], "192.0.2.50");
     }
 }
 
