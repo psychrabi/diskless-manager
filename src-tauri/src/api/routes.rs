@@ -142,27 +142,24 @@ async fn await_request(timeout: Duration, task: tokio::task::JoinHandle<Response
 }
 
 /// Whether a request's handlers call synchronous ZFS/system integration code
-/// and must therefore run on the blocking pool instead of an async worker.
+/// directly and must therefore run on the blocking pool.
 ///
-/// Client, ZFS, system, and image (including `/api/masters`) handlers call the
-/// storage and image backends, which shell out synchronously. The disk,
-/// service, and reconciliation handlers already use Tokio processes and async
-/// repositories, so they stay on the async worker.
+/// Client, ZFS, and system handlers still call the storage backend inline.
+/// Image handlers (`/api/images`, `/api/masters`) deliberately stay on the
+/// async worker: `ImageService` already moves its ZFS work onto the blocking
+/// pool through `run_blocking`, and running the request there too would
+/// occupy two blocking threads per image operation, the nesting
+/// `run_blocking` warns can starve the pool. The disk, service, and
+/// reconciliation handlers use Tokio processes and async repositories.
 fn runs_on_blocking_pool(path: &str) -> bool {
-    [
-        "/api/clients",
-        "/api/zfs",
-        "/api/system",
-        "/api/images",
-        "/api/masters",
-    ]
-    .iter()
-    .any(|prefix| {
-        path == *prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|tail| tail.starts_with('/'))
-    })
+    ["/api/clients", "/api/zfs", "/api/system"]
+        .iter()
+        .any(|prefix| {
+            path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
 }
 
 async fn apply_request_timeout(request: Request<Body>, next: Next) -> Response {
@@ -721,18 +718,25 @@ mod tests {
         );
     }
     #[test]
-    fn storage_and_image_requests_run_on_the_blocking_pool() {
+    fn only_inline_storage_requests_run_on_the_blocking_pool() {
         for path in [
+            "/api/clients",
             "/api/clients/pc/identity",
             "/api/zfs/pools",
             "/api/system/settings",
-            "/api/images",
-            "/api/images/img/rename",
-            "/api/masters",
         ] {
             assert!(super::runs_on_blocking_pool(path), "{path}");
         }
-        for path in ["/api/imagesx", "/api/disks", "/api/services", "/api/logs"] {
+        // ImageService schedules its own blocking work; see runs_on_blocking_pool.
+        for path in [
+            "/api/clientsx",
+            "/api/images",
+            "/api/images/img/rename",
+            "/api/masters",
+            "/api/disks",
+            "/api/services",
+            "/api/logs",
+        ] {
             assert!(!super::runs_on_blocking_pool(path), "{path}");
         }
     }
