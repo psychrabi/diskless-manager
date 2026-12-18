@@ -12,7 +12,7 @@ use std::future::Future;
 use uuid::Uuid;
 
 use crate::{
-    api::handlers::clients::ErrorResponse,
+    api::error::{api_error, ApiResult},
     application::super_client_service::SuperSessionConflict,
     domain::ClientId,
     persistence::repositories::installer_media::{
@@ -23,16 +23,18 @@ use crate::{
     types::Claims,
 };
 
-fn admin(claims: &Claims) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+/// Error body in the shared API contract with empty details.
+fn reply(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Value>) {
+    api_error(status, message, json!({}))
+}
+
+fn admin(claims: &Claims) -> ApiResult<()> {
     if claims.is_admin() {
         Ok(())
     } else {
-        Err((
+        Err(reply(
             StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                status: 403,
-                error: "Administrator access required".into(),
-            }),
+            "Administrator access required",
         ))
     }
 }
@@ -46,7 +48,7 @@ fn windows_safety_failure(error: &anyhow::Error) -> bool {
         .any(|cause| cause.to_string() == "Windows candidate safety verification failed")
 }
 
-fn safe_error(error: &anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
+fn safe_error(error: &anyhow::Error) -> (StatusCode, Json<Value>) {
     let conflict = error
         .downcast_ref::<SuperSessionConflict>()
         .map(ToString::to_string)
@@ -61,13 +63,7 @@ fn safe_error(error: &anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
             .map(ToString::to_string)
     });
     if let Some(conflict) = conflict {
-        return (
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: StatusCode::CONFLICT.as_u16(),
-                error: conflict,
-            }),
-        );
+        return reply(StatusCode::CONFLICT, conflict);
     }
     let detail = format!("{error:#}").to_ascii_lowercase();
     let safety_failure = windows_safety_failure(error);
@@ -110,13 +106,7 @@ fn safe_error(error: &anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
         StatusCode::CONFLICT => "The operation conflicts with current client or media state",
         _ => "The operation could not be completed",
     };
-    (
-        status,
-        Json(ErrorResponse {
-            status: status.as_u16(),
-            error: message.into(),
-        }),
-    )
+    reply(status, message)
 }
 
 enum UploadCoordinationError {
@@ -176,7 +166,7 @@ impl MediaDto {
 pub async fn list_media(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
-) -> Result<Json<Vec<MediaDto>>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Vec<MediaDto>>> {
     admin(&claims)?;
     let media = state
         .installer_media_service()
@@ -207,51 +197,24 @@ pub async fn upload_media(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     mut multipart: Multipart,
-) -> Result<(StatusCode, Json<MediaDto>), (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<(StatusCode, Json<MediaDto>)> {
     admin(&claims)?;
-    async fn next_text(
-        multipart: &mut Multipart,
-        name: &'static str,
-    ) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
+    async fn next_text(multipart: &mut Multipart, name: &'static str) -> ApiResult<String> {
         let field = multipart
             .next_field()
             .await
-            .map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        status: 400,
-                        error: "Invalid multipart upload".into(),
-                    }),
-                )
-            })?
-            .ok_or_else(|| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        status: 400,
-                        error: format!("{name} is required"),
-                    }),
-                )
-            })?;
+            .map_err(|_| reply(StatusCode::BAD_REQUEST, "Invalid multipart upload"))?
+            .ok_or_else(|| reply(StatusCode::BAD_REQUEST, format!("{name} is required")))?;
         if field.name() != Some(name) {
-            return Err((
+            return Err(reply(
                 StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error: format!("Expected {name} before ISO file"),
-                }),
+                format!("Expected {name} before ISO file"),
             ));
         }
-        field.text().await.map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error: format!("Invalid {name}"),
-                }),
-            )
-        })
+        field
+            .text()
+            .await
+            .map_err(|_| reply(StatusCode::BAD_REQUEST, format!("Invalid {name}")))
     }
     let name = next_text(&mut multipart, "display_name").await?;
     let media_type = next_text(&mut multipart, "media_type").await?;
@@ -260,45 +223,15 @@ pub async fn upload_media(
         "winpe" => InstallerMediaType::WinPe,
         "linux_iso" => InstallerMediaType::LinuxIso,
         "other_iso" => InstallerMediaType::OtherIso,
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error: "Unsupported media type".into(),
-                }),
-            ))
-        }
+        _ => return Err(reply(StatusCode::BAD_REQUEST, "Unsupported media type")),
     };
     let mut field = multipart
         .next_field()
         .await
-        .map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error: "Invalid multipart upload".into(),
-                }),
-            )
-        })?
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error: "ISO file is required".into(),
-                }),
-            )
-        })?;
+        .map_err(|_| reply(StatusCode::BAD_REQUEST, "Invalid multipart upload"))?
+        .ok_or_else(|| reply(StatusCode::BAD_REQUEST, "ISO file is required"))?;
     if field.name() != Some("file") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error: "ISO file is required".into(),
-            }),
-        ));
+        return Err(reply(StatusCode::BAD_REQUEST, "ISO file is required"));
     }
     let (mut writer, reader) = tokio::io::duplex(128 * 1024);
     let pump = async move {
@@ -319,12 +252,9 @@ pub async fn upload_media(
             StatusCode::CREATED,
             Json(MediaDto::new(media, false, false)),
         )),
-        Err(UploadCoordinationError::Pump) => Err((
+        Err(UploadCoordinationError::Pump) => Err(reply(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error: "Invalid multipart upload stream".into(),
-            }),
+            "Invalid multipart upload stream",
         )),
         Err(UploadCoordinationError::Service(error)) => Err(safe_error(&error)),
     }
@@ -334,18 +264,12 @@ pub async fn set_media_default(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<StatusCode> {
     admin(&claims)?;
     let _mutation = state.client_mutations.lock().await;
     match state.installer_media_service().await.set_default(&id).await {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                status: 404,
-                error: "Installer media not found".into(),
-            }),
-        )),
+        Ok(false) => Err(reply(StatusCode::NOT_FOUND, "Installer media not found")),
         Err(e) => Err(safe_error(&e)),
     }
 }
@@ -354,7 +278,7 @@ pub async fn delete_media(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<StatusCode> {
     admin(&claims)?;
     let _mutation = state.client_mutations.lock().await;
     if state
@@ -365,23 +289,11 @@ pub async fn delete_media(
         .map_err(|e| safe_error(&e))?
         .is_none()
     {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                status: 404,
-                error: "Installer media not found".into(),
-            }),
-        ));
+        return Err(reply(StatusCode::NOT_FOUND, "Installer media not found"));
     }
     match state.installer_media_service().await.delete(&id).await {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Media is selected or in use".into(),
-            }),
-        )),
+        Ok(false) => Err(reply(StatusCode::CONFLICT, "Media is selected or in use")),
         Err(e) => Err(safe_error(&e)),
     }
 }
@@ -436,7 +348,7 @@ pub async fn record_verification(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
     Json(req): Json<VerificationRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<StatusCode> {
     admin(&claims)?;
     let _mutation = state.client_mutations.lock().await;
     let media = state
@@ -445,38 +357,15 @@ pub async fn record_verification(
         .verify_integrity(&id)
         .await
         .map_err(|e| safe_error(&e))?;
-    let client_id = ClientId::from_string(req.test_client_id.clone()).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error: "Invalid test client".into(),
-            }),
-        )
-    })?;
+    let client_id = ClientId::from_string(req.test_client_id.clone())
+        .map_err(|_| reply(StatusCode::BAD_REQUEST, "Invalid test client"))?;
     let client = state
         .application
         .client_repository
         .find_by_id(&client_id)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: 404,
-                    error: "Test client not found".into(),
-                }),
-            )
-        })?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: 404,
-                    error: "Test client not found".into(),
-                }),
-            )
-        })?;
+        .map_err(|_| reply(StatusCode::NOT_FOUND, "Test client not found"))?
+        .ok_or_else(|| reply(StatusCode::NOT_FOUND, "Test client not found"))?;
     let session = state
         .application
         .super_sessions
@@ -484,12 +373,9 @@ pub async fn record_verification(
         .await
         .map_err(|_| safe_error(&anyhow::anyhow!("failed to read Super-session")))?
         .ok_or_else(|| {
-            (
+            reply(
                 StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    status: 409,
-                    error: "The test client has no active verification session".into(),
-                }),
+                "The test client has no active verification session",
             )
         })?;
     let image = state
@@ -510,7 +396,7 @@ pub async fn record_verification(
         client.snapshot.as_deref().unwrap_or(&client.master),
         &client.pxe_mode,
     ) {
-        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(ErrorResponse { status: 422, error: "Verification does not match current media, client assignment, firmware, or observed LUNs".into() })));
+        return Err(reply(StatusCode::UNPROCESSABLE_ENTITY, "Verification does not match current media, client assignment, firmware, or observed LUNs"));
     }
     state
         .super_client_service()
@@ -541,27 +427,18 @@ pub async fn super_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Extension(claims): Extension<Claims>,
-) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Value>> {
     admin(&claims)?;
     let row: Option<(String, Option<String>)> = client::stored_mode_and_master(&state.db_pool, &id)
         .await
         .map_err(|_| {
-            (
+            reply(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: "Unable to read client status".into(),
-                }),
+                "Unable to read client status",
             )
         })?;
     let Some((mode, _)) = row else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                status: 404,
-                error: "Client not found".into(),
-            }),
-        ));
+        return Err(reply(StatusCode::NOT_FOUND, "Client not found"));
     };
     let session = state
         .application
@@ -569,12 +446,9 @@ pub async fn super_status(
         .get_for_client(&id)
         .await
         .map_err(|_| {
-            (
+            reply(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: "Unable to read session status".into(),
-                }),
+                "Unable to read session status",
             )
         })?;
     let value = if let Some(s) = session {
@@ -621,7 +495,7 @@ pub async fn enter_super(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
     Json(req): Json<EnterRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Value>> {
     admin(&claims)?;
     state.super_client_service().await.enter(&id, req.verification_only, req.confirmed).await.map(|s| Json(json!({"id":s.id,"client_id":s.client_id,"state":format!("{:?}",s.state).to_lowercase(),"verification_only":s.verification_only}))).map_err(|e| safe_error(&e))
 }
@@ -637,19 +511,16 @@ pub async fn save_super(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
     body: Bytes,
-) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<StatusCode> {
     admin(&claims)?;
     // Existing callers send an empty body with the JSON content type.
     let snapshot_name = if body.is_empty() {
         None
     } else {
         let request: SaveSuperRequest = serde_json::from_slice(&body).map_err(|_| {
-            (
+            reply(
                 StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error: "Expected a snapshot_name in the request body".into(),
-                }),
+                "Expected a snapshot_name in the request body",
             )
         })?;
         Some(request.snapshot_name)
@@ -666,7 +537,7 @@ pub async fn discard_super(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<StatusCode> {
     admin(&claims)?;
     state
         .super_client_service()
@@ -727,11 +598,30 @@ mod tests {
     }
 
     #[test]
+    fn errors_keep_the_shared_contract_with_empty_details() {
+        let viewer = Claims {
+            sub: "viewer".into(),
+            username: "viewer".into(),
+            role: "viewer".into(),
+            exp: i64::MAX,
+            iat: 0,
+            session_version: 0,
+        };
+        let (status, Json(payload)) = admin(&viewer).unwrap_err();
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(payload["code"], "forbidden");
+        assert_eq!(payload["message"], "Administrator access required");
+        assert!(payload["operation_id"].as_str().is_some());
+        assert_eq!(payload["details"], json!({}));
+    }
+
+    #[test]
     fn genuine_media_validation_still_uses_unprocessable_entity() {
         let error = anyhow::anyhow!("media checksum mismatch");
         let (status, response) = safe_error(&error);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(response.0.error.contains("invalid"));
+        assert!(response.0["message"].as_str().unwrap().contains("invalid"));
     }
 
     #[test]
@@ -740,9 +630,9 @@ mod tests {
             .context("Windows candidate safety verification failed");
         let (status, response) = safe_error(&error);
         assert_eq!(status, StatusCode::CONFLICT);
-        assert!(response
-            .0
-            .error
+        assert!(response.0["message"]
+            .as_str()
+            .unwrap()
             .contains("Windows safety verification failed"));
     }
 
