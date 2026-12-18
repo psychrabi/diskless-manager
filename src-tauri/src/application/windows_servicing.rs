@@ -26,6 +26,13 @@ use std::{
 };
 use uuid::Uuid;
 
+mod workflows;
+
+pub(crate) use workflows::{
+    assignment_workflow, managed_workflow, stage_catalog_packages, WINDOWS_IMAGE_WORKFLOW_RESOURCE,
+};
+pub use workflows::{PrepareWindowsAssignmentRequest, WindowsAssignmentPreparation};
+
 #[derive(Deserialize)]
 pub struct ManagedWindowsPreparationRequest {
     #[serde(flatten)]
