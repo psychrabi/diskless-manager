@@ -193,13 +193,23 @@ impl InstallationService {
                 "waiting" => ("cancelled", "Installer boot window expired; session credentials were revoked"),
                 _ => ("recovery_required", "Installation phase deadline expired; verify the client is powered off before cleanup"),
             };
-            if self
+            // One failed session must not stop the sweep. A concurrent change
+            // leaves the session for the next sweep or for its new owner.
+            if let Err(error) = self
                 .repository
                 .transition(&session, state, session.progress, message)
                 .await
-                .is_ok()
-                && state == "cancelled"
             {
+                tracing::warn!(
+                    session_id = %session.id,
+                    from = %session.state,
+                    to = state,
+                    error = %format_args!("{error:#}"),
+                    "failed to expire installation session"
+                );
+                continue;
+            }
+            if state == "cancelled" {
                 if let Err(error) = self.close_recovery(&session.id).await {
                     tracing::warn!(session_id = %session.id, %error, "expired installer cleanup remains pending");
                 }
@@ -1917,31 +1927,14 @@ mod tests {
     }
 
     async fn test_state() -> AppState {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::test_support::migrated_memory_pool().await;
         sqlx::raw_sql(
             "INSERT INTO clients (id,name,mac,ip,master,enabled,created_at,updated_at)\n             VALUES ('client-a','Client A','02:00:00:00:00:01','192.0.2.10','pool/master',1,'now','now');\n             INSERT INTO images (id,name,os_type,size_gb,path,created_at,updated_at)\n             VALUES ('image-a','pool/master','windows',20,'/dev/zvol/pool/master','now','now');\n             INSERT INTO installer_media (id,display_name,media_type,managed_path,byte_size,checksum,validation_state,is_default,created_at,updated_at)\n             VALUES ('media-a','Media','windows_iso','/managed/media.iso',2048,'sha','valid',0,'now','now');",
         )
         .execute(&pool)
         .await
         .unwrap();
-        AppState {
-            config: crate::config::RuntimeConfig::default(),
-            client_mutations: crate::state::ClientMutationLocks::default(),
-            settings: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::core::config::Settings::default(),
-            )),
-            db_pool: pool.clone(),
-            config_path: std::path::PathBuf::new(),
-            client_ips: std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            metrics_collector: std::sync::Arc::new(crate::metrics::MetricsCollector::default()),
-            ssh_executor: std::sync::Arc::new(crate::ssh_executor::SshExecutor::new()),
-            application: std::sync::Arc::new(crate::application::ApplicationServices::new(pool)),
-        }
+        AppState::for_tests(pool)
     }
 
     async fn session_row(state: &AppState, session_state: &str, expires_at: &str) {
@@ -1992,6 +1985,34 @@ mod tests {
         assert_eq!(session.state, "recovery_required");
         assert!(session.closed_at.is_none());
         assert!(session.token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_expire_does_not_stop_the_sweep() {
+        let state = test_state().await;
+        session_row(&state, "installing", "2000-01-01T00:00:00Z").await;
+        sqlx::raw_sql(
+            "INSERT INTO clients (id,name,mac,ip,master,enabled,created_at,updated_at)
+             VALUES ('client-b','Client B','02:00:00:00:00:02','192.0.2.11','pool/master',1,'now','now');
+             INSERT INTO installation_sessions (id,client_id,kind,recipe,media_id,media_checksum,draft_image_id,size_gb,expected_bytes,prior_master,target_iqn,source_ip,firmware,token,config_json,state,progress,phase_deadline,created_at,updated_at)
+             SELECT 'session-b','client-b',kind,recipe,media_id,media_checksum,draft_image_id,size_gb,expected_bytes,prior_master,'iqn.test:install-b','192.0.2.11',firmware,'token-b',config_json,state,progress,phase_deadline,created_at,updated_at
+             FROM installation_sessions WHERE id='session-a';
+             CREATE TRIGGER refuse_session_a BEFORE UPDATE ON installation_sessions
+             WHEN OLD.id='session-a' BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        )
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+        InstallationService::new(state.clone())
+            .sweep_deadlines()
+            .await
+            .unwrap();
+        let repository = InstallationRepository::new(state.db_pool.clone());
+        let stuck = repository.get("session-a").await.unwrap().unwrap();
+        let expired = repository.get("session-b").await.unwrap().unwrap();
+        assert_eq!(stuck.state, "installing");
+        assert_eq!(expired.state, "recovery_required");
+        assert!(expired.token.is_empty());
     }
 
     #[test]
