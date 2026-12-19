@@ -22,6 +22,7 @@ use crate::api::handlers::{
     client_boot_diagnostics::get_boot_diagnostics,
     client_chap::rotate_client_chap,
     client_delete::delete_client,
+    client_enabled_update::update_client,
     client_groups::{
         create_client_group, delete_client_group, list_client_groups, set_client_group,
         update_client_group,
@@ -29,7 +30,6 @@ use crate::api::handlers::{
     client_network_diagnostics,
     client_personalization::{delete_personalization, get_personalization, put_personalization},
     client_storage::delete_client_writeback,
-    client_update::update_client,
     clients::{create_client, exit_legacy_super, request_inventory_boot},
     clients_v2::{get_client, get_client_boot_handoff, get_client_boot_history, list_clients},
     config::get_config,

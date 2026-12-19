@@ -75,6 +75,28 @@ impl Serialize for ErrorResponse {
     }
 }
 
+/// Log a client handler failure with its cause and return a generic 500.
+/// The cause stays in the server log; the response carries only `message`.
+pub(crate) fn client_internal_error(
+    client_id: &str,
+    message: &'static str,
+    error: impl std::fmt::Display,
+) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::error!(%client_id, error = %format_args!("{error:#}"), "{message}");
+    crate::api::error::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+        serde_json::Value::Null,
+    )
+}
+
+/// Convert a legacy handler error to the shared contract with the same body.
+pub(crate) fn into_api_error(
+    (status, Json(body)): (StatusCode, Json<ErrorResponse>),
+) -> (StatusCode, Json<serde_json::Value>) {
+    crate::api::error::api_error(status, body.error, serde_json::json!({}))
+}
+
 impl IntoResponse for ErrorResponse {
     fn into_response(self) -> Response {
         (
