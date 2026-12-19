@@ -69,13 +69,13 @@ impl ClientService {
     /// Rotate the server-managed one-way CHAP credentials and persist the
     /// resulting enforcement state. Applying credentials to the live target
     /// remains orchestration owned by the caller.
-    pub async fn rotate_chap(&self, id: &str) -> Result<(Client, ChapCredentials)> {
+    /// Generate and persist new CHAP credentials. `None` means no such client.
+    /// Applying them to a live target is the caller's responsibility.
+    pub async fn rotate_chap(&self, id: &str) -> Result<Option<(Client, ChapCredentials)>> {
         let client_id = ClientId::from_string(id.to_owned())?;
-        let mut client = self
-            .repository
-            .find_by_id(&client_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("client not found: {id}"))?;
+        let Some(mut client) = self.repository.find_by_id(&client_id).await? else {
+            return Ok(None);
+        };
 
         let username = client
             .chap_user
@@ -95,7 +95,7 @@ impl ClientService {
             .await
             .context("failed to persist rotated CHAP credentials")?;
 
-        Ok((client, credentials))
+        Ok(Some((client, credentials)))
     }
 
     pub async fn update(&self, id: &ClientId, request: UpdateClient) -> Result<Client> {

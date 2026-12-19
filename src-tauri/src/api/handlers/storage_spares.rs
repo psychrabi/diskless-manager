@@ -6,6 +6,7 @@ use axum::{
 use serde::Serialize;
 
 use crate::{
+    api::error::{api_error, require_admin, ApiResult},
     application::writeback_spare_service::{list_spares, SpareStatus},
     persistence::ClientRepository,
     state::AppState,
@@ -41,16 +42,8 @@ pub struct SparePrewarmView {
 pub async fn list_storage_spares(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
-) -> Result<Json<SparePrewarmView>, (StatusCode, Json<super::clients::ErrorResponse>)> {
-    if !claims.is_admin() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(super::clients::ErrorResponse {
-                status: StatusCode::FORBIDDEN.as_u16(),
-                error: "Administrator access required".into(),
-            }),
-        ));
-    }
+) -> ApiResult<Json<SparePrewarmView>> {
+    require_admin(&claims)?;
     let config = state.settings.read().await.storage.spare_prewarm.clone();
     let names: std::collections::HashMap<String, String> =
         ClientRepository::new(state.db_pool.clone())
@@ -89,14 +82,12 @@ pub async fn list_storage_spares(
     }))
 }
 
-fn internal(error: anyhow::Error) -> (StatusCode, Json<super::clients::ErrorResponse>) {
-    tracing::error!(%error, "failed to read writeback spares");
-    (
+fn internal(error: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::error!(error = %format_args!("{error:#}"), "failed to read writeback spares");
+    api_error(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(super::clients::ErrorResponse {
-            status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-            error: "Failed to read writeback spares".into(),
-        }),
+        "Failed to read writeback spares",
+        serde_json::Value::Null,
     )
 }
 
