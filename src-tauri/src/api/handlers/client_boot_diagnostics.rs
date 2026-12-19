@@ -173,7 +173,13 @@ pub async fn get_boot_diagnostics(
 
     // An image lookup failure means the assignment cannot be classified, not
     // that diagnostics failed: report what is known instead of a 500.
-    let image = state.application.images.get(&client.master).await.ok();
+    let image = match state.application.images.get_optional(&client.master).await {
+        Ok(image) => image,
+        Err(error) => {
+            tracing::warn!(client_id = %id, error = %format_args!("{error:#}"), "failed to load the client's image for boot diagnostics");
+            None
+        }
+    };
     let os_type = image
         .as_ref()
         .map(|image| image.os_type.as_str().to_string());
