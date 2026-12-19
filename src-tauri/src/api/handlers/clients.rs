@@ -1500,6 +1500,39 @@ mod error_contract_tests {
     }
 
     #[tokio::test]
+    async fn inventory_boot_accepts_a_client_name_or_mac() {
+        let state = test_state().await;
+        let client = super::ClientManager::new(state.db_pool.clone())
+            .create(client_request("tank/image/windows"))
+            .await
+            .unwrap();
+        for alias in [client.name.clone(), client.mac.clone()] {
+            sqlx::query("UPDATE clients SET inventory_boot_requested = 0 WHERE id = ?")
+                .bind(client.id.as_str())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let response = super::request_inventory_boot(
+                axum::extract::State(state.clone()),
+                axum::extract::Path(alias.clone()),
+            )
+            .await
+            .unwrap_or_else(|(status, body)| panic!("{alias}: {status} {}", body.0));
+            assert!(response.0["message"]
+                .as_str()
+                .unwrap()
+                .contains(&client.name));
+            let requested: i64 =
+                sqlx::query_scalar("SELECT inventory_boot_requested FROM clients WHERE id = ?")
+                    .bind(client.id.as_str())
+                    .fetch_one(&state.db_pool)
+                    .await
+                    .unwrap();
+            assert_eq!(requested, 1, "{alias}");
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_boot_refuses_a_direct_master_assignment_without_a_super_flag() {
         let state = test_state().await;
         let mut request = client_request("tank/image/windows");

@@ -31,10 +31,12 @@ pub(crate) async fn request_inventory_boot(
     pool: &sqlx::SqlitePool,
     client_id: &str,
 ) -> Result<String, InventoryBootError> {
+    // `client_id` may be a name or MAC; every query below uses the ID.
     let existing = ClientManager::new(pool.clone())
-        .get(client_id)
+        .find(client_id)
         .await
-        .map_err(|_| InventoryBootError::NotFound(client_id.to_owned()))?;
+        .context("Failed to load client")?
+        .ok_or_else(|| InventoryBootError::NotFound(client_id.to_owned()))?;
     if InstallationRepository::new(pool.clone())
         .active(&existing.id)
         .await
@@ -52,14 +54,14 @@ pub(crate) async fn request_inventory_boot(
     }
     // Re-check session ownership in the write. The lookups above only select
     // the error to show, and cannot guarantee no session has opened since.
-    if client::request_inventory_boot(pool, client_id)
+    if client::request_inventory_boot(pool, &existing.id)
         .await
         .context("Failed to request inventory boot")?
         == 0
     {
         return Err(InventoryBootError::EligibilityChanged);
     }
-    tracing::info!(%client_id, "requested WinPE NIC inventory boot");
+    tracing::info!(client_id = %existing.id, "requested WinPE NIC inventory boot");
     Ok(existing.name)
 }
 
