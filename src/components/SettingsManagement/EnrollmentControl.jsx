@@ -17,8 +17,9 @@ const formatOpenUntil = (openUntil) => {
 };
 
 // Registration window control: unknown PXE machines may only
-// self-register while the window is open, and land disabled (pool)
-// until an administrator enables and provisions them.
+// self-register while the window is open. They join the default group and,
+// when it resolves to an image, are provisioned, enabled and booted at once;
+// otherwise they wait, disabled, for an administrator to assign an image.
 const EnrollmentControl = () => {
   const { success, error } = useToastStore();
   const settings = useSettings();
@@ -121,8 +122,8 @@ const EnrollmentControl = () => {
           </Badge>
           <span className="text-sm text-muted-foreground">
             {isOpen
-              ? `Unknown machines may register until ${formatOpenUntil(enrollment?.open_until)}.`
-              : "Unknown machines are denied; registered machines appear disabled until enabled."}
+              ? `Unknown machines may register until ${formatOpenUntil(enrollment?.open_until)}. They join the default group and boot its image (the default image unless the group sets one) right away; without an image they wait, disabled.`
+              : "Unknown machines are denied."}
           </span>
         </div>
         <div className="flex flex-wrap items-end gap-2">

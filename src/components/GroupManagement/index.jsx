@@ -151,7 +151,19 @@ export default function GroupManagement() {
               <TableBody>
                 {groups.map((group) => (
                   <TableRow key={group.id}>
-                    <TableCell className="font-medium">{group.name}</TableCell>
+                    <TableCell className="font-medium">
+                      {group.name}
+                      {group.is_default && (
+                        <Badge variant="secondary" className="ml-2">
+                          Default
+                        </Badge>
+                      )}
+                      {group.is_default && (
+                        <div className="text-xs font-normal text-muted-foreground">
+                          Newly enrolled clients join this group
+                        </div>
+                      )}
+                    </TableCell>
                     <TableCell>
                       {group.master ? (
                         <>
@@ -161,7 +173,9 @@ export default function GroupManagement() {
                           </div>
                         </>
                       ) : (
-                        <span className="text-muted-foreground">Not set</span>
+                        <span className="text-muted-foreground">
+                          {group.is_default ? "Default image" : "Not set"}
+                        </span>
                       )}
                     </TableCell>
                     <TableCell>
@@ -204,7 +218,7 @@ export default function GroupManagement() {
                         <Button variant="info" size="sm" onClick={() => setMembersOf(group)}>
                           Members
                         </Button>
-                        {isAdmin && (
+                        {isAdmin && !group.is_default && (
                           <Button variant="destructive" size="sm" onClick={() => handleDelete(group)}>
                             Delete
                           </Button>

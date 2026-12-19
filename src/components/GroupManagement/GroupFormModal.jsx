@@ -149,7 +149,9 @@ const GroupFormModal = ({ group, masters, isOpen, onClose, refresh, onNotes }) =
           }}
           error={errors.master?.message}
         >
-          <NativeSelectOption value="">No shared image</NativeSelectOption>
+          <NativeSelectOption value="">
+            {group?.is_default ? "Default image" : "No shared image"}
+          </NativeSelectOption>
           {masters?.map((master) => (
             <NativeSelectOption key={master.name} value={master.name}>
               {master.name}

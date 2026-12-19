@@ -152,6 +152,26 @@ reboot
     .to_string()
 }
 
+/// iPXE response served right after a new client was registered and its
+/// storage provisioned. Instead of rebooting, it waits briefly and chains back
+/// into the enrollment dispatcher, which now finds an enabled, provisioned
+/// client and returns its normal boot script. A failed chain falls back to a
+/// reboot, which reaches the same dispatcher.
+#[must_use]
+pub fn render_enrollment_continue() -> String {
+    r##"#!ipxe
+echo Diskless Manager: client ${client-mac} enrolled; continuing boot shortly.
+sleep 5
+chain http://${next-server}:4237/enroll/${client-mac} || goto continue_failed
+
+:continue_failed
+echo Could not continue boot; rebooting...
+sleep 5
+reboot
+"##
+    .to_string()
+}
+
 /// iPXE response used when assigned storage could not be made ready.
 #[must_use]
 pub fn render_enrollment_retry() -> String {
@@ -640,6 +660,18 @@ mod tests {
             assert!(!script.contains("sanboot"), "deny scripts must not boot");
             assert!(!script.contains("chain "), "deny scripts must not chain");
         }
+    }
+
+    #[test]
+    fn enrollment_continue_chains_back_to_the_dispatcher_without_booting_itself() {
+        let script = render_enrollment_continue();
+        assert!(script.contains("sleep 5"));
+        assert!(script.contains("chain http://${next-server}:4237/enroll/${client-mac}"));
+        assert!(
+            script.contains("reboot"),
+            "a failed chain must still recover"
+        );
+        assert!(!script.contains("sanboot"));
     }
 
     #[test]
