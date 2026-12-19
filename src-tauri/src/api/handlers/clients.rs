@@ -3,11 +3,9 @@ use crate::persistence::repositories::image;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
     Extension, Json,
 };
 use log::{error, info};
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
@@ -65,26 +63,6 @@ fn image_service(state: &AppState) -> ImageService {
     )
 }
 
-#[derive(Debug)]
-pub struct ErrorResponse {
-    pub status: u16,
-    pub error: String,
-}
-
-impl Serialize for ErrorResponse {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        crate::api::error::serialize_api_error(
-            self.status,
-            &self.error,
-            serde_json::json!({}),
-            serializer,
-        )
-    }
-}
-
 /// Log a client handler failure with its cause and return a generic 500.
 /// The cause stays in the server log; the response carries only `message`.
 pub(crate) fn client_internal_error(
@@ -99,26 +77,6 @@ pub(crate) fn client_internal_error(
         serde_json::Value::Null,
     )
 }
-
-/// Convert a legacy handler error to the shared contract with the same body.
-pub(crate) fn into_api_error(
-    (status, Json(body)): (StatusCode, Json<ErrorResponse>),
-) -> (StatusCode, Json<serde_json::Value>) {
-    crate::api::error::api_error(status, body.error, serde_json::json!({}))
-}
-
-impl IntoResponse for ErrorResponse {
-    fn into_response(self) -> Response {
-        (
-            StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(self),
-        )
-            .into_response()
-    }
-}
-
-/// Result shape shared by the client update handler and its action helpers.
-type UpdateClientResult = Result<Json<Client>, (StatusCode, Json<ErrorResponse>)>;
 
 /// Convert a domain client into the legacy API row shared by the update
 /// handler family.
@@ -362,58 +320,39 @@ async fn ensure_installation_master_is_exclusive(
     state: &AppState,
     master: &str,
     client_id: Option<&str>,
-) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<()> {
     let assigned_client: Option<String> = if let Some(client_id) = client_id {
         client::first_other_client_for_master(&state.db_pool, master, client_id).await
     } else {
         client::first_client_for_master(&state.db_pool, master).await
     }
     .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: 500,
-                error: format!("Failed to check installation image assignments: {error}"),
-            }),
-        )
+        tracing::error!(%master, error = %format_args!("{error:#}"), "failed to check installation image assignments");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to check installation image assignments", Value::Null)
     })?;
 
     if let Some(name) = assigned_client {
-        return Err((
+        return Err(api_error(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: format!(
-                    "Installation image '{master}' is already assigned to client '{name}'"
-                ),
-            }),
+            format!("Installation image '{master}' is already assigned to client '{name}'"),
+            Value::Null,
         ));
     }
     Ok(())
 }
 
-async fn ensure_public_image_assignment(
-    state: &AppState,
-    master: &str,
-) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+async fn ensure_public_image_assignment(state: &AppState, master: &str) -> ApiResult<()> {
     let status: Option<String> = image::stored_image_status(&state.db_pool, master)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: "Could not validate image assignment".into(),
-                }),
-            )
+        .map_err(|error| {
+            tracing::error!(%master, error = %format_args!("{error:#}"), "failed to validate image assignment");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not validate image assignment", Value::Null)
         })?;
     if status.is_some_and(|value| value != "ready") {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error: "Only published ready images can be assigned".into(),
-            }),
+            "Only published ready images can be assigned",
+            Value::Null,
         ));
     }
     Ok(())
@@ -474,17 +413,11 @@ async fn persist_game_selection(
     pool: &sqlx::SqlitePool,
     client_id: &str,
     selection: &[String],
-) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<()> {
     client::replace_game_selection(pool, client_id, selection)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(client_id, "Failed to save the game disk selection", error)
         })
 }
 
@@ -551,28 +484,24 @@ pub(super) async fn refresh_dhcp(
 pub async fn create_client(
     State(state): State<AppState>,
     Json(request): Json<CreateClientRequest>,
-) -> Result<Json<crate::domain::Client>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<crate::domain::Client>> {
     // Serialize uniqueness checks and same-name storage provisioning without pausing existing clients.
     let _client_guard = state
         .client_mutations
         .lock_resource("client-creation")
         .await;
     if validate_ip_address(&request.ip).is_err() || validate_mac_address(&request.mac).is_err() {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                error: "Invalid client IP address or MAC address".to_string(),
-            }),
+            "Invalid client IP address or MAC address",
+            Value::Null,
         ));
     }
     if request.installer_media_id.is_some() {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error: "Installer media is selected when creating an isolated image session".into(),
-            }),
+            "Installer media is selected when creating an isolated image session",
+            Value::Null,
         ));
     }
 
@@ -597,12 +526,10 @@ pub async fn create_client(
             || request.use_game_disk.unwrap_or(false)
             || request.keep_writeback.unwrap_or(false))
     {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error: "OS installation requires the master directly with writeback and game disks disabled".into(),
-            }),
+            "OS installation requires the master directly with writeback and game disks disabled",
+            Value::Null,
         ));
     }
     if installer_media.is_some() {
@@ -610,12 +537,10 @@ pub async fn create_client(
     }
 
     if request.chap_enabled == Some(true) && !settings.client_features.enable_chap_authentication {
-        return Err((
+        return Err(api_error(
             StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                status: StatusCode::FORBIDDEN.as_u16(),
-                error: "CHAP authentication is disabled in System Settings".to_string(),
-            }),
+            "CHAP authentication is disabled in System Settings",
+            Value::Null,
         ));
     }
 
@@ -639,12 +564,10 @@ pub async fn create_client(
             request.name, error
         );
 
-        (
+        api_error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                error: format!("Invalid storage configuration: {error}"),
-            }),
+            format!("Invalid storage configuration: {error}"),
+            Value::Null,
         )
     })?;
     storage_spec.installer_iso = installer_media.map(|media| media.managed_path);
@@ -662,12 +585,10 @@ pub async fn create_client(
             request.name, error
         );
 
-        (
+        api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: format!("Failed to resolve game selection: {error:#}"),
-            }),
+            "Failed to resolve game selection",
+            Value::Null,
         )
     })?;
 
@@ -685,12 +606,10 @@ pub async fn create_client(
                         request.name, error
                     );
 
-                    (
+                    api_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                            error: format!("Failed to generate client CHAP credentials: {error:#}"),
-                        }),
+                        "Failed to generate client CHAP credentials",
+                        Value::Null,
                     )
                 },
             )?,
@@ -733,12 +652,10 @@ pub async fn create_client(
             }
             error!("Failed to create client '{}': {:#}", request.name, error);
 
-            (
+            api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to create client: {error:#}"),
-                }),
+                "Failed to create client",
+                Value::Null,
             )
         })?;
 
@@ -890,9 +807,7 @@ pub async fn update_client(
     let full_form_update = request.master.is_some();
     let effective_master = request.master.as_deref().unwrap_or(&existing_client.master);
     if full_form_update {
-        ensure_public_image_assignment(&state, effective_master)
-            .await
-            .map_err(into_api_error)?;
+        ensure_public_image_assignment(&state, effective_master).await?;
     }
     let effective_media_id: Option<&str> = None;
     let media_changed = effective_media_id != existing_client.installer_media_id.as_deref();
@@ -932,9 +847,7 @@ pub async fn update_client(
         ));
     }
     if installer_media.is_some() {
-        ensure_installation_master_is_exclusive(&state, effective_master, Some(&id))
-            .await
-            .map_err(into_api_error)?;
+        ensure_installation_master_is_exclusive(&state, effective_master, Some(&id)).await?;
     }
 
     // ========================================================================
@@ -986,16 +899,13 @@ pub async fn update_client(
             Value::Null,
         )
     })?
-    .map_err(into_api_error)
 }
 
-fn client_master_reservation_conflict() -> (StatusCode, Json<ErrorResponse>) {
-    (
+fn client_master_reservation_conflict() -> (StatusCode, Json<Value>) {
+    api_error(
         StatusCode::CONFLICT,
-        Json(ErrorResponse {
-            status: 409,
-            error: SuperMasterAssignmentReserved.to_string(),
-        }),
+        SuperMasterAssignmentReserved.to_string(),
+        Value::Null,
     )
 }
 
@@ -1011,35 +921,23 @@ pub async fn exit_legacy_super(
     Extension(claims): Extension<crate::types::Claims>,
     Path(id): Path<String>,
     Json(request): Json<LegacySuperExitRequest>,
-) -> Result<Json<crate::domain::Client>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<crate::domain::Client>> {
     if !claims.is_admin() {
-        return Err((
+        return Err(api_error(
             StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                status: 403,
-                error: "Only administrators can exit legacy Super mode".into(),
-            }),
+            "Only administrators can exit legacy Super mode",
+            Value::Null,
         ));
     }
     let current = ClientManager::new(state.db_pool.clone())
         .get(&id)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: 404,
-                    error: "Client not found".into(),
-                }),
-            )
-        })?;
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "Client not found", Value::Null))?;
     if crate::utils::network::is_online(&current.ip).await {
-        return Err((
+        return Err(api_error(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Legacy Super exit requires the client to be offline".into(),
-            }),
+            "Legacy Super exit requires the client to be offline",
+            Value::Null,
         ));
     }
     state
@@ -1056,22 +954,20 @@ pub async fn exit_legacy_super(
                 || detail.contains("pending")
                 || detail.contains("legacy Super")
                 || detail.contains("snapshot");
-            let status = if conflict {
-                StatusCode::CONFLICT
+            tracing::warn!(client_id = %current.id, error = %detail, conflict, "legacy Super exit failed");
+            if conflict {
+                api_error(
+                    StatusCode::CONFLICT,
+                    "Legacy Super exit conflicts with the client's current state",
+                    Value::Null,
+                )
             } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            (
-                status,
-                Json(ErrorResponse {
-                    status: status.as_u16(),
-                    error: if conflict {
-                        "Legacy Super exit conflicts with the client's current state".into()
-                    } else {
-                        "Legacy Super exit could not be completed".into()
-                    },
-                }),
-            )
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Legacy Super exit could not be completed",
+                    Value::Null,
+                )
+            }
         })
 }
 
@@ -1110,8 +1006,7 @@ pub async fn request_inventory_boot(
 
 #[cfg(test)]
 mod error_contract_tests {
-    use super::ErrorResponse;
-    use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
+    use axum::http::StatusCode;
 
     fn admin_claims() -> crate::types::Claims {
         crate::types::Claims {
@@ -1179,22 +1074,6 @@ mod error_contract_tests {
         assert!(super::storage_configuration_changed(&client, &request));
     }
 
-    #[tokio::test]
-    async fn client_errors_use_the_shared_structured_contract() {
-        let response = ErrorResponse {
-            status: StatusCode::BAD_REQUEST.as_u16(),
-            error: "invalid client".to_string(),
-        }
-        .into_response();
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(payload["code"], "invalid_request");
-        assert_eq!(payload["message"], "invalid client");
-        assert!(payload["operation_id"].as_str().is_some());
-        assert_eq!(payload["details"], serde_json::json!({}));
-        assert!(payload.get("error").is_none());
-    }
     async fn test_state() -> super::AppState {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)

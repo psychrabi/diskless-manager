@@ -15,19 +15,10 @@ use std::collections::HashMap;
 
 use crate::types::image::Snapshot;
 
-type ImageApiError = (
-    StatusCode,
-    Json<crate::api::handlers::clients::ErrorResponse>,
-);
+type ImageApiError = (StatusCode, Json<serde_json::Value>);
 
 fn image_api_error(status: StatusCode, message: impl Into<String>) -> ImageApiError {
-    (
-        status,
-        Json(crate::api::handlers::clients::ErrorResponse {
-            status: status.as_u16(),
-            error: message.into(),
-        }),
-    )
+    crate::api::error::api_error(status, message, serde_json::json!({}))
 }
 
 async fn image_reserved(state: &AppState, image_id: &str) -> anyhow::Result<bool> {
