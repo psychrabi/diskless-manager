@@ -1301,7 +1301,10 @@ mod tests {
         let iscsi = std::sync::Arc::new(FakeIscsi::default());
         std::sync::Arc::get_mut(&mut state.application)
             .expect("test application has one owner")
-            .storage = std::sync::Arc::new(StorageService::new(image.clone(), iscsi.clone()));
+            // An explicit (empty) game list keeps discovery off the host's ZFS.
+            .storage = std::sync::Arc::new(
+            StorageService::new(image.clone(), iscsi.clone()).with_test_game_masters(Vec::new()),
+        );
         {
             let mut settings = state.settings.write().await;
             settings.dhcp.enabled = false;
