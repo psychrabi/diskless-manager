@@ -58,6 +58,9 @@ pub struct GroupInput {
 pub struct GroupView {
     pub id: String,
     pub name: String,
+    /// Newly enrolled clients join the default group. Without an image of
+    /// its own it gives members the default image.
+    pub is_default: bool,
     pub master: Option<String>,
     pub snapshot: Option<String>,
     pub ip_start: Option<String>,
@@ -336,7 +339,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
     }
 
     sqlx::query(
-        "SELECT id, name, master, snapshot, ip_start, ip_end, keep_writeback, use_game_disk FROM client_groups ORDER BY name COLLATE NOCASE",
+        "SELECT id, name, is_default, master, snapshot, ip_start, ip_end, keep_writeback, use_game_disk FROM client_groups ORDER BY name COLLATE NOCASE",
     )
     .fetch_all(pool)
     .await?
@@ -350,6 +353,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
             .map(|ip| ip.to_string());
         Ok(GroupView {
             name: row.try_get("name")?,
+            is_default: row.try_get("is_default")?,
             master: row.try_get("master")?,
             snapshot: row.try_get("snapshot")?,
             ip_start,
@@ -400,8 +404,19 @@ pub async fn update(
 }
 
 /// Deletes a group. Its members stay as they are and become ungrouped.
+/// The default group is kept: enrollment places new clients in it.
 pub async fn delete(pool: &SqlitePool, id: &str) -> Result<(), GroupError> {
     let mut tx = pool.begin().await?;
+    let is_default: Option<bool> =
+        sqlx::query_scalar("SELECT is_default FROM client_groups WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if is_default == Some(true) {
+        return Err(GroupError::Conflict(
+            "The default group cannot be deleted; newly enrolled clients join it".into(),
+        ));
+    }
     sqlx::query("UPDATE clients SET group_id=NULL WHERE group_id=?")
         .bind(id)
         .execute(&mut *tx)
@@ -455,8 +470,9 @@ pub async fn set_client_group(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberDefaults {
     pub group_name: String,
-    /// The group's image and snapshot, unless the group has none or the
-    /// member keeps an image of its own.
+    /// The group's image and snapshot (for a default group without one,
+    /// the default image), unless there is none or the member keeps an
+    /// image of its own.
     pub image: Option<(String, String)>,
     pub keep_writeback: bool,
     pub use_game_disk: bool,
@@ -472,7 +488,7 @@ pub async fn member_defaults(
     client_id: &str,
 ) -> Result<Option<MemberDefaults>, GroupError> {
     let Some(row) = sqlx::query(
-        "SELECT c.ip, c.follow_group_image, g.id, g.name, g.master, g.snapshot, g.ip_start, g.ip_end, g.keep_writeback, g.use_game_disk FROM clients c JOIN client_groups g ON g.id = c.group_id WHERE c.id = ?",
+        "SELECT c.ip, c.follow_group_image, g.id, g.name, g.is_default, g.master, g.snapshot, g.ip_start, g.ip_end, g.keep_writeback, g.use_game_disk FROM clients c JOIN client_groups g ON g.id = c.group_id WHERE c.id = ?",
     )
     .bind(client_id)
     .fetch_optional(pool)
@@ -510,12 +526,80 @@ pub async fn member_defaults(
     let master: Option<String> = row.try_get("master")?;
     let snapshot: Option<String> = row.try_get("snapshot")?;
     let follows: bool = row.try_get("follow_group_image")?;
+    let image = match master.zip(snapshot) {
+        Some(image) => Some(image),
+        None if row.try_get::<bool, _>("is_default")? => default_image(pool).await?,
+        None => None,
+    };
     Ok(Some(MemberDefaults {
         group_name: row.try_get("name")?,
-        image: master.zip(snapshot).filter(|_| follows),
+        image: image.filter(|_| follows),
         keep_writeback: row.try_get("keep_writeback")?,
         use_game_disk: row.try_get("use_game_disk")?,
         game_disks,
         ip,
     }))
+}
+
+/// The default image and its newest snapshot, when a default image with at
+/// least one snapshot is published.
+pub async fn default_image(pool: &SqlitePool) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT m.name, m.name || '@' || s.name FROM images m
+         JOIN images s ON s.parent_id = m.id AND s.kind = 'snapshot'
+         WHERE m.is_default = 1 AND m.kind != 'snapshot'
+         ORDER BY s.created_at DESC, s.id DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+}
+
+/// The group newly enrolled clients join, if one is marked default.
+pub async fn default_group_id(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM client_groups WHERE is_default = 1")
+        .fetch_optional(pool)
+        .await
+}
+
+#[cfg(test)]
+mod default_group_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_migrated_default_group_follows_the_default_image_and_is_kept() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let id = default_group_id(&pool)
+            .await
+            .unwrap()
+            .expect("default group");
+        let groups = list(&pool).await.unwrap();
+        let group = groups.iter().find(|group| group.id == id).unwrap();
+        assert_eq!(group.name, "Default");
+        assert!(group.is_default && group.keep_writeback && group.master.is_none());
+
+        sqlx::raw_sql(
+            "INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, is_default, created_at, updated_at)
+             VALUES ('m', 'pool/m', 'master', 'linux', 1, '/dev/zvol/pool/m', 'raw', 'ready', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, parent_id, created_at, updated_at)
+             VALUES ('old', 'v1', 'snapshot', 'linux', 1, '/dev/zvol/pool/m', 'raw', 'ready', 'm', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    ('new', 'v2', 'snapshot', 'linux', 1, '/dev/zvol/pool/m', 'raw', 'ready', 'm', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');
+             INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at)
+             VALUES ('c', 'PC', '02:00:00:00:00:01', '192.0.2.10', 'pending', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        set_client_group(&pool, "c", Some(&id), true).await.unwrap();
+        let defaults = member_defaults(&pool, "c").await.unwrap().unwrap();
+        assert_eq!(
+            defaults.image,
+            Some(("pool/m".to_owned(), "pool/m@v2".to_owned()))
+        );
+
+        assert!(matches!(
+            delete(&pool, &id).await,
+            Err(GroupError::Conflict(_))
+        ));
+        assert!(default_group_id(&pool).await.unwrap().is_some());
+    }
 }
