@@ -324,7 +324,23 @@ impl ClientManager {
             .ok_or_else(|| anyhow::anyhow!("Client not found: {}", id))
     }
 
+    /// Look a client up by its ID only. `None` means no such client.
+    pub async fn find_by_id(&self, id: &str) -> anyhow::Result<Option<Client>> {
+        let row = sqlx::query_as::<_, ClientRow>(concat!(
+            "SELECT ",
+            legacy_client_columns!(),
+            " FROM clients WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Client::from_legacy_row))
+    }
+
     /// Look a client up by ID, name or MAC. `None` means no such client.
+    ///
+    /// Resolve to the client's ID before locking or querying related tables:
+    /// mutation locks and per-client records are keyed by ID.
     pub async fn find(&self, id: &str) -> anyhow::Result<Option<Client>> {
         let row = sqlx::query_as::<_, ClientRow>(concat!(
             "SELECT ",
