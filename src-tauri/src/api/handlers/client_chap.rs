@@ -3,15 +3,21 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use serde_json::Value;
 
-use super::clients::ErrorResponse;
-use crate::state::AppState;
+use crate::{
+    api::error::{api_error, ApiResult},
+    state::AppState,
+};
 
 /// Rotate a client's iSCSI CHAP secret without rebuilding storage.
+///
+/// The response returns the new secret once: this is the admin-only
+/// credential rotation exception to secret redaction.
 pub async fn rotate_client_chap(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Value>> {
     if !state
         .settings
         .read()
@@ -19,63 +25,52 @@ pub async fn rotate_client_chap(
         .client_features
         .enable_chap_authentication
     {
-        return Err((
+        return Err(api_error(
             StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                status: StatusCode::FORBIDDEN.as_u16(),
-                error: "CHAP authentication is disabled in System Settings".to_string(),
-            }),
+            "CHAP authentication is disabled in System Settings",
+            Value::Null,
         ));
     }
     let _client_guard = state.client_mutations.lock_client(&id).await;
-    if crate::application::client_storage_reservations::has_storage_reservation(&state.db_pool, &id)
-        .await
-        .map_err(|error| {
-            tracing::error!(client_id = %id, %error, "failed to check client storage reservation");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: "Failed to check client storage reservation".into(),
-                }),
-            )
-        })?
-    {
-        return Err((
+    let reserved =
+        crate::application::client_storage_reservations::has_storage_reservation(&state.db_pool, &id)
+            .await
+            .map_err(|error| {
+                tracing::error!(client_id = %id, error = %format_args!("{error:#}"), "failed to check client storage reservation");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to check client storage reservation",
+                    Value::Null,
+                )
+            })?;
+    if reserved {
+        return Err(api_error(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Client storage is reserved by an installer session or hardware profile"
-                    .into(),
-            }),
+            "Client storage is reserved by an installer session or hardware profile",
+            Value::Null,
         ));
     }
 
-    let (client, credentials) =
-        state
-            .application
-            .clients
-            .rotate_chap(&id)
-            .await
-            .map_err(|error| {
-                let not_found = error.to_string().contains("client not found");
-                let status = if not_found {
-                    StatusCode::NOT_FOUND
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                };
-                (
-                    status,
-                    Json(ErrorResponse {
-                        status: status.as_u16(),
-                        error: if not_found {
-                            format!("Client not found: {id}")
-                        } else {
-                            format!("Failed to rotate CHAP credentials: {error}")
-                        },
-                    }),
-                )
-            })?;
+    let (client, credentials) = state
+        .application
+        .clients
+        .rotate_chap(&id)
+        .await
+        .map_err(|error| {
+            tracing::error!(client_id = %id, error = %format_args!("{error:#}"), "failed to rotate CHAP credentials");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to rotate CHAP credentials",
+                Value::Null,
+            )
+        })?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                format!("Client not found: {id}"),
+                Value::Null,
+            )
+        })?;
 
     if let Some(target_iqn) = client
         .target_iqn
@@ -88,12 +83,13 @@ pub async fn rotate_client_chap(
             .storage
             .set_target_chap(target_iqn, Some(&credentials))
             .map_err(|error| {
-                (
+                // The new credentials are already stored; the target keeps
+                // the old ones until this is retried or the client boots.
+                tracing::error!(client_id = %id, %target_iqn, error = %format_args!("{error:#}"), "failed to apply rotated CHAP secret to the target");
+                api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to apply CHAP secret: {error}"),
-                    }),
+                    "Failed to apply CHAP secret",
+                    Value::Null,
                 )
             })?;
     }
@@ -110,4 +106,44 @@ pub async fn rotate_client_chap(
         "password": credentials.password,
         "chap_enabled": true,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rotate_client_chap;
+    use crate::state::AppState;
+    use axum::{
+        extract::{Path, State},
+        http::StatusCode,
+    };
+
+    async fn state(chap_enabled: bool) -> AppState {
+        let state = AppState::for_tests(crate::test_support::migrated_memory_pool().await);
+        state
+            .settings
+            .write()
+            .await
+            .client_features
+            .enable_chap_authentication = chap_enabled;
+        state
+    }
+
+    #[tokio::test]
+    async fn rotation_is_refused_while_chap_is_disabled() {
+        let (status, body) = rotate_client_chap(State(state(false).await), Path("pc001".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body.0["code"], "forbidden");
+    }
+
+    #[tokio::test]
+    async fn rotating_an_unknown_client_is_not_found() {
+        let (status, body) = rotate_client_chap(State(state(true).await), Path("missing".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body.0["code"], "not_found");
+        assert!(body.0["message"].as_str().unwrap().contains("missing"));
+    }
 }

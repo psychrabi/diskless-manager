@@ -5,7 +5,10 @@ use axum::{
 };
 
 use crate::{
-    application::client_lifecycle::PendingRecoverySafetyError, state::AppState, types::Claims,
+    api::error::{api_error, require_admin, ApiResult},
+    application::client_lifecycle::PendingRecoverySafetyError,
+    state::AppState,
+    types::Claims,
 };
 
 #[derive(serde::Serialize)]
@@ -44,16 +47,8 @@ pub async fn delete_client_writeback(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Extension(claims): Extension<Claims>,
-) -> Result<Json<ClientStorageResponse>, (StatusCode, Json<super::clients::ErrorResponse>)> {
-    if !claims.is_admin() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(super::clients::ErrorResponse {
-                status: StatusCode::FORBIDDEN.as_u16(),
-                error: "Administrator access required".into(),
-            }),
-        ));
-    }
+) -> ApiResult<Json<ClientStorageResponse>> {
+    require_admin(&claims)?;
     let task_state = state.clone();
     let task_id = id.clone();
     let result = crate::api::util::spawn_client_locked(
@@ -93,22 +88,18 @@ pub async fn delete_client_writeback(
         Ok(Err(error)) => {
             let status = status_for(&error);
             tracing::warn!(client_id = %id, %error, "client writeback deletion failed");
-            Err((
+            Err(api_error(
                 status,
-                Json(super::clients::ErrorResponse {
-                    status: status.as_u16(),
-                    error: error.to_string(),
-                }),
+                error.to_string(),
+                serde_json::Value::Null,
             ))
         }
         Err(error) => {
             tracing::error!(client_id = %id, %error, "client writeback deletion task failed");
-            Err((
+            Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(super::clients::ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Client storage deletion failed".into(),
-                }),
+                "Client storage deletion failed",
+                serde_json::Value::Null,
             ))
         }
     }
