@@ -5,10 +5,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::clients::ErrorResponse;
 use crate::{
-    application::client_personalization as personalization, domain::ClientId,
-    infrastructure::pxe::windows_personalization::WindowsPersonalizationPlan, state::AppState,
+    api::error::{api_error, require_admin, ApiResult},
+    application::client_personalization as personalization,
+    domain::ClientId,
+    infrastructure::pxe::windows_personalization::WindowsPersonalizationPlan,
+    state::AppState,
     types::Claims,
 };
 
@@ -38,31 +40,29 @@ pub struct PersonalizationView {
     pub last_error: Option<String>,
 }
 
-fn forbidden(message: &str) -> (StatusCode, Json<ErrorResponse>) {
-    (
-        StatusCode::FORBIDDEN,
-        Json(ErrorResponse {
-            status: StatusCode::FORBIDDEN.as_u16(),
-            error: message.to_string(),
-        }),
-    )
+fn failure(
+    status: StatusCode,
+    message: impl Into<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    api_error(status, message, serde_json::Value::Null)
 }
 
-fn failure(status: StatusCode, message: String) -> (StatusCode, Json<ErrorResponse>) {
-    (
-        status,
-        Json(ErrorResponse {
-            status: status.as_u16(),
-            error: message,
-        }),
-    )
+/// Log an internal failure with its cause and return a generic 500.
+fn internal<'a>(
+    client_id: &'a str,
+    message: &'static str,
+) -> impl FnOnce(anyhow::Error) -> (StatusCode, Json<serde_json::Value>) + 'a {
+    move |error| {
+        tracing::error!(%client_id, error = %format_args!("{error:#}"), "{message}");
+        failure(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
 }
 
 /// Resolve the client and whether its assigned image is Windows.
-async fn client_support(
-    state: &AppState,
-    id: &str,
-) -> Result<(String, bool), (StatusCode, Json<ErrorResponse>)> {
+///
+/// A missing image record is unsupported; a failed lookup is an error, so a
+/// database fault is never reported as a non-Windows client.
+async fn client_support(state: &AppState, id: &str) -> ApiResult<(String, bool)> {
     let client_id = ClientId::from_string(id.to_owned())
         .map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
     let client = state
@@ -70,15 +70,15 @@ async fn client_support(
         .clients
         .get(&client_id)
         .await
-        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(internal(id, "Failed to load client"))?
         .ok_or_else(|| failure(StatusCode::NOT_FOUND, format!("Client not found: {id}")))?;
     let supported = state
         .application
         .images
-        .get(&client.master)
+        .get_optional(&client.master)
         .await
-        .map(|image| image.os_type == crate::core::image::OsType::Windows)
-        .unwrap_or(false);
+        .map_err(internal(id, "Failed to load the client's image"))?
+        .is_some_and(|image| image.os_type == crate::core::image::OsType::Windows);
     Ok((client_id.to_string(), supported))
 }
 
@@ -111,27 +111,15 @@ fn view(
     }
 }
 
-fn require_admin(claims: &Claims) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    if !claims.is_admin() {
-        return Err(forbidden("Administrator access required"));
-    }
-    Ok(())
-}
-
 /// GET /api/clients/{id}/windows-personalization
 pub async fn get_personalization(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<PersonalizationView>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<PersonalizationView>> {
     let (client_id, supported) = client_support(&state, &id).await?;
     let stored = personalization::load(&state.db_pool, &client_id)
         .await
-        .map_err(|error| {
-            failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load personalization plan: {error}"),
-            )
-        })?;
+        .map_err(internal(&client_id, "Failed to load personalization plan"))?;
     Ok(Json(view(&client_id, supported, stored)))
 }
 
@@ -145,7 +133,7 @@ pub async fn put_personalization(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
     Json(request): Json<PersonalizationRequest>,
-) -> Result<Json<PersonalizationView>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<PersonalizationView>> {
     require_admin(&claims)?;
     let (client_id, supported) = client_support(&state, &id).await?;
     let plan = WindowsPersonalizationPlan {
@@ -159,7 +147,7 @@ pub async fn put_personalization(
     if !plan.is_empty() && !supported {
         return Err(failure(
             StatusCode::CONFLICT,
-            "Personalization applies only to clients whose assigned image is Windows".into(),
+            "Personalization applies only to clients whose assigned image is Windows",
         ));
     }
     // An empty plan means "inherit the image identity" and clears the row; only
@@ -179,12 +167,7 @@ pub async fn put_personalization(
         chrono::Utc::now().timestamp(),
     )
     .await
-    .map_err(|error| {
-        failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to save personalization plan: {error}"),
-        )
-    })?;
+    .map_err(internal(&client_id, "Failed to save personalization plan"))?;
 
     tracing::info!(
         client_id = %client_id,
@@ -197,12 +180,7 @@ pub async fn put_personalization(
 
     let stored = personalization::load(&state.db_pool, &client_id)
         .await
-        .map_err(|error| {
-            failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load personalization plan: {error}"),
-            )
-        })?;
+        .map_err(internal(&client_id, "Failed to load personalization plan"))?;
     Ok(Json(view(&client_id, supported, stored)))
 }
 
@@ -211,18 +189,13 @@ pub async fn delete_personalization(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
-) -> Result<Json<PersonalizationView>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<PersonalizationView>> {
     require_admin(&claims)?;
     let (client_id, supported) = client_support(&state, &id).await?;
     let _guard = state.client_mutations.lock_client(&client_id).await;
     personalization::clear(&state.db_pool, &client_id)
         .await
-        .map_err(|error| {
-            failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to clear personalization plan: {error}"),
-            )
-        })?;
+        .map_err(internal(&client_id, "Failed to clear personalization plan"))?;
     tracing::info!(client_id = %client_id, user = %claims.sub, "cleared client Windows personalization plan");
     Ok(Json(view(&client_id, supported, None)))
 }
@@ -338,6 +311,32 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
         assert!(body["computer_name"].is_null());
         assert!(body["updated_at"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_failed_image_lookup_is_an_error_not_an_unsupported_client() {
+        let (state, app, admin, _user) = crate::api::security_tests::setup().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('winclient', 'PC-WIN', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/windows', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE images RENAME TO images_unavailable")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let response = app
+            .oneshot(put(
+                &admin,
+                "winclient",
+                serde_json::json!({"computer_name": "pc-01"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "internal_error");
+        assert!(!body["message"].as_str().unwrap().contains("images"));
     }
 
     #[tokio::test]
