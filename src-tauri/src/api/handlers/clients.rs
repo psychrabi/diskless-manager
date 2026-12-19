@@ -8,6 +8,7 @@ use axum::{
 };
 use log::{error, info};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::{
     api::error::{api_error, ApiResult},
@@ -756,7 +757,7 @@ pub async fn update_client(
     Path(id): Path<String>,
     Extension(claims): Extension<crate::types::Claims>,
     Json(mut request): Json<UpdateClientRequest>,
-) -> Result<Json<Client>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Client>> {
     request.writeback = None;
     info!("Updating client");
     let _client_guard = state.client_mutations.lock_client(&id).await;
@@ -767,40 +768,37 @@ pub async fn update_client(
 
     if let Some(ip) = &request.ip {
         if validate_ip_address(ip).is_err() {
-            return Err((
+            return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    error: "Invalid IPv4 address".to_string(),
-                }),
+                "Invalid IPv4 address",
+                Value::Null,
             ));
         }
     }
 
     if let Some(mac) = &request.mac {
         if validate_mac_address(mac).is_err() {
-            return Err((
+            return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    error: "Invalid MAC address".to_string(),
-                }),
+                "Invalid MAC address",
+                Value::Null,
             ));
         }
     }
 
     let manager = ClientManager::new(state.db_pool.clone());
 
-    let existing_client = manager.get(&id).await.map_err(|error| {
-        tracing::error!(client_id = %id, %error, "failed to load client for update");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: "Failed to load client".to_string(),
-            }),
-        )
-    })?;
+    let existing_client = manager
+        .find(&id)
+        .await
+        .map_err(|error| client_internal_error(&id, "Failed to load client", error))?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                format!("Client not found: {id}"),
+                Value::Null,
+            )
+        })?;
 
     // Drafts and verification candidates are session-owned; only a verified
     // publication may make an image assignable. UI hiding is supplemental.
@@ -811,22 +809,14 @@ pub async fn update_client(
                 .await
                 .map_err(|error| {
                     tracing::error!(client_id = %id, %error, "failed to validate image assignment");
-                    (
+                    api_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                            error: "Failed to validate the assigned image".into(),
-                        }),
+                        "Failed to validate the assigned image",
+                        Value::Null,
                     )
                 })?;
             if image.is_some_and(|image| matches!(image.status.as_str(), "draft" | "verifying")) {
-                return Err((
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        status: StatusCode::CONFLICT.as_u16(),
-                        error: "Image is still in the image factory and cannot be assigned until verified publication".into(),
-                    }),
-                ));
+                return Err(api_error(StatusCode::CONFLICT, "Image is still in the image factory and cannot be assigned until verified publication", Value::Null));
             }
         }
     }
@@ -838,22 +828,14 @@ pub async fn update_client(
     .await
     .map_err(|error| {
         tracing::error!(client_id = %id, %error, "failed to check client storage reservation");
-        (
+        api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: 500,
-                error: "Failed to check client storage reservation".into(),
-            }),
+            "Failed to check client storage reservation",
+            Value::Null,
         )
     })?;
     if reserved && !matches!(request.action.as_deref(), Some("shutdown")) {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Client storage is reserved by an installer session or hardware profile; close recovery or remove the profile before changing it".into(),
-            }),
-        ));
+        return Err(api_error(StatusCode::CONFLICT, "Client storage is reserved by an installer session or hardware profile; close recovery or remove the profile before changing it", Value::Null));
     }
 
     if request.chap_enabled == Some(true)
@@ -864,12 +846,10 @@ pub async fn update_client(
             .client_features
             .enable_chap_authentication
     {
-        return Err((
+        return Err(api_error(
             StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                status: StatusCode::FORBIDDEN.as_u16(),
-                error: "CHAP authentication is disabled in System Settings".to_string(),
-            }),
+            "CHAP authentication is disabled in System Settings",
+            Value::Null,
         ));
     }
 
@@ -879,45 +859,40 @@ pub async fn update_client(
         let recovering: i64 = client::pending_reset_count(&state.db_pool, &id)
             .await
             .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: 500,
-                        error: error.to_string(),
-                    }),
-                )
+                client_internal_error(&id, "Failed to check pending storage recovery", error)
             })?;
         if recovering != 0 {
-            return Err((
+            return Err(api_error(
                 StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    status: 409,
-                    error: "Client storage recovery is pending; retry after recovery completes"
-                        .into(),
-                }),
+                "Client storage recovery is pending; retry after recovery completes",
+                Value::Null,
             ));
         }
     }
 
     if request.installer_media_id.is_some() {
-        return Err((StatusCode::BAD_REQUEST, Json(ErrorResponse { status: 400, error: "Installer media cannot be attached to a client target; use an isolated image session".into() })));
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Installer media cannot be attached to a client target; use an isolated image session",
+            Value::Null,
+        ));
     }
     let full_form_update = request.master.is_some();
     let effective_master = request.master.as_deref().unwrap_or(&existing_client.master);
     if full_form_update {
-        ensure_public_image_assignment(&state, effective_master).await?;
+        ensure_public_image_assignment(&state, effective_master)
+            .await
+            .map_err(into_api_error)?;
     }
     let effective_media_id: Option<&str> = None;
     let media_changed = effective_media_id != existing_client.installer_media_id.as_deref();
     let installer_media = installer_media_for_assignment(&state, effective_media_id, media_changed)
         .await
         .map_err(|error| {
-            (
+            api_error(
                 StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: 400,
-                    error: format!("Invalid installation media: {error:#}"),
-                }),
+                format!("Invalid installation media: {error:#}"),
+                Value::Null,
             )
         })?;
     let _installation_master_guard = if installer_media.is_some() {
@@ -940,16 +915,16 @@ pub async fn update_client(
                 .keep_writeback
                 .unwrap_or(existing_client.keep_writeback.unwrap_or(false)))
     {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: 400,
-                error: "OS installation requires the master directly with writeback and game disks disabled".into(),
-            }),
+            "OS installation requires the master directly with writeback and game disks disabled",
+            Value::Null,
         ));
     }
     if installer_media.is_some() {
-        ensure_installation_master_is_exclusive(&state, effective_master, Some(&id)).await?;
+        ensure_installation_master_is_exclusive(&state, effective_master, Some(&id))
+            .await
+            .map_err(into_api_error)?;
     }
 
     // ========================================================================
@@ -995,14 +970,13 @@ pub async fn update_client(
     .await
     .map_err(|error| {
         tracing::error!(%error, "Client assignment worker failed");
-        (
+        api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: 500,
-                error: "Client assignment worker failed".into(),
-            }),
+            "Client assignment worker failed",
+            Value::Null,
         )
     })?
+    .map_err(into_api_error)
 }
 
 fn client_master_reservation_conflict() -> (StatusCode, Json<ErrorResponse>) {
@@ -1403,7 +1377,10 @@ mod error_contract_tests {
         .err()
         .unwrap();
         assert_eq!(status, StatusCode::CONFLICT);
-        assert!(error.0.error.contains("managed Super session"));
+        assert!(error.0["message"]
+            .as_str()
+            .unwrap()
+            .contains("managed Super session"));
     }
 
     #[tokio::test]
@@ -1429,7 +1406,10 @@ mod error_contract_tests {
         .expect_err("generic update must refuse the unsafe legacy Super toggle");
 
         assert_eq!(status, StatusCode::CONFLICT);
-        assert!(error.0.error.contains("managed Super session"));
+        assert!(error.0["message"]
+            .as_str()
+            .unwrap()
+            .contains("managed Super session"));
         let unchanged = super::ClientManager::new(state.db_pool.clone())
             .get(&existing.id)
             .await
@@ -1463,9 +1443,12 @@ mod error_contract_tests {
 
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(
-            error.0.error.contains("snapshot clone"),
-            "{:?}",
-            error.0.error
+            error.0["message"]
+                .as_str()
+                .unwrap()
+                .contains("snapshot clone"),
+            "{}",
+            error.0
         );
     }
 

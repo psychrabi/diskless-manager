@@ -197,6 +197,7 @@ mod tests {
                 serde_json::json!({"enabled": false}),
                 serde_json::json!({"use_game_disk": true}),
                 serde_json::json!({"mac": "02:00:00:00:00:09"}),
+                serde_json::json!({"master": "tank/image/windows"}),
             ] {
                 let (status, error) = put(&app, &admin, "missing", body.clone()).await;
                 assert_eq!(status, StatusCode::NOT_FOUND, "{body}");

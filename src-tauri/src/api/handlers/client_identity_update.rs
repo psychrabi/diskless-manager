@@ -50,8 +50,7 @@ pub async fn update_client(
             Extension(claims),
             Json(request),
         )
-        .await
-        .map_err(super::clients::into_api_error);
+        .await;
     }
 
     let _client_guard = state.client_mutations.lock_client(&id).await;

@@ -319,6 +319,13 @@ impl ClientManager {
     }
 
     pub async fn get(&self, id: &str) -> anyhow::Result<Client> {
+        self.find(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Client not found: {}", id))
+    }
+
+    /// Look a client up by ID, name or MAC. `None` means no such client.
+    pub async fn find(&self, id: &str) -> anyhow::Result<Option<Client>> {
         let row = sqlx::query_as::<_, ClientRow>(concat!(
             "SELECT ",
             legacy_client_columns!(),
@@ -328,10 +335,8 @@ impl ClientManager {
         .bind(id)
         .bind(id)
         .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Client not found: {}", id))?;
-
-        Ok(Client::from_legacy_row(row))
+        .await?;
+        Ok(row.map(Client::from_legacy_row))
     }
 
     pub async fn create(&self, req: CreateClientRequest) -> anyhow::Result<Client> {
