@@ -5,8 +5,11 @@ use axum::{
     Extension, Json,
 };
 
-use super::clients::{domain_to_legacy, ErrorResponse};
+use serde_json::Value;
+
+use super::clients::{client_internal_error, domain_to_legacy};
 use crate::{
+    api::error::{api_error, ApiResult},
     core::client::{Client, UpdateClientRequest},
     state::AppState,
 };
@@ -46,7 +49,7 @@ pub async fn update_client(
     Path(id): Path<String>,
     Extension(claims): Extension<crate::types::Claims>,
     Json(request): Json<UpdateClientRequest>,
-) -> Result<Json<Client>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Client>> {
     if !is_enabled_only_update(&request) {
         return super::client_game_update::update_client(
             State(state),
@@ -62,23 +65,10 @@ pub async fn update_client(
     if crate::application::client_storage_reservations::has_storage_reservation(&state.db_pool, &id)
         .await
         .map_err(|error| {
-            tracing::error!(client_id = %id, %error, "failed to check client storage reservation");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: "Failed to check client storage reservation".into(),
-                }),
-            )
+            client_internal_error(&id, "Failed to check client storage reservation", error)
         })?
     {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Client storage is reserved by an installer session or hardware profile; close recovery or remove the profile before changing it".into(),
-            }),
-        ));
+        return Err(api_error(StatusCode::CONFLICT, "Client storage is reserved by an installer session or hardware profile; close recovery or remove the profile before changing it", Value::Null));
     }
 
     let _existing = state
@@ -86,44 +76,19 @@ pub async fn update_client(
         .clients
         .get_by_string(&id)
         .await
-        .map_err(|error| {
-            tracing::error!(client_id = %id, %error, "failed to load client for enablement update");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to load client".to_string(),
-                }),
-            )
-        })?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: StatusCode::NOT_FOUND.as_u16(),
-                    error: "Client not found".to_string(),
-                }),
-            )
-        })?;
+        .map_err(|error| client_internal_error(&id, "Failed to load client", error))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Client not found", Value::Null))?;
 
     let recovering: i64 = client::pending_reset_count(&state.db_pool, &id)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(&id, "Failed to check pending storage recovery", error)
         })?;
     if recovering != 0 {
-        return Err((
+        return Err(api_error(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Client storage recovery is pending; retry after recovery completes".into(),
-            }),
+            "Client storage recovery is pending; retry after recovery completes",
+            Value::Null,
         ));
     }
 
@@ -137,15 +102,7 @@ pub async fn update_client(
         .clients
         .set_enabled_flag(&id, enabled)
         .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|error| client_internal_error(&id, "Failed to update client", error))?;
 
     if let Err(error) = state.refresh_client_ips().await {
         tracing::warn!(%error, "failed to refresh client IP cache after enabled-state update");
@@ -200,5 +157,86 @@ mod tests {
         let mut game_request = request();
         game_request.game_disks = Some(vec!["tank/game/a".into()]);
         assert!(!is_enabled_only_update(&game_request));
+    }
+
+    mod route {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        async fn put(
+            app: &axum::Router,
+            token: &str,
+            id: &str,
+            body: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/clients/{id}"))
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            (status, serde_json::from_slice(&body).unwrap())
+        }
+
+        #[tokio::test]
+        async fn every_update_path_reports_an_unknown_client_as_not_found() {
+            let (_state, app, admin, _user) = crate::api::security_tests::setup().await;
+            for body in [
+                serde_json::json!({"enabled": false}),
+                serde_json::json!({"use_game_disk": true}),
+                serde_json::json!({"mac": "02:00:00:00:00:09"}),
+            ] {
+                let (status, error) = put(&app, &admin, "missing", body.clone()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+                assert_eq!(error["code"], "not_found", "{body}");
+            }
+        }
+
+        #[tokio::test]
+        async fn pending_recovery_blocks_enablement_and_identity_changes() {
+            let (state, app, admin, _user) = crate::api::security_tests::setup().await;
+            sqlx::raw_sql(
+                "INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at)
+                 VALUES ('pc', 'PC-01', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/windows', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO client_offline_resets(client_id, fingerprint, operation) VALUES ('pc', '', '{}');",
+            )
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+            for body in [
+                serde_json::json!({"enabled": false}),
+                serde_json::json!({"ip": "192.0.2.20"}),
+            ] {
+                let (status, error) = put(&app, &admin, "pc", body.clone()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{body} {error}");
+                assert_eq!(error["code"], "state_conflict", "{body}");
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("recovery is pending"),
+                    "{error}"
+                );
+            }
+            let (enabled, ip): (bool, String) =
+                sqlx::query_as("SELECT enabled, ip FROM clients WHERE id = 'pc'")
+                    .fetch_one(&state.db_pool)
+                    .await
+                    .unwrap();
+            assert!(enabled);
+            assert_eq!(ip, "192.0.2.10");
+        }
     }
 }

@@ -5,8 +5,11 @@ use axum::{
     Extension, Json,
 };
 
-use super::clients::{domain_to_legacy, ErrorResponse};
+use serde_json::Value;
+
+use super::clients::{client_internal_error, domain_to_legacy};
 use crate::{
+    api::error::{api_error, ApiResult},
     core::client::{Client, UpdateClientRequest},
     domain::UpdateClient,
     state::AppState,
@@ -39,7 +42,7 @@ pub async fn update_client(
     Path(id): Path<String>,
     Extension(claims): Extension<crate::types::Claims>,
     Json(request): Json<UpdateClientRequest>,
-) -> Result<Json<Client>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Client>> {
     if !can_use_typed_update(&request) {
         return super::clients::update_client(
             State(state),
@@ -47,30 +50,27 @@ pub async fn update_client(
             Extension(claims),
             Json(request),
         )
-        .await;
+        .await
+        .map_err(super::clients::into_api_error);
     }
 
     let _client_guard = state.client_mutations.lock_client(&id).await;
 
     if let Some(ip) = &request.ip {
         if validate_ip_address(ip).is_err() {
-            return Err((
+            return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    error: "Invalid IPv4 address".to_string(),
-                }),
+                "Invalid IPv4 address",
+                Value::Null,
             ));
         }
     }
     if let Some(mac) = &request.mac {
         if validate_mac_address(mac).is_err() {
-            return Err((
+            return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    error: "Invalid MAC address".to_string(),
-                }),
+                "Invalid MAC address",
+                Value::Null,
             ));
         }
     }
@@ -80,44 +80,19 @@ pub async fn update_client(
         .clients
         .get_by_string(&id)
         .await
-        .map_err(|error| {
-            tracing::error!(client_id = %id, %error, "failed to load client for update");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to load client".to_string(),
-                }),
-            )
-        })?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: StatusCode::NOT_FOUND.as_u16(),
-                    error: "Client not found".to_string(),
-                }),
-            )
-        })?;
+        .map_err(|error| client_internal_error(&id, "Failed to load client", error))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Client not found", Value::Null))?;
 
     let recovering: i64 = client::pending_reset_count(&state.db_pool, &id)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(&id, "Failed to check pending storage recovery", error)
         })?;
     if recovering != 0 {
-        return Err((
+        return Err(api_error(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Client storage recovery is pending; retry after recovery completes".into(),
-            }),
+            "Client storage recovery is pending; retry after recovery completes",
+            Value::Null,
         ));
     }
 
@@ -135,15 +110,7 @@ pub async fn update_client(
         .clients
         .update_by_string(&id, update)
         .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|error| client_internal_error(&id, "Failed to update client", error))?;
 
     client::clear_idle_reset_on_policy_change(
         &state.db_pool,
@@ -152,15 +119,7 @@ pub async fn update_client(
         Some(existing.keep_writeback),
     )
     .await
-    .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: 500,
-                error: error.to_string(),
-            }),
-        )
-    })?;
+    .map_err(|error| client_internal_error(&id, "Failed to update the idle reset policy", error))?;
 
     if let Err(error) = state.refresh_client_ips().await {
         tracing::warn!(%error, "failed to refresh client IP cache after update");

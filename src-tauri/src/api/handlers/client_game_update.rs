@@ -5,8 +5,11 @@ use axum::{
     Extension, Json,
 };
 
-use super::clients::{domain_to_legacy, ErrorResponse};
+use serde_json::Value;
+
+use super::clients::{client_internal_error, domain_to_legacy};
 use crate::{
+    api::error::{api_error, ApiResult},
     application::storage_service::resolve_game_selection,
     core::client::{Client, UpdateClientRequest},
     domain::UpdateClient,
@@ -75,7 +78,7 @@ pub async fn update_client(
     Path(id): Path<String>,
     Extension(claims): Extension<crate::types::Claims>,
     Json(request): Json<UpdateClientRequest>,
-) -> Result<Json<Client>, (StatusCode, Json<ErrorResponse>)> {
+) -> ApiResult<Json<Client>> {
     if !is_game_only_candidate(&request) {
         return super::client_identity_update::update_client(
             State(state),
@@ -93,25 +96,8 @@ pub async fn update_client(
         .clients
         .get_by_string(&id)
         .await
-        .map_err(|error| {
-            tracing::error!(client_id = %id, %error, "failed to load client for game-disk update");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: "Failed to load client".to_string(),
-                }),
-            )
-        })?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    status: StatusCode::NOT_FOUND.as_u16(),
-                    error: "Client not found".to_string(),
-                }),
-            )
-        })?;
+        .map_err(|error| client_internal_error(&id, "Failed to load client", error))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Client not found", Value::Null))?;
 
     if !is_actual_game_only_update(&request, &existing) {
         drop(client_guard);
@@ -127,43 +113,22 @@ pub async fn update_client(
     if crate::application::client_storage_reservations::has_storage_reservation(&state.db_pool, &id)
         .await
         .map_err(|error| {
-            tracing::error!(client_id = %id, %error, "failed to check client storage reservation");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: "Failed to check client storage reservation".into(),
-                }),
-            )
+            client_internal_error(&id, "Failed to check client storage reservation", error)
         })?
     {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Client storage is reserved by an installer session or hardware profile; close recovery or remove the profile before changing it".into(),
-            }),
-        ));
+        return Err(api_error(StatusCode::CONFLICT, "Client storage is reserved by an installer session or hardware profile; close recovery or remove the profile before changing it", Value::Null));
     }
 
     let recovering: i64 = client::pending_reset_count(&state.db_pool, &id)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(&id, "Failed to check pending storage recovery", error)
         })?;
     if recovering != 0 {
-        return Err((
+        return Err(api_error(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error: "Client storage recovery is pending; retry after recovery completes".into(),
-            }),
+            "Client storage recovery is pending; retry after recovery completes",
+            Value::Null,
         ));
     }
 
@@ -174,15 +139,7 @@ pub async fn update_client(
         .clone()
         .unwrap_or_else(|| existing.game_disks.clone());
     let resolved = resolve_effective_game_selection(&state, effective_flag, &effective_stored)
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: format!("Failed to resolve game selection: {error}"),
-                }),
-            )
-        })?;
+        .map_err(|error| client_internal_error(&id, "Failed to resolve game selection", error))?;
 
     let chap = if existing.chap_enabled {
         crate::core::reconciliation::ensure_chap_credentials(
@@ -192,15 +149,7 @@ pub async fn update_client(
             true,
         )
         .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: format!("Failed to ensure CHAP credentials: {error}"),
-                }),
-            )
-        })?
+        .map_err(|error| client_internal_error(&id, "Failed to ensure CHAP credentials", error))?
     } else {
         None
     };
@@ -217,15 +166,7 @@ pub async fn update_client(
         .application
         .storage
         .sync_game_storage(&id, &existing.name, &target_iqn, &resolved, chap.as_ref())
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: format!("Failed to synchronize game storage: {error}"),
-                }),
-            )
-        })?;
+        .map_err(|error| client_internal_error(&id, "Failed to synchronize game storage", error))?;
 
     state
         .application
@@ -233,13 +174,7 @@ pub async fn update_client(
         .set_game_selection(&id, &effective_stored)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(&id, "Failed to save the game disk selection", error)
         })?;
 
     let client = state
@@ -253,15 +188,7 @@ pub async fn update_client(
             },
         )
         .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|error| client_internal_error(&id, "Failed to update client", error))?;
 
     if let Err(error) = state.refresh_client_ips().await {
         tracing::warn!(%error, "failed to refresh client IP cache after game-disk update");
