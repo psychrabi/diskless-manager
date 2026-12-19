@@ -33,6 +33,19 @@ pub async fn delete_client(
         return Err(StatusCode::CONFLICT);
     }
 
+    // Checked before any storage is destroyed: these rows block the final
+    // database delete, which would otherwise fail after the disks are gone.
+    if let Some(blocker) = client::deletion_blocker(&state.db_pool, &id)
+        .await
+        .map_err(|error| {
+            tracing::error!(client_id = %id, %error, "failed to check client deletion blockers");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+    {
+        tracing::warn!(client_id = %id, blocker, "client deletion refused");
+        return Err(StatusCode::CONFLICT);
+    }
+
     tracing::info!(client_id = %id, "deleting client");
 
     let client = state
@@ -92,7 +105,7 @@ pub async fn delete_client(
         .delete(&client.id)
         .await
         .map_err(|error| {
-            tracing::error!(client_id = %id, %error, "database deletion failed");
+            tracing::error!(client_id = %id, error = %format_args!("{error:#}"), "database deletion failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
@@ -120,6 +133,33 @@ mod tests {
         let result = delete_client(State(state), Path("missing".into())).await;
 
         assert_eq!(result, Err(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn a_client_owned_by_an_unfinished_workflow_is_refused_before_cleanup() {
+        let state = migrated_state().await;
+        // No storage columns are set, so this test never reaches the real
+        // storage backends even if the guard regresses.
+        sqlx::raw_sql(
+            "INSERT INTO images (id, name, os_type, size_gb, path, created_at, updated_at)
+             VALUES ('image', 'master', 'windows', 20, '/tmp/master', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at)
+             VALUES ('pc', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/windows', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO super_sessions (id, client_id, prior_image_id, working_clone, state, created_at, updated_at)
+             VALUES ('session', 'pc', 'image', 'tank/super', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        let result = delete_client(State(state.clone()), Path("pc".into())).await;
+
+        assert_eq!(result, Err(StatusCode::CONFLICT));
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 1);
     }
 
     #[tokio::test]
