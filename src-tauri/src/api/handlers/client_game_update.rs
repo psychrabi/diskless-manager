@@ -77,7 +77,7 @@ pub async fn update_client(
     Json(request): Json<UpdateClientRequest>,
 ) -> Result<Json<Client>, (StatusCode, Json<ErrorResponse>)> {
     if !is_game_only_candidate(&request) {
-        return super::client_update_base::update_client(
+        return super::client_identity_update::update_client(
             State(state),
             Path(id),
             Extension(claims),
@@ -115,7 +115,7 @@ pub async fn update_client(
 
     if !is_actual_game_only_update(&request, &existing) {
         drop(client_guard);
-        return super::client_update_base::update_client(
+        return super::client_identity_update::update_client(
             State(state),
             Path(id),
             Extension(claims),

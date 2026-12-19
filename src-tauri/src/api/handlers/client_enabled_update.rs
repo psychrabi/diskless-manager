@@ -31,6 +31,16 @@ fn is_enabled_only_update(request: &UpdateClientRequest) -> bool {
         && request.writeback.is_none()
 }
 
+/// `PUT /api/clients/{id}`.
+///
+/// Each handler serves the narrowest update it recognizes and passes the rest
+/// down the chain:
+/// 1. here: enable or disable only;
+/// 2. [`client_game_update`](super::client_game_update): game disks only;
+/// 3. [`client_identity_update`](super::client_identity_update): MAC, IP and
+///    keep-writeback;
+/// 4. [`clients::update_client`](super::clients::update_client): everything
+///    else, including storage, actions and Super changes.
 pub async fn update_client(
     State(state): State<AppState>,
     Path(id): Path<String>,
