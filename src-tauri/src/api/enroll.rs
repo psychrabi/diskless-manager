@@ -329,7 +329,9 @@ async fn register_pending_client(
         }
     }
 
-    let _ = state.refresh_client_ips().await;
+    if let Err(error) = state.refresh_client_ips().await {
+        tracing::warn!(%error, "failed to refresh client IP cache after enrollment");
+    }
 
     Ok(name)
 }

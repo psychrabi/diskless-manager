@@ -1495,8 +1495,14 @@ impl StorageService {
                     .context("failed to verify newly created client ZFS clone")?;
 
                 if !exists {
-                    let _ = self.image_backend.destroy(&spec.dataset);
-
+                    // Best effort: the clone is not visible, but a partial
+                    // dataset may remain. Report a failed removal with the error.
+                    if let Err(cleanup) = self.image_backend.destroy(&spec.dataset) {
+                        bail!(
+                            "ZFS clone was reported successful but does not exist: {}; removing it also failed: {cleanup:#}",
+                            spec.dataset
+                        );
+                    }
                     bail!(
                         "ZFS clone was reported successful but does not exist: {}",
                         spec.dataset

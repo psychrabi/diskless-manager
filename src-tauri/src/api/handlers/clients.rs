@@ -1863,7 +1863,9 @@ async fn update_client_assignment(
                 }),
             )
         })?;
-        let _ = state.refresh_client_ips().await;
+        if let Err(error) = state.refresh_client_ips().await {
+            tracing::warn!(%error, "failed to refresh client IP cache after client update");
+        }
         refresh_dhcp(&state, &settings, "updating client").await;
         return Ok(Json(client));
     }
@@ -1922,7 +1924,9 @@ async fn update_client_assignment(
                 }),
             )
         })?;
-        let _ = state.refresh_client_ips().await;
+        if let Err(error) = state.refresh_client_ips().await {
+            tracing::warn!(%error, "failed to refresh client IP cache after client update");
+        }
         refresh_dhcp(&state, &settings, "updating client").await;
         return Ok(Json(client));
     }
