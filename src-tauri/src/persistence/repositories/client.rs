@@ -515,6 +515,15 @@ impl ClientRepository {
             .execute(&mut *transaction)
             .await
             .context("failed to close Windows boot tests for deleted client")?;
+        // Completed Super sessions are history only; their storage was already
+        // published or discarded. `super_sessions.client_id` is ON DELETE
+        // RESTRICT, so they must go first. An incomplete session still owns a
+        // working clone and is left in place, making the delete below fail.
+        sqlx::query("DELETE FROM super_sessions WHERE client_id = ? AND state = 'completed'")
+            .bind(id.as_str())
+            .execute(&mut *transaction)
+            .await
+            .context("failed to delete completed Super sessions for client")?;
         let result = sqlx::query(
             r#"
             DELETE FROM clients
@@ -694,6 +703,37 @@ pub(crate) async fn pending_reset_count(
     .bind(client_id)
     .fetch_one(pool)
     .await
+}
+
+/// Names in-flight work that must finish before a client can be deleted.
+///
+/// Each of these rows references the client without `ON DELETE CASCADE` and
+/// stands for storage another workflow still owns, so deleting the client
+/// row would fail (or orphan that storage). Returns `None` when deletion may
+/// proceed.
+pub(crate) async fn deletion_blocker(
+    pool: &SqlitePool,
+    client_id: &str,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let blocker: Option<String> = sqlx::query_scalar(
+        "SELECT CASE
+             WHEN EXISTS (SELECT 1 FROM super_sessions WHERE client_id = ?1 AND state != 'completed')
+                 THEN 'super_session'
+             WHEN EXISTS (SELECT 1 FROM legacy_super_exits WHERE client_id = ?1)
+                 THEN 'legacy_super_exit'
+             WHEN EXISTS (SELECT 1 FROM client_identity_caches WHERE client_id = ?1)
+                 THEN 'identity_cache'
+         END",
+    )
+    .bind(client_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(match blocker.as_deref() {
+        Some("super_session") => Some("an incomplete Super session"),
+        Some("legacy_super_exit") => Some("a pending legacy Super recovery"),
+        Some("identity_cache") => Some("a client identity cache"),
+        _ => None,
+    })
 }
 
 /// Discards idle reset tracking after a writeback policy change.
@@ -988,6 +1028,66 @@ pub(crate) async fn enabled_client_metrics_rows(
 mod tests {
     use super::*;
     use crate::domain::{CreateClient, PxeMode};
+
+    async fn seed_super_client(pool: &SqlitePool, session_states: &[&str]) {
+        sqlx::raw_sql(
+            "INSERT INTO images (id, name, os_type, size_gb, path, created_at, updated_at)
+             VALUES ('image', 'master', 'windows', 20, '/tmp/master', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at)
+             VALUES ('pc', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/windows', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for (index, state) in session_states.iter().enumerate() {
+            sqlx::query("INSERT INTO super_sessions (id, client_id, prior_image_id, working_clone, state, created_at, updated_at) VALUES (?, 'pc', 'image', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .bind(format!("session-{index}"))
+                .bind(format!("tank/super-{index}"))
+                .bind(state)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn count(pool: &SqlitePool, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_client_with_finished_super_sessions_can_be_deleted() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        seed_super_client(&pool, &["completed", "completed"]).await;
+        assert_eq!(deletion_blocker(&pool, "pc").await.unwrap(), None);
+
+        let deleted = ClientRepository::new(pool.clone())
+            .delete(&ClientId::from_string("pc").unwrap())
+            .await
+            .unwrap();
+
+        assert!(deleted);
+        assert_eq!(count(&pool, "clients").await, 0);
+        assert_eq!(count(&pool, "super_sessions").await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_super_session_blocks_client_deletion() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        seed_super_client(&pool, &["completed", "active"]).await;
+
+        assert!(deletion_blocker(&pool, "pc").await.unwrap().is_some());
+        // Even if called directly, the repository keeps the session that still
+        // owns a working clone, and with it the client.
+        assert!(ClientRepository::new(pool.clone())
+            .delete(&ClientId::from_string("pc").unwrap())
+            .await
+            .is_err());
+        assert_eq!(count(&pool, "clients").await, 1);
+        assert_eq!(count(&pool, "super_sessions").await, 2);
+    }
 
     #[tokio::test]
     async fn failed_game_selection_replacement_preserves_previous_selection() {
