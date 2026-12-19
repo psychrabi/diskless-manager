@@ -6,15 +6,17 @@
 
 use axum::{http::StatusCode, Json};
 use log::{error, info};
+use serde_json::Value;
 
 use super::{
-    apply_storage_to_update_request, build_storage_spec, client_master_reservation_conflict,
-    ensure_public_image_assignment, game_configuration_changed, is_unprovisioned_enrollment,
-    persist_game_selection, preserve_persisted_target_iqn, refresh_dhcp,
-    resolve_effective_game_selection, storage_configuration_changed, storage_from_client,
-    ErrorResponse, UpdateClientResult,
+    apply_storage_to_update_request, build_storage_spec, client_internal_error,
+    client_master_reservation_conflict, ensure_public_image_assignment, game_configuration_changed,
+    is_unprovisioned_enrollment, persist_game_selection, preserve_persisted_target_iqn,
+    refresh_dhcp, resolve_effective_game_selection, storage_configuration_changed,
+    storage_from_client,
 };
 use crate::{
+    api::error::{api_error, ApiResult},
     application::image_service::SuperMasterAssignmentReserved,
     core::client::{Client, ClientManager, UpdateClientRequest},
     domain::storage::{ClientStorage, ClientStorageSpec, StorageSource},
@@ -102,8 +104,12 @@ pub(crate) async fn apply_assignment_locked(
         client::pending_reset_count(&state.db_pool, id).await? == 0,
         "client storage recovery is pending"
     );
-    let handler_error =
-        |(_, Json(body)): (StatusCode, Json<ErrorResponse>)| anyhow::anyhow!(body.error);
+    let handler_error = |(_, Json(body)): (StatusCode, Json<Value>)| {
+        anyhow::anyhow!(body["message"]
+            .as_str()
+            .unwrap_or("client assignment failed")
+            .to_owned())
+    };
     if let Some(master) = request.master.as_deref() {
         ensure_public_image_assignment(state, master)
             .await
@@ -128,7 +134,7 @@ pub(super) async fn update_client_assignment(
     existing_client: Client,
     mut request: UpdateClientRequest,
     installer_media: Option<crate::persistence::InstallerMedia>,
-) -> UpdateClientResult {
+) -> ApiResult<Json<Client>> {
     let settings = state.settings.read().await;
 
     // A persistence-only PATCH must retain the selected snapshot. A full form
@@ -152,13 +158,7 @@ pub(super) async fn update_client_assignment(
     let stored_game_disks = crate::core::reconciliation::stored_game_selection(&state.db_pool, &id)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(&id, "Failed to load the game disk selection", error)
         })?;
     let existing_game_flag = existing_client.use_game_disk.unwrap_or(false);
     let boot_changed = storage_configuration_changed(&existing_client, &request);
@@ -181,12 +181,10 @@ pub(super) async fn update_client_assignment(
                         client_master_reservation_conflict()
                     } else {
                         tracing::error!(%error, "Could not check direct master reservation");
-                        (
+                        api_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ErrorResponse {
-                                status: 500,
-                                error: "Could not check master image availability".into(),
-                            }),
+                            "Could not check master image availability",
+                            Value::Null,
                         )
                     }
                 })?,
@@ -208,13 +206,7 @@ pub(super) async fn update_client_assignment(
         crate::core::reconciliation::ensure_chap_credentials(&state.db_pool, &id, chap_name, true)
             .await
             .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: 500,
-                        error: format!("Failed to ensure CHAP credentials: {}", error),
-                    }),
-                )
+                client_internal_error(&id, "Failed to ensure CHAP credentials", error)
             })?
     } else {
         None
@@ -235,13 +227,7 @@ pub(super) async fn update_client_assignment(
                 .storage
                 .set_target_chap(target_iqn, chap_creds.as_ref())
                 .map_err(|error| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            status: 500,
-                            error: format!("Failed to apply CHAP change: {}", error),
-                        }),
-                    )
+                    client_internal_error(&id, "Failed to apply the CHAP change", error)
                 })?;
         }
     }
@@ -259,15 +245,10 @@ pub(super) async fn update_client_assignment(
             )
             .await?;
         }
-        let client = manager.update(&id, request).await.map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
-        })?;
+        let client = manager
+            .update(&id, request)
+            .await
+            .map_err(|error| client_internal_error(&id, "Failed to update client", error))?;
         client::clear_idle_reset_on_policy_change(
             &state.db_pool,
             &id,
@@ -276,13 +257,7 @@ pub(super) async fn update_client_assignment(
         )
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(&id, "Failed to update the idle reset policy", error)
         })?;
         if let Err(error) = state.refresh_client_ips().await {
             tracing::warn!(%error, "failed to refresh client IP cache after client update");
@@ -301,13 +276,7 @@ pub(super) async fn update_client_assignment(
             .unwrap_or_else(|| stored_game_disks.clone());
         let resolved = resolve_effective_game_selection(&state, effective_flag, &effective_stored)
             .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: 500,
-                        error: format!("Failed to resolve game selection: {}", error),
-                    }),
-                )
+                client_internal_error(&id, "Failed to resolve game selection", error)
             })?;
         let target_iqn = existing_client.target_iqn.clone().unwrap_or_else(|| {
             format!(
@@ -327,24 +296,13 @@ pub(super) async fn update_client_assignment(
                 chap_creds.as_ref(),
             )
             .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: 500,
-                        error: format!("Failed to synchronize game storage: {}", error),
-                    }),
-                )
+                client_internal_error(&id, "Failed to synchronize game storage", error)
             })?;
         persist_game_selection(&state.db_pool, &id, &effective_stored).await?;
-        let client = manager.update(&id, request).await.map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
-        })?;
+        let client = manager
+            .update(&id, request)
+            .await
+            .map_err(|error| client_internal_error(&id, "Failed to update client", error))?;
         if let Err(error) = state.refresh_client_ips().await {
             tracing::warn!(%error, "failed to refresh client IP cache after client update");
         }
@@ -371,15 +329,7 @@ pub(super) async fn update_client_assignment(
             .unwrap_or(false),
     )
     .await
-    .map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                error,
-            }),
-        )
-    })?;
+    .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
     storage_spec.installer_iso = installer_media
         .as_ref()
         .map(|media| media.managed_path.clone());
@@ -397,13 +347,7 @@ pub(super) async fn update_client_assignment(
     storage_spec.game_disks =
         resolve_effective_game_selection(&state, effective_game_flag, &effective_game_stored)
             .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: 500,
-                        error: format!("Failed to resolve game selection: {}", error),
-                    }),
-                )
+                client_internal_error(&id, "Failed to resolve game selection", error)
             })?;
 
     // Enforcement travels into the rebuilt target; absence preserves the
@@ -416,13 +360,7 @@ pub(super) async fn update_client_assignment(
         let mut current_storage = storage_from_client(&state.config, &settings, &existing_client)
             .await
             .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error,
-                    }),
-                )
+                client_internal_error(&id, "Failed to read the client's current storage", error)
             })?;
 
         if let Some(dataset) = existing_client.writeback.as_deref().filter(|value| {
@@ -435,21 +373,17 @@ pub(super) async fn update_client_assignment(
                 &crate::config::get_zpool_name(&state.config),
             )
             .map_err(|error| {
-                (
+                api_error(
                     StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        status: 409,
-                        error: format!("Invalid persisted client writeback: {error}"),
-                    }),
+                    format!("Invalid persisted client writeback: {error}"),
+                    Value::Null,
                 )
             })?;
             if dataset == existing_client.master {
-                return Err((
+                return Err(api_error(
                     StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        status: 409,
-                        error: "Client writeback cannot be its master image".into(),
-                    }),
+                    "Client writeback cannot be its master image",
+                    Value::Null,
                 ));
             }
             current_storage.volume.block_device = format!("/dev/zvol/{dataset}").into();
@@ -476,12 +410,10 @@ pub(super) async fn update_client_assignment(
             )
             .await
             .map_err(|error| {
-                (
+                api_error(
                     StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        status: 409,
-                        error: format!("Cannot replace existing writeback: {error:#}"),
-                    }),
+                    format!("Cannot replace existing writeback: {error:#}"),
+                    Value::Null,
                 )
             })?;
         }
@@ -490,27 +422,13 @@ pub(super) async fn update_client_assignment(
         let sessions =
             crate::infrastructure::iscsi::target_has_active_sessions(current_storage.target_iqn())
                 .map_err(|error| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            status: 500,
-                            error: format!("Failed to check iSCSI sessions: {}", error),
-                        }),
-                    )
+                    client_internal_error(&id, "Failed to check iSCSI sessions", error)
                 })?;
         crate::core::reconciliation::ensure_storage_repair_safe(
             current_storage.target_iqn(),
             sessions,
         )
-        .map_err(|error| {
-            (
-                StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    status: 409,
-                    error: error.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|error| api_error(StatusCode::CONFLICT, error.to_string(), Value::Null))?;
 
         state
             .application
@@ -522,12 +440,10 @@ pub(super) async fn update_client_assignment(
                     existing_client.name,
                     error
                 );
-                (
+                api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to remove existing storage: {error:#}"),
-                    }),
+                    "Failed to remove existing storage",
+                    Value::Null,
                 )
             })?;
     }
@@ -537,13 +453,7 @@ pub(super) async fn update_client_assignment(
         .storage
         .create_client_storage(&storage_spec)
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to provision new client storage: {}", error),
-                }),
-            )
+            client_internal_error(&id, "Failed to provision new client storage", error)
         })?;
 
     apply_storage_to_update_request(&mut request, &storage);
@@ -561,13 +471,7 @@ pub(super) async fn update_client_assignment(
             );
         }
 
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: format!("Failed to update client: {}", e),
-            }),
-        )
+        client_internal_error(&id, "Failed to update client", e)
     })?;
 
     // Renaming rebuilds the initiator ACL, so the menu must use the saved identity.
