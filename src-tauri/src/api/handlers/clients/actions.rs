@@ -9,19 +9,21 @@
 use axum::{http::StatusCode, Json};
 use chrono::Utc;
 use log::{error, info};
+use serde_json::Value;
 use std::process::Command;
 
 use super::{
-    build_storage_spec, image_service, preserve_persisted_target_iqn, refresh_dhcp,
-    select_super_snapshot, storage_from_client, ErrorResponse, UpdateClientResult,
+    build_storage_spec, client_internal_error, image_service, preserve_persisted_target_iqn,
+    refresh_dhcp, select_super_snapshot, storage_from_client,
 };
 use crate::{
+    api::error::{api_error, ApiResult},
     core::client::{Client, UpdateClientRequest},
     persistence::repositories::client,
     state::AppState,
 };
 
-pub(super) async fn wake_client(client: &Client) -> UpdateClientResult {
+pub(super) async fn wake_client(client: &Client) -> ApiResult<Json<Client>> {
     let mac = &client.mac;
 
     info!(
@@ -86,12 +88,10 @@ pub(super) async fn wake_client(client: &Client) -> UpdateClientResult {
 
             error!("{}", error_msg);
 
-            Err((
+            Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: error_msg,
-                }),
+                error_msg,
+                Value::Null,
             ))
         }
 
@@ -103,41 +103,32 @@ pub(super) async fn wake_client(client: &Client) -> UpdateClientResult {
 
             error!("{}", error_msg);
 
-            Err((
+            Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: error_msg,
-                }),
+                error_msg,
+                Value::Null,
             ))
         }
     }
 }
 
-pub(super) async fn reboot_client(state: &AppState, client: &Client) -> UpdateClientResult {
+pub(super) async fn reboot_client(state: &AppState, client: &Client) -> ApiResult<Json<Client>> {
     let ip = &client.ip;
 
     if ip.is_empty() {
         let error_msg = format!("IP address not found for '{}'", client.name);
 
-        return Err((
+        return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: error_msg,
-            }),
+            error_msg,
+            Value::Null,
         ));
     }
 
     let master_os =
         crate::api::handlers::control::resolve_master_os(&state.db_pool, &client.master)
             .await
-            .map_err(|error| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse { status: 400, error }),
-                )
-            })?;
+            .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
     let mut cmd = crate::api::handlers::control::build_power_command(
         "reboot",
         ip,
@@ -148,24 +139,16 @@ pub(super) async fn reboot_client(state: &AppState, client: &Client) -> UpdateCl
     let output = crate::api::util::run_command(&mut cmd)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(&client.id, "Failed to run the power command", error)
         })?;
     if !output.status.success() {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                status: 502,
-                error: format!(
-                    "Failed to reboot client: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-            }),
+            format!(
+                "Failed to reboot client: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Value::Null,
         ));
     }
 
@@ -174,30 +157,23 @@ pub(super) async fn reboot_client(state: &AppState, client: &Client) -> UpdateCl
     Ok(Json(client.clone()))
 }
 
-pub(super) async fn shutdown_client(state: &AppState, client: &Client) -> UpdateClientResult {
+pub(super) async fn shutdown_client(state: &AppState, client: &Client) -> ApiResult<Json<Client>> {
     let ip = &client.ip;
 
     if ip.is_empty() {
         let error_msg = format!("IP address not found for '{}'", client.name);
 
-        return Err((
+        return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error: error_msg,
-            }),
+            error_msg,
+            Value::Null,
         ));
     }
 
     let master_os =
         crate::api::handlers::control::resolve_master_os(&state.db_pool, &client.master)
             .await
-            .map_err(|error| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse { status: 400, error }),
-                )
-            })?;
+            .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
     let mut cmd = crate::api::handlers::control::build_power_command(
         "shutdown",
         ip,
@@ -208,24 +184,16 @@ pub(super) async fn shutdown_client(state: &AppState, client: &Client) -> Update
     let output = crate::api::util::run_command(&mut cmd)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: 500,
-                    error: error.to_string(),
-                }),
-            )
+            client_internal_error(&client.id, "Failed to run the power command", error)
         })?;
     if !output.status.success() {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                status: 502,
-                error: format!(
-                    "Failed to shutdown client: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-            }),
+            format!(
+                "Failed to shutdown client: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Value::Null,
         ));
     }
 
@@ -239,38 +207,26 @@ pub(super) async fn toggle_super_mode(
     claims: &crate::types::Claims,
     client: &Client,
     request: &UpdateClientRequest,
-) -> UpdateClientResult {
+) -> ApiResult<Json<Client>> {
     let Some(make_super) = request.make_super else {
         return Ok(Json(client.clone()));
     };
 
     if !claims.is_admin() {
-        return Err((
+        return Err(api_error(
             StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                status: 403,
-                error: "Only administrators can change Super mode".into(),
-            }),
+            "Only administrators can change Super mode",
+            Value::Null,
         ));
     }
     if make_super {
-        return Err((
-                            StatusCode::CONFLICT,
-                            Json(ErrorResponse {
-                                    status: StatusCode::CONFLICT.as_u16(),
-                                    error: "Use the managed Super session API; the legacy toggle can export a shared image as writable storage".into(),
-                            }),
-                    ));
+        return Err(api_error(StatusCode::CONFLICT, "Use the managed Super session API; the legacy toggle can export a shared image as writable storage", Value::Null));
     }
     if client.is_super_mode() {
-        return Err((
+        return Err(api_error(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: 409,
-                error:
-                    "Use the administrator-only legacy Super exit operation and select a snapshot"
-                        .into(),
-            }),
+            "Use the administrator-only legacy Super exit operation and select a snapshot",
+            Value::Null,
         ));
     }
     let settings = state.settings.read().await;
@@ -278,15 +234,13 @@ pub(super) async fn toggle_super_mode(
     let master = client.master.trim().to_string();
 
     if master.is_empty() || master == "pending" {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                error: format!(
-                    "Cannot toggle Super mode for '{}': no master image configured",
-                    client.name
-                ),
-            }),
+            format!(
+                "Cannot toggle Super mode for '{}': no master image configured",
+                client.name
+            ),
+            Value::Null,
         ));
     }
 
@@ -295,28 +249,20 @@ pub(super) async fn toggle_super_mode(
     // writes to return, and rebuilding its storage anyway would
     // discard the clone it is meant to keep.
     if !client.is_super_client() {
-        return Err((
-                            StatusCode::CONFLICT,
-                            Json(ErrorResponse {
-                                    status: StatusCode::CONFLICT.as_u16(),
-                                    error: format!(
+        return Err(api_error(StatusCode::CONFLICT, format!(
                                             "Cannot disable Super mode for '{}': it boots a snapshot clone, not an image directly. Nothing was changed.",
                                             client.name
-                                    ),
-                            }),
-                    ));
+                                    ), Value::Null));
     }
 
     if crate::utils::network::is_online(&client.ip).await {
-        return Err((
+        return Err(api_error(
             StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                status: StatusCode::CONFLICT.as_u16(),
-                error: format!(
-                    "Cannot toggle Super mode for '{}': client must be offline",
-                    client.name
-                ),
-            }),
+            format!(
+                "Cannot toggle Super mode for '{}': client must be offline",
+                client.name
+            ),
+            Value::Null,
         ));
     }
 
@@ -333,49 +279,25 @@ pub(super) async fn toggle_super_mode(
         );
 
         let image = image_service(state).get(&master).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to look up master image '{}': {}", master, e),
-                }),
-            )
+            client_internal_error(&client.id, "Failed to look up the master image", e)
         })?;
 
         let snapshots = image_service(state)
             .snapshots(&image.id)
             .await
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to list snapshots for master '{}': {}", master, e),
-                    }),
-                )
+                client_internal_error(&client.id, "Failed to list the master's snapshots", e)
             })?;
 
         let snapshot_image =
-            select_super_snapshot(&snapshots, &master, request.snapshot.as_deref()).map_err(
-                |error| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse { status: 400, error }),
-                    )
-                },
-            )?;
+            select_super_snapshot(&snapshots, &master, request.snapshot.as_deref())
+                .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
 
         let Some(snapshot_image) = snapshot_image else {
-            return Err((
-                                    StatusCode::BAD_REQUEST,
-                                    Json(ErrorResponse {
-                                            status: StatusCode::BAD_REQUEST.as_u16(),
-                                            error: format!(
+            return Err(api_error(StatusCode::BAD_REQUEST, format!(
                                                     "Cannot disable Super mode for '{}': no snapshots found for master '{}'. Client remains in Super mode.",
                                                     client.name, master
-                                            ),
-                                    }),
-                            ));
+                                            ), Value::Null));
         };
 
         let snapshot_source = format!("{}@{}", master, snapshot_image.name);
@@ -383,12 +305,10 @@ pub(super) async fn toggle_super_mode(
         let current_storage = storage_from_client(&state.config, &settings, &client)
             .await
             .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error,
-                    }),
+                client_internal_error(
+                    &client.id,
+                    "Failed to read the client's current storage",
+                    error,
                 )
             })?;
 
@@ -414,15 +334,7 @@ pub(super) async fn toggle_super_mode(
             client.use_game_disk.unwrap_or(false),
         )
         .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    error,
-                }),
-            )
-        })?;
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
 
         preserve_persisted_target_iqn(&mut spec, &client);
 
@@ -436,13 +348,7 @@ pub(super) async fn toggle_super_mode(
         )
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to resolve CHAP credentials: {}", error),
-                }),
-            )
+            client_internal_error(&client.id, "Failed to resolve CHAP credentials", error)
         })?;
 
         let storage = state
@@ -450,12 +356,10 @@ pub(super) async fn toggle_super_mode(
             .storage
             .create_client_storage(&spec)
             .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        error: format!("Failed to rebuild client storage from snapshot: {}", error),
-                    }),
+                client_internal_error(
+                    &client.id,
+                    "Failed to rebuild client storage from the snapshot",
+                    error,
                 )
             })?;
 
@@ -478,15 +382,7 @@ pub(super) async fn toggle_super_mode(
 
     client::persist_client_runtime_state(&client, &state.db_pool)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to persist Super mode state: {}", e),
-                }),
-            )
-        })?;
+        .map_err(|e| client_internal_error(&client.id, "Failed to save the Super mode state", e))?;
 
     info!(
         "Super mode state saved for client '{}': mode={:?}, device={}",
@@ -511,19 +407,17 @@ pub(super) async fn toggle_super_mode(
 pub(super) async fn reset_client_writeback(
     state: &AppState,
     client: &Client,
-) -> UpdateClientResult {
+) -> ApiResult<Json<Client>> {
     info!("Reset writeback for client: {}", client.name);
 
     let snapshot = match client.snapshot.as_deref() {
         Some(value) if !value.trim().is_empty() => value,
 
         _ => {
-            return Err((
+            return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    error: "Cannot reset writeback: client has no snapshot configured".to_string(),
-                }),
+                "Cannot reset writeback: client has no snapshot configured",
+                Value::Null,
             ));
         }
     };
@@ -540,27 +434,17 @@ pub(super) async fn reset_client_writeback(
         client.use_game_disk.unwrap_or(false),
     )
     .await
-    .map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                error,
-            }),
-        )
-    })?;
+    .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
 
     preserve_persisted_target_iqn(&mut spec, client);
 
     let current = storage_from_client(&state.config, &settings, client)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error,
-                }),
+            client_internal_error(
+                &client.id,
+                "Failed to read the client's current storage",
+                error,
             )
         })?;
 
@@ -569,13 +453,7 @@ pub(super) async fn reset_client_writeback(
         .storage
         .reset_client_storage(&current, &spec)
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to reset client storage: {error:#}"),
-                }),
-            )
+            client_internal_error(&client.id, "Failed to reset client storage", error)
         })?;
 
     info!("Successfully reset writeback for client '{}'", client.name);
@@ -583,7 +461,10 @@ pub(super) async fn reset_client_writeback(
     Ok(Json(client.clone()))
 }
 
-pub(super) async fn reset_client_clean(state: &AppState, client: &Client) -> UpdateClientResult {
+pub(super) async fn reset_client_clean(
+    state: &AppState,
+    client: &Client,
+) -> ApiResult<Json<Client>> {
     info!("Reset to clean state for client: {}", client.name);
 
     let settings = state.settings.read().await;
@@ -603,27 +484,17 @@ pub(super) async fn reset_client_clean(state: &AppState, client: &Client) -> Upd
         client.use_game_disk.unwrap_or(false),
     )
     .await
-    .map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                error,
-            }),
-        )
-    })?;
+    .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
 
     preserve_persisted_target_iqn(&mut spec, client);
 
     let current = storage_from_client(&state.config, &settings, client)
         .await
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error,
-                }),
+            client_internal_error(
+                &client.id,
+                "Failed to read the client's current storage",
+                error,
             )
         })?;
 
@@ -632,13 +503,7 @@ pub(super) async fn reset_client_clean(state: &AppState, client: &Client) -> Upd
         .storage
         .reset_client_storage(&current, &spec)
         .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error: format!("Failed to reset client storage: {error:#}"),
-                }),
-            )
+            client_internal_error(&client.id, "Failed to reset client storage", error)
         })?;
 
     info!("Successfully reset client '{}' to clean state", client.name);
