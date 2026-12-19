@@ -754,12 +754,29 @@ pub async fn create_client(
 
 pub async fn update_client(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Path(requested): Path<String>,
     Extension(claims): Extension<crate::types::Claims>,
     Json(mut request): Json<UpdateClientRequest>,
 ) -> ApiResult<Json<Client>> {
     request.writeback = None;
     info!("Updating client");
+    let manager = ClientManager::new(state.db_pool.clone());
+    let not_found = || {
+        api_error(
+            StatusCode::NOT_FOUND,
+            format!("Client not found: {requested}"),
+            Value::Null,
+        )
+    };
+    // The path may name the client by ID, name or MAC. Resolve it first: the
+    // mutation lock and the reservation and recovery checks below are keyed
+    // by ID, so an alias would bypass them.
+    let id = manager
+        .find(&requested)
+        .await
+        .map_err(|error| client_internal_error(&requested, "Failed to load client", error))?
+        .ok_or_else(not_found)?
+        .id;
     let _client_guard = state.client_mutations.lock_client(&id).await;
 
     // ------------------------------------------------------------------------
@@ -786,19 +803,12 @@ pub async fn update_client(
         }
     }
 
-    let manager = ClientManager::new(state.db_pool.clone());
-
+    // Re-read under the lock: the client may have changed or been deleted.
     let existing_client = manager
-        .find(&id)
+        .find_by_id(&id)
         .await
         .map_err(|error| client_internal_error(&id, "Failed to load client", error))?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                format!("Client not found: {id}"),
-                Value::Null,
-            )
-        })?;
+        .ok_or_else(not_found)?;
 
     // Drafts and verification candidates are session-owned; only a verified
     // publication may make an image assignable. UI hiding is supplemental.
@@ -1035,7 +1045,7 @@ pub async fn exit_legacy_super(
     state
         .super_client_service()
         .await
-        .exit_legacy(&id, &request.snapshot)
+        .exit_legacy(&current.id, &request.snapshot)
         .await
         .map(Json)
         .map_err(|error| {

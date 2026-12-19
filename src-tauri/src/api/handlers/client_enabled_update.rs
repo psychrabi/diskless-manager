@@ -206,6 +206,36 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_name_or_mac_cannot_bypass_the_pending_recovery_check() {
+            let (state, app, admin, _user) = crate::api::security_tests::setup().await;
+            sqlx::raw_sql(
+                "INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at)
+                 VALUES ('pc', 'PC-01', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/windows', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO client_offline_resets(client_id, fingerprint, operation) VALUES ('pc', '', '{}');",
+            )
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+            // A full update refused after the safety checks and before any
+            // storage work, so a bypass shows up as a different refusal.
+            let body = serde_json::json!({
+                "master": "tank/image/windows",
+                "installer_media_id": "media",
+            });
+            for alias in ["pc", "PC-01", "02:00:00:00:00:01"] {
+                let (status, error) = put(&app, &admin, alias, body.clone()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{alias}: {error}");
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("recovery is pending"),
+                    "{alias}: {error}"
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn pending_recovery_blocks_enablement_and_identity_changes() {
             let (state, app, admin, _user) = crate::api::security_tests::setup().await;
             sqlx::raw_sql(
