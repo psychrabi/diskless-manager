@@ -3,6 +3,7 @@ use crate::api::util::spawn_client_locked;
 use crate::persistence::repositories::client;
 use crate::persistence::repositories::network_diagnostics;
 use crate::persistence::repositories::windows_hardware;
+use anyhow::Context;
 use axum::{
     extract::{ConnectInfo, Path, State},
     http::{header, StatusCode},
@@ -221,67 +222,57 @@ pub fn enrollment_window_open(open_until: Option<i64>, now_unix: i64) -> bool {
     open_until.is_some_and(|until| now_unix < until)
 }
 
-/// Register an unknown MAC as a pending (disabled) client pinning its
-/// current lease IP.
+/// A client created by [`register_pending_client`].
+struct EnrolledClient {
+    id: String,
+    name: String,
+    /// Whether the client joined the default group.
+    grouped: bool,
+    /// The image it is provisioned from: its group's, else the default image.
+    image: Option<EnrollmentImage>,
+}
+
+/// The image a newly enrolled client boots.
+struct EnrollmentImage {
+    master: String,
+    snapshot: String,
+    /// Windows clients need the WinPE inventory (Boot NIC identity for
+    /// driver preparation) before their first boot; Linux clients do not.
+    windows: bool,
+}
+
+/// Register an unknown MAC as a disabled, unprovisioned client pinning its
+/// current lease IP, in the default group when there is one. Returns `None`
+/// when the MAC is already registered.
 ///
-/// Pool semantics: the machine appears in the clients list but cannot
-/// boot until an administrator enables and provisions it. Registration
-/// itself is gated on the enrollment window by the caller.
+/// The record starts without an image so that assigning one goes through
+/// the ordinary assignment path, which creates the storage;
+/// [`provision_enrolled_client`] does that for the image returned here.
+/// Registration itself is gated on the enrollment window by the caller.
 async fn register_pending_client(
     state: &AppState,
     mac: MacAddress,
     source_ip: std::net::IpAddr,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Option<EnrolledClient>> {
     let _client_guard = state.client_mutations.lock().await;
     let settings = state.settings.read().await.clone();
 
     let clients = ClientRepository::new(state.db_pool.clone());
-    if let Some(existing) = clients.find_by_mac(&mac).await? {
-        return Ok(existing.name);
+    if clients.find_by_mac(&mac).await?.is_some() {
+        return Ok(None);
     }
 
     let name = client_name_from_mac(&mac);
-    let images =
-        match crate::persistence::repositories::image::ImageRepository::new(state.db_pool.clone())
-            .list()
-            .await
-        {
-            Ok(images) => images,
-            Err(error) => {
-                warn!("failed to find the default image for enrolled client: {error:#}");
-                Vec::new()
-            }
-        };
-    let default_assignment = images
-        .iter()
-        .find(|image| image.is_default && image.kind != crate::core::image::ImageKind::Snapshot)
-        .and_then(|default_image| {
-            images
-                .iter()
-                .filter(|image| {
-                    image.kind == crate::core::image::ImageKind::Snapshot
-                        && image.parent_id.as_deref() == Some(default_image.id.as_str())
-                })
-                .max_by_key(|snapshot| snapshot.created_at)
-                .map(|snapshot| {
-                    (
-                        default_image.name.clone(),
-                        format!("{}@{}", default_image.name, snapshot.name),
-                    )
-                })
-        });
-    let (master, snapshot) =
-        default_assignment.unwrap_or_else(|| ("pending".into(), String::new()));
     let request = CreateClient {
         installer_media_id: None,
         enabled: None,
         name: name.clone(),
         mac: mac.to_string(),
         ip: source_ip.to_string(),
-        // Image selection is metadata only; storage is provisioned after
-        // inventory and administrator enablement.
-        master,
-        snapshot: (!snapshot.is_empty()).then_some(snapshot),
+        // An image recorded here without storage would never be
+        // provisioned: assignment only builds storage when the image changes.
+        master: "pending".into(),
+        snapshot: None,
         block_store: None,
         block_device: None,
         target_iqn: None,
@@ -294,17 +285,27 @@ async fn register_pending_client(
     };
     let mut client = crate::domain::Client::create(request)
         .map_err(|error| anyhow::anyhow!("invalid enrolled client: {error}"))?;
-    // Pool, not provisioned: visible in the UI, barred from booting until
-    // an administrator enables the record and assigns an image.
+    // Barred from booting until it is provisioned and enabled, either by
+    // `provision_enrolled_client` or by an administrator.
     client.enabled = false;
 
     clients.insert(&client).await?;
+    let client_id = client.id.to_string();
+    let grouped = join_default_group(&state.db_pool, &client_id).await;
     tracing::info!(
         client = %client.name,
         mac = %client.mac.as_str(),
         ip = %source_ip,
+        grouped,
         "registered new client via PXE enrollment"
     );
+    let image = match enrollment_image(&state.db_pool, &client_id, grouped).await {
+        Ok(image) => image,
+        Err(error) => {
+            warn!(client = %client.name, "could not resolve the enrolled client's image: {error:#}");
+            None
+        }
+    };
 
     // Pin the lease IP as a static reservation. Best-effort: a broken or
     // disabled DHCP stack must not prevent the client from appearing in the
@@ -333,7 +334,133 @@ async fn register_pending_client(
         tracing::warn!(%error, "failed to refresh client IP cache after enrollment");
     }
 
-    Ok(name)
+    Ok(Some(EnrolledClient {
+        id: client_id,
+        name,
+        grouped,
+        image,
+    }))
+}
+
+/// Put a new client in the default group. Returns whether it joined; a
+/// failure leaves it ungrouped, which only loses the group's defaults.
+async fn join_default_group(pool: &sqlx::SqlitePool, client_id: &str) -> bool {
+    use crate::application::client_groups;
+    let joined = async {
+        let Some(group_id) = client_groups::default_group_id(pool).await? else {
+            return anyhow::Ok(false);
+        };
+        client_groups::set_client_group(pool, client_id, Some(&group_id), true).await?;
+        Ok(true)
+    };
+    joined.await.unwrap_or_else(|error| {
+        warn!(
+            client_id,
+            "could not add enrolled client to the default group: {error:#}"
+        );
+        false
+    })
+}
+
+/// The image an enrolled client should boot: its group's (which for the
+/// default group falls back to the default image), else the default image.
+async fn enrollment_image(
+    pool: &sqlx::SqlitePool,
+    client_id: &str,
+    grouped: bool,
+) -> anyhow::Result<Option<EnrollmentImage>> {
+    use crate::application::client_groups;
+    let image = if grouped {
+        client_groups::member_defaults(pool, client_id)
+            .await?
+            .and_then(|defaults| defaults.image)
+    } else {
+        client_groups::default_image(pool).await?
+    };
+    let Some((master, snapshot)) = image else {
+        return Ok(None);
+    };
+    let os_type: Option<String> =
+        sqlx::query_scalar("SELECT os_type FROM images WHERE name = ? AND kind != 'snapshot'")
+            .bind(&master)
+            .fetch_optional(pool)
+            .await?;
+    Ok(Some(EnrollmentImage {
+        windows: os_type.as_deref() == Some("windows"),
+        master,
+        snapshot,
+    }))
+}
+
+/// Create a newly enrolled client's storage, then enable it. Returns whether
+/// the client is ready to boot.
+///
+/// A grouped client takes its group's image, writeback policy and game
+/// disks through the ordinary group sync; an ungrouped one is assigned the
+/// default image. The work runs in a task holding the client's mutation
+/// lock, so a dropped enrollment request cannot release the lock while
+/// storage is being built. On failure the client stays disabled and
+/// unassigned, and an administrator can assign an image as for any client.
+async fn provision_enrolled_client(
+    state: &AppState,
+    id: String,
+    name: &str,
+    grouped: bool,
+    EnrollmentImage {
+        master, snapshot, ..
+    }: EnrollmentImage,
+) -> bool {
+    let task_state = state.clone();
+    let client_id = id.clone();
+    let task = spawn_client_locked(state.client_mutations.clone(), id, None, async move {
+        if grouped {
+            crate::application::group_sync::sync_client_with_group(&task_state, &client_id, false)
+                .await
+                .context("failed to provision storage from the group image")?;
+        } else {
+            let request = crate::core::client::UpdateClientRequest {
+                master: Some(master),
+                snapshot: Some(snapshot),
+                ..Default::default()
+            };
+            crate::api::handlers::clients::apply_assignment_locked(
+                &task_state,
+                &client_id,
+                request,
+            )
+            .await
+            .context("failed to provision storage from the default image")?;
+        }
+        let provisioned = task_state
+            .application
+            .clients
+            .get_by_string(&client_id)
+            .await?
+            .and_then(|client| client.target_iqn)
+            .is_some_and(|iqn| !iqn.trim().is_empty());
+        anyhow::ensure!(provisioned, "no storage was created for the client");
+        task_state
+            .application
+            .clients
+            .set_enabled_flag(&client_id, true)
+            .await
+            .context("failed to enable the provisioned client")?;
+        anyhow::Ok(())
+    });
+    match task.await {
+        Ok(Ok(Ok(()))) => {
+            tracing::info!(client = %name, "provisioned and enabled enrolled client");
+            true
+        }
+        Ok(Ok(Err(error))) | Ok(Err(error)) => {
+            error!(client = %name, "could not provision enrolled client: {error:#}");
+            false
+        }
+        Err(error) => {
+            error!(client = %name, "enrolled client provisioning task stopped: {error}");
+            false
+        }
+    }
 }
 
 /// Read-only boot-network profile for a registered, enabled diskless client.
@@ -501,6 +628,25 @@ async fn enroll_client(
                 live_menu.unwrap_or_else(crate::infrastructure::pxe::render_enrollment_closed)
             } else {
                 match register_pending_client(&state, parsed, remote.ip()).await {
+                    Ok(Some(EnrolledClient {
+                        id,
+                        name,
+                        grouped,
+                        image: Some(image),
+                    })) => {
+                        let windows = image.windows;
+                        // A Windows client first boots WinPE to record its
+                        // Boot NIC; WinPE then returns to this dispatcher,
+                        // which boots the provisioned disk. A Linux client
+                        // continues straight to its disk.
+                        if provision_enrolled_client(&state, id, &name, grouped, image).await
+                            && !windows
+                        {
+                            crate::infrastructure::pxe::render_enrollment_continue()
+                        } else {
+                            crate::infrastructure::pxe::render_inventory_boot()
+                        }
+                    }
                     Ok(_) => crate::infrastructure::pxe::render_inventory_boot(),
                     Err(error) => {
                         error!("failed to register enrolled client: {error:#}");
@@ -1139,6 +1285,153 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(requested, 0);
+    }
+
+    /// State with fake storage and no host side effects: DHCP is off and
+    /// generated iPXE menus go to a temporary directory.
+    async fn enrollment_state(
+        root: &std::path::Path,
+    ) -> (
+        AppState,
+        std::sync::Arc<FakeImage>,
+        std::sync::Arc<FakeIscsi>,
+    ) {
+        let mut state = test_state().await;
+        let image = std::sync::Arc::new(FakeImage::default());
+        let iscsi = std::sync::Arc::new(FakeIscsi::default());
+        std::sync::Arc::get_mut(&mut state.application)
+            .expect("test application has one owner")
+            .storage = std::sync::Arc::new(StorageService::new(image.clone(), iscsi.clone()));
+        {
+            let mut settings = state.settings.write().await;
+            settings.dhcp.enabled = false;
+            settings.http.root_dir = root.display().to_string();
+            settings.enrollment.open_until = Some(chrono::Utc::now().timestamp() + 600);
+        }
+        (state, image, iscsi)
+    }
+
+    /// Publish `pool/master@ready` as the default image.
+    async fn seed_default_image(state: &AppState, image: &FakeImage, os_type: &str) {
+        for (id, name, kind, parent) in [
+            ("master", "pool/master", "master", None),
+            ("snap", "ready", "snapshot", Some("master")),
+        ] {
+            sqlx::query("INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, parent_id, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, 50, '/dev/zvol/pool/master', 'raw', 'ready', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .bind(id)
+                .bind(name)
+                .bind(kind)
+                .bind(os_type)
+                .bind(parent)
+                .bind(parent.is_none())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+        }
+        image.0.lock().unwrap().extend([
+            ("pool/master".to_owned(), String::new()),
+            ("pool/master@ready".to_owned(), String::new()),
+        ]);
+    }
+
+    async fn enrolled(state: &AppState, mac: &str) -> crate::domain::Client {
+        ClientRepository::new(state.db_pool.clone())
+            .find_by_mac(&MacAddress::parse(mac).unwrap())
+            .await
+            .unwrap()
+            .expect("client registered")
+    }
+
+    #[tokio::test]
+    async fn enrollment_provisions_a_linux_default_image_and_continues_to_boot() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, image, iscsi) = enrollment_state(root.path()).await;
+        seed_default_image(&state, &image, "linux").await;
+
+        let (status, first) = get_enroll(&state, "02:00:00:00:00:21").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            first.contains("chain http://${next-server}:4237/enroll/${client-mac}"),
+            "{first}"
+        );
+        assert!(!first.contains("boot-inventory.wim"));
+        let client = enrolled(&state, "02:00:00:00:00:21").await;
+        assert!(client.enabled);
+        let group: Option<String> = sqlx::query_scalar(
+            "SELECT g.name FROM clients c JOIN client_groups g ON g.id = c.group_id WHERE c.id = ?",
+        )
+        .bind(client.id.as_str())
+        .fetch_one(&state.db_pool)
+        .await
+        .unwrap();
+        assert_eq!(group.as_deref(), Some("Default"));
+        assert_eq!(client.snapshot.as_deref(), Some("pool/master@ready"));
+        assert!(client.target_iqn.is_some_and(|iqn| !iqn.is_empty()));
+        assert_eq!(*iscsi.creates.lock().unwrap(), 1);
+
+        // The chained request boots the provisioned disk without a reboot.
+        let (_, chained) = get_enroll(&state, "02:00:00:00:00:21").await;
+        assert!(chained.contains("sanboot"), "{chained}");
+    }
+
+    #[tokio::test]
+    async fn enrollment_provisions_a_windows_default_image_then_takes_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, image, iscsi) = enrollment_state(root.path()).await;
+        seed_default_image(&state, &image, "windows").await;
+
+        let (_, first) = get_enroll(&state, "02:00:00:00:00:23").await;
+
+        assert!(first.contains("boot-inventory.wim"), "{first}");
+        let client = enrolled(&state, "02:00:00:00:00:23").await;
+        assert!(client.enabled);
+        assert_eq!(client.snapshot.as_deref(), Some("pool/master@ready"));
+        assert!(client.target_iqn.is_some_and(|iqn| !iqn.is_empty()));
+        assert_eq!(*iscsi.creates.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_default_groups_own_image_decides_the_enrollment_boot() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, image, iscsi) = enrollment_state(root.path()).await;
+        seed_default_image(&state, &image, "linux").await;
+        sqlx::raw_sql(
+            "INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, created_at, updated_at)
+             VALUES ('win', 'pool/win', 'master', 'windows', 50, '/dev/zvol/pool/win', 'raw', 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, parent_id, created_at, updated_at)
+             VALUES ('win-v1', 'v1', 'snapshot', 'windows', 50, '/dev/zvol/pool/win', 'raw', 'ready', 'win', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             UPDATE client_groups SET master = 'pool/win', snapshot = 'pool/win@v1' WHERE is_default = 1;",
+        )
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+        image.0.lock().unwrap().extend([
+            ("pool/win".to_owned(), String::new()),
+            ("pool/win@v1".to_owned(), String::new()),
+        ]);
+
+        let (_, first) = get_enroll(&state, "02:00:00:00:00:24").await;
+
+        assert!(first.contains("boot-inventory.wim"), "{first}");
+        let client = enrolled(&state, "02:00:00:00:00:24").await;
+        assert!(client.enabled);
+        assert_eq!(client.snapshot.as_deref(), Some("pool/win@v1"));
+        assert_eq!(*iscsi.creates.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn enrollment_without_a_default_image_waits_for_an_administrator() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, _image, iscsi) = enrollment_state(root.path()).await;
+
+        let (_, first) = get_enroll(&state, "02:00:00:00:00:22").await;
+
+        assert!(first.contains("boot-inventory.wim"), "{first}");
+        let client = enrolled(&state, "02:00:00:00:00:22").await;
+        assert!(!client.enabled);
+        assert_eq!(client.master, "pending");
+        assert_eq!(*iscsi.creates.lock().unwrap(), 0);
     }
 
     #[tokio::test]
