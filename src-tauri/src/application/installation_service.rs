@@ -467,8 +467,9 @@ impl InstallationService {
         };
         let assets: &[&str] = match request.recipe.as_str() {
             "ubuntu" => &["user-data", "meta-data"],
-            "rhel" => &["ks.cfg"],
-            _ => anyhow::bail!("preview is available for Ubuntu and RHEL unattended recipes"),
+            "rhel" | "fedora" => &["ks.cfg"],
+            "debian" => &["preseed.cfg"],
+            _ => anyhow::bail!("preview is available only for unattended Linux recipes"),
         };
         let mut files = serde_json::Map::new();
         for asset in assets {
@@ -1943,9 +1944,9 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
     );
     match (&r.profile, r.recipe.as_str()) {
         (Some(profile), "ubuntu" | "rhel" | "fedora" | "debian") => profile.validate()?,
-        (Some(_), _) => anyhow::bail!(
-            "installer profiles are supported only for Ubuntu and RHEL unattended recipes"
-        ),
+        (Some(_), _) => {
+            anyhow::bail!("installer profiles are supported only for unattended Linux recipes")
+        }
         (None, _) => {}
     }
     ensure!(
@@ -2182,22 +2183,34 @@ mod tests {
             .await
             .unwrap();
         let hash = "$6$salt$".to_owned() + &"a".repeat(86);
-        let request: CreateInstallation = serde_json::from_value(json!({
-            "recipe": "ubuntu",
-            "media_id": "media-a",
-            "image_name": "preview-image",
-            "confirm_erase": true,
-            "username": "operator",
-            "password_hash": hash,
-            "profile": {
-                "hostname": "preview-pc",
-                "packages": ["htop"],
-                "post_install_commands": ["echo ok"]
-            }
-        }))
-        .unwrap();
-        let preview = InstallationService::new(state.clone())
-            .preview("client-a", request)
+        let request = |recipe: &str| -> CreateInstallation {
+            serde_json::from_value(json!({
+                "recipe": recipe,
+                "media_id": "media-a",
+                "image_name": "preview-image",
+                "confirm_erase": true,
+                "username": "operator",
+                "password_hash": hash,
+                "profile": {
+                    "hostname": "preview-pc",
+                    "packages": ["htop"],
+                    "post_install_commands": ["echo ok"]
+                }
+            }))
+            .unwrap()
+        };
+        let service = InstallationService::new(state.clone());
+        for (recipe, file) in [
+            ("rhel", "ks.cfg"),
+            ("fedora", "ks.cfg"),
+            ("debian", "preseed.cfg"),
+        ] {
+            let preview = service.preview("client-a", request(recipe)).await.unwrap();
+            let content = preview["files"][file].as_str().unwrap();
+            assert!(content.contains("preview-pc"), "{recipe}: {content}");
+        }
+        let preview = service
+            .preview("client-a", request("ubuntu"))
             .await
             .unwrap();
         let user_data = preview["files"]["user-data"].as_str().unwrap();

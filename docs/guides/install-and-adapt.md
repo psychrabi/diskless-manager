@@ -41,7 +41,7 @@ Committing a Windows servicing clone and publishing it are separate steps. After
 
 `POST /api/clients/{id}/installation-preview` accepts the same body as starting a factory session and returns the rendered `user-data` and `meta-data` (Ubuntu), `ks.cfg` (RHEL or Fedora), or `preseed.cfg` (Debian). It creates no session, writes no storage, and needs no powered-off client. The Image factory page exposes the profile fields and the same preview, so an administrator can inspect the exact answer file before confirming an erase.
 
-Post-install commands run as root in the installed system: through `curtin in-target` for Ubuntu, a target `%post` for RHEL and Fedora, and `in-target` for Debian. They are administrator-supplied shell, not a sandbox.
+Post-install commands run as root in the installed system: through `curtin in-target` for Ubuntu, a target `%post` for RHEL and Fedora, and `in-target` for Debian. On Debian they run before the finalize step, and any failed step marks the session failed. They are administrator-supplied shell, not a sandbox.
 
 ## Manual ISO boot
 

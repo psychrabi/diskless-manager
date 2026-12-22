@@ -477,23 +477,29 @@ impl RenderContext<'_> {
                 packages.push(package);
             }
         }
-        let mut late = format!(
-            "wget -q -O /target/tmp/diskless-finalize.sh {url}/linux-finalize.sh && in-target sh /tmp/diskless-finalize.sh / ubuntu"
-        );
+        // Finalize runs last: it reports `installed`, after which the server no
+        // longer accepts a failure for this session.
+        let mut steps = Vec::new();
         if let Some(key) = &profile.ssh_authorized_key {
             let inner = format!(
-                "umask 077; install -d -m 700 -o {user} -g {user} /home/{user}/.ssh; printf '%s\\n' {key} >> /home/{user}/.ssh/authorized_keys; chown -R {user}:{user} /home/{user}/.ssh",
+                "umask 077 && install -d -m 700 -o {user} -g {user} /home/{user}/.ssh && printf '%s\\n' {key} >> /home/{user}/.ssh/authorized_keys && chown -R {user}:{user} /home/{user}/.ssh",
                 user = self.username,
                 key = shell_single(key),
             );
-            late.push_str(&format!("; in-target sh -c {}", shell_single(&inner)));
+            steps.push(format!("in-target sh -c {}", shell_single(&inner)));
         }
         for command in &profile.post_install_commands {
-            late.push_str(&format!("; in-target sh -c {}", shell_single(command)));
+            steps.push(format!("in-target sh -c {}", shell_single(command)));
         }
-        late.push_str(&format!(
-            "; wget -q -O /dev/null --header='Content-Type: application/json' --post-data='{{\"state\":\"installing\",\"progress\":95,\"message\":\"Installation finished; verify offline\"}}' {url}/report"
+        steps.push(format!(
+            "wget -q -O /target/tmp/diskless-finalize.sh {url}/linux-finalize.sh"
         ));
+        steps.push("in-target sh /tmp/diskless-finalize.sh / ubuntu".to_owned());
+        // The trailing `false` keeps debian-installer from finishing normally.
+        let late = format!(
+            "{{ {}; }} || {{ wget -q -O /dev/null --header='Content-Type: application/json' --post-data='{{\"state\":\"failed\",\"progress\":10,\"message\":\"Debian post-install step failed; inspect console\"}}' {url}/report; false; }}",
+            steps.join(" && ")
+        );
         format!(
             "### Locale and console\nd-i debian-installer/locale string {locale}\nd-i keyboard-configuration/xkb-keymap select {keyboard}\nd-i console-setup/ask_detect boolean false\n\n### Network and identity\nd-i netcfg/choose_interface select auto\nd-i netcfg/hostname string {hostname}\nd-i netcfg/get_domain string\n\n### Package source\nd-i mirror/country string manual\nd-i mirror/http/hostname string deb.debian.org\nd-i mirror/http/directory string /debian\nd-i mirror/http/proxy string\nd-i mirror/suite string stable\n\n### Clock\nd-i time/zone string {timezone}\nd-i clock-setup/utc boolean true\nd-i clock-setup/ntp boolean false\n\n### Accounts\nd-i passwd/root-login boolean false\nd-i passwd/user-fullname string Diskless User\nd-i passwd/username string {user}\nd-i passwd/user-password-crypted password {hash}\nd-i user-setup/allow-password-weak boolean true\nd-i user-setup/encrypt-home boolean false\n\n### Target disk\nd-i partman-auto/method string regular\nd-i partman-auto/disk string {bypath}\nd-i partman-auto/choose_recipe select atomic\nd-i partman-lvm/device_remove_lvm boolean true\nd-i partman-md/device_remove_md boolean true\nd-i partman/alignment select optimal\nd-i partman/confirm_write_new_label boolean true\nd-i partman/choose_partition select finish\nd-i partman/confirm boolean true\nd-i partman/confirm_nooverwrite boolean true\n\n### Boot loader\nd-i grub-installer/only_debian boolean true\nd-i grub-installer/with_other_os boolean false\nd-i grub-installer/bootdev string {bypath}\nd-i grub-installer/force-efi-extra-removable boolean false\n\n### Packages\nd-i pkgsel/include string {packages}\nd-i pkgsel/upgrade select none\ntasksel tasksel/first multiselect standard, ssh-server\npopularity-contest popularity-contest/participate boolean false\n\n### Gate, adapt, and report\nd-i preseed/early_command string anna-install open-iscsi-udeb 2>/dev/null || true; wget -q -O /tmp/diskless-gate.sh {url}/disk-gate.sh && sh /tmp/diskless-gate.sh || poweroff -f\nd-i preseed/late_command string {late}\n\n### Finish\nd-i finish-install/reboot_in_progress note\nd-i cdrom-detect/eject boolean false\n",
             user = self.username,
@@ -1355,6 +1361,59 @@ mod tests {
         assert!(preseed.contains("in-target sh -c"));
         assert!(preseed.contains("systemctl enable --now sshd"));
         assert!(preseed.contains("--post-data="));
+
+        // Run the generated command with stand-ins for the installer's tools.
+        let late = preseed
+            .lines()
+            .find_map(|line| line.strip_prefix("d-i preseed/late_command string "))
+            .unwrap();
+        let run = |failing: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = tempfile::tempdir().unwrap();
+            let log = bin.path().join("log");
+            for tool in ["wget", "in-target"] {
+                let path = bin.path().join(tool);
+                std::fs::write(
+                    &path,
+                    "#!/bin/sh\nprintf '%s\\n' \"${0##*/} $*\" >> \"$LOG\"\n[ -z \"$FAILING\" ] && exit 0\ncase \"$*\" in *\"$FAILING\"*) exit 1;; esac\n",
+                )
+                .unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", late])
+                .env("PATH", bin.path())
+                .env("LOG", &log)
+                .env("FAILING", failing)
+                .status()
+                .unwrap();
+            (status.success(), std::fs::read_to_string(log).unwrap())
+        };
+        let (succeeded, log) = run("");
+        assert!(succeeded);
+        assert!(!log.contains("\"state\":\"failed\""), "{log}");
+        assert!(log
+            .trim_end()
+            .ends_with("in-target sh /tmp/diskless-finalize.sh / ubuntu"));
+        for step in [
+            "authorized_keys",
+            "systemctl enable",
+            "linux-finalize.sh",
+            "sh /tmp/diskless-finalize.sh",
+        ] {
+            let (succeeded, log) = run(step);
+            assert!(!succeeded, "{step}");
+            assert!(
+                log.trim_end()
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("\"state\":\"failed\""),
+                "{step}: {log}"
+            );
+        }
+        let (_, log) = run("systemctl enable");
+        assert!(!log.contains("diskless-finalize.sh"), "{log}");
     }
 
     #[test]

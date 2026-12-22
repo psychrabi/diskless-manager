@@ -16,7 +16,7 @@ pub const MAX_POST_INSTALL_COMMANDS: usize = 16;
 /// Maximum length of one post-install command.
 pub const MAX_COMMAND_LEN: usize = 512;
 
-/// Optional answer-file fields for Ubuntu autoinstall and RHEL kickstart.
+/// Optional answer-file fields for the unattended Linux recipes.
 ///
 /// Empty values keep the historical generated payload unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

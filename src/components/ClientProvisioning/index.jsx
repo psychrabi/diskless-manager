@@ -320,7 +320,7 @@ export default function ClientProvisioning() {
               {linux && (
                 <details className="rounded-xl border border-border/70 bg-muted/10 p-3">
                   <summary className="cursor-pointer text-[12px] font-medium text-foreground">Installer profile (optional)</summary>
-                  <p className="mt-1 text-xs leading-4 text-muted-foreground">Validated fields for the Ubuntu autoinstall or RHEL kickstart answer file. Empty fields keep the defaults; the disk gate and finalize steps are always kept.</p>
+                  <p className="mt-1 text-xs leading-4 text-muted-foreground">Validated fields for the Linux installer answer file. Empty fields keep the defaults; the disk gate and finalize steps are always kept.</p>
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">
                     <div className="grid gap-1.5">
                       <label htmlFor="factory-profile-hostname" className="text-xs font-medium text-muted-foreground">Hostname</label>
@@ -358,7 +358,7 @@ export default function ClientProvisioning() {
                   {preview && (
                     <div className="mt-3 grid gap-2">
                       {Object.entries(preview.files || {}).map(([name, content]) => (
-                        <details key={name} open={name === "user-data" || name === "ks.cfg"}>
+                        <details key={name} open={["user-data", "ks.cfg", "preseed.cfg"].includes(name)}>
                           <summary className="cursor-pointer text-xs font-medium text-muted-foreground">{name}</summary>
                           <pre className="mt-1 max-h-72 overflow-auto rounded-lg bg-muted/40 p-3 text-[11px] leading-5">{content}</pre>
                         </details>
