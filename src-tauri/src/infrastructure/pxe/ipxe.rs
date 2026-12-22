@@ -347,6 +347,7 @@ pub fn render_client_script_for_boot(
     // byte-identical so unauthenticated menus never change.
     let chap_settings = chap_settings(chap);
     let auto_pnp = render_auto_pnp_block();
+    let initiator_iqn = client_initiator_iqn(client_name);
 
     if !ready {
         return format!(
@@ -357,6 +358,7 @@ isset ${{boot-nic}} || set boot-nic net0
 # Attach its iSCSI disk and boot WinPE for installation.
 set client {slug}
 set target-iqn {target_iqn}
+set initiator-iqn {initiator_iqn}
 set boot-url http://${{next-server}}{port_suffix}
 set keep-san 1
 {chap_settings}
@@ -379,7 +381,6 @@ shell
     }
 
     let root = format!("/dev/disk/by-path/ip-${{next-server}}:3260-iscsi-{target_iqn}-lun-0");
-    let initiator_iqn = client_initiator_iqn(client_name);
     let nvme_nqn = format!("nqn.2026-09.local.diskless:client.{slug}");
     // A client with an assigned Windows image boots it directly: the assignment
     // is authoritative, so a menu would only add its timeout to every boot.
@@ -712,6 +713,13 @@ mod tests {
             None,
         );
         assert!(script.contains("sanhook ${root-path}"));
+        // The target refuses logins under any other name.
+        assert!(
+            script
+                .find("set initiator-iqn iqn.2026-01.client:client.pc001\n")
+                .unwrap()
+                < script.find("sanhook").unwrap()
+        );
         assert!(script.contains("kernel ${boot-url}/boot/winpe/wimboot"));
         assert!(!script.contains("boot_windows_nvme"));
     }

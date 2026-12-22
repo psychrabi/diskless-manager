@@ -10,7 +10,7 @@ pub use super::provisioner::IscsiProvisioner;
 
 use super::model::{
     ChapCredentials, IscsiLunBacking, IscsiLunSpec, IscsiLunState, IscsiProvisionResult,
-    IscsiTargetSpec, IscsiTargetState,
+    IscsiTargetSpec, IscsiTargetState, ACL_NOPIN_RESPONSE_TIMEOUT_SECS,
 };
 
 fn tree_has_node(output: &str, name: &str) -> bool {
@@ -204,6 +204,15 @@ impl TargetCliProvisioner {
             .with_context(|| format!("failed to remove iSCSI target '{target_iqn}'"))
     }
 
+    /// Admit only named ACLs unless this is a CHAP-protected service target.
+    fn initiator_attributes(spec: &IscsiTargetSpec) -> [&'static str; 2] {
+        if spec.admits_unnamed_initiators() {
+            ["generate_node_acls=1", "cache_dynamic_acls=1"]
+        } else {
+            ["generate_node_acls=0", "cache_dynamic_acls=0"]
+        }
+    }
+
     fn configure_tpg(&self, spec: &IscsiTargetSpec) -> Result<()> {
         let tpg = Self::tpg_path(&spec.target_iqn);
         // demo_mode_write_protect makes every LUN in the TPG read-only, so it
@@ -215,10 +224,9 @@ impl TargetCliProvisioner {
             tpg.as_str(),
             "set",
             "attribute",
-            "generate_node_acls=1",
-            "cache_dynamic_acls=1",
             "demo_mode_write_protect=0",
         ];
+        attributes.extend(Self::initiator_attributes(spec));
         if spec.chap.is_none() {
             attributes.push("authentication=0");
         }
@@ -385,6 +393,14 @@ impl TargetCliProvisioner {
             changed = true;
         }
         let acl = format!("{acls}/{initiator}");
+        self.execute([
+            "targetcli",
+            &acl,
+            "set",
+            "attribute",
+            &format!("nopin_response_timeout={ACL_NOPIN_RESPONSE_TIMEOUT_SECS}"),
+        ])
+        .context("failed to set iSCSI ACL ping timeout")?;
         // Promoted ACLs use node_auth rather than the TPG's dynamic credentials.
         if let Some(chap) = spec.chap.as_ref() {
             self.set_chap(&acl, chap)?;
@@ -674,7 +690,16 @@ impl IscsiProvisioner for TargetCliProvisioner {
         Self::validate_acl_spec(spec)?;
         let operation = self
             .ensure_acl_inner(spec)
-            .and_then(|_| self.ensure_fileio_acl_mappings_readonly(spec, None));
+            // Close the target only once the client's own ACL is usable.
+            // Established sessions are unaffected; this governs new logins.
+            .and_then(|_| {
+                let tpg = Self::tpg_path(&spec.target_iqn);
+                let mut command = vec!["targetcli", tpg.as_str(), "set", "attribute"];
+                command.extend(Self::initiator_attributes(spec));
+                self.execute(command)
+                    .context("failed to restrict the iSCSI target to named initiators")
+            })
+            .and_then(|()| self.ensure_fileio_acl_mappings_readonly(spec, None));
         // Even a failed promotion can have retained a live ACL that must survive reboot.
         match (operation, self.save()) {
             (Err(error), Err(save)) => {
@@ -1209,7 +1234,18 @@ exit 0
             1,
             "{commands}"
         );
-        assert!(!commands.contains("attribute"), "{commands}");
+        let attributes: Vec<_> = commands
+            .lines()
+            .filter_map(|line| line.split_once("/tpg1").map(|(_, rest)| rest))
+            .filter(|line| line.contains("attribute"))
+            .collect();
+        // The named ACL is ready before unnamed initiators are refused, and
+        // authentication is not touched.
+        let ensured = [
+            "/acls/iqn.2026-01.client:client.pc001 set attribute nopin_response_timeout=5",
+            " set attribute generate_node_acls=0 cache_dynamic_acls=0",
+        ];
+        assert_eq!(attributes, [ensured, ensured].concat(), "{commands}");
         assert!(!commands.contains("delete"), "{commands}");
     }
     use super::{parse_backstore, parse_luns, tree_has_node, TargetCliProvisioner};
@@ -1298,7 +1334,12 @@ exit 0
                     commands.contains("/backstores/fileio create installer "),
                     "{commands}"
                 );
-                assert!(commands.contains("demo_mode_write_protect=0"), "{commands}");
+                assert!(
+                    commands.contains(
+                        "demo_mode_write_protect=0 generate_node_acls=0 cache_dynamic_acls=0"
+                    ),
+                    "{commands}"
+                );
                 assert!(
                     commands.contains(&format!(
                         "installer {} 8",

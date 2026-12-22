@@ -2,6 +2,14 @@ use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf};
 
+/// Seconds LIO waits for a client to answer a ping before dropping its session.
+///
+/// The kernel default of 30 keeps a powered-off client "connected" for about 45
+/// seconds. The 15-second idle interval before the ping stays at its default
+/// because iPXE never answers pings: pinging sooner would drop live boot sessions
+/// during short pauses.
+pub(crate) const ACL_NOPIN_RESPONSE_TIMEOUT_SECS: u32 = 5;
+
 /// Specification for one LUN exposed through an iSCSI target.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IscsiLunSpec {
@@ -108,6 +116,16 @@ pub struct IscsiTargetSpec {
 }
 
 impl IscsiTargetSpec {
+    /// Whether LIO may admit initiators that have no named ACL.
+    ///
+    /// Only service targets need this: a remote Windows worker logs in under
+    /// its own name and is authenticated by single-use CHAP credentials. Client
+    /// targets name their initiator, and a target with neither fails closed.
+    #[must_use]
+    pub fn admits_unnamed_initiators(&self) -> bool {
+        self.initiator_iqn.is_none() && self.chap.is_some()
+    }
+
     /// Construct a target containing one LUN.
     pub fn new(
         target_iqn: impl Into<String>,

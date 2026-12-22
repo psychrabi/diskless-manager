@@ -177,6 +177,7 @@ impl ConfigFs for FixtureFs {
             for attr in ["auth/userid", "auth/password"] {
                 self.attribute(path.join(attr), "")?;
             }
+            self.attribute(path.join("attrib/nopin_response_timeout"), "30")?;
             self.attribute(path.join("info"), "No active iSCSI Session")?;
         } else if name.starts_with("lun_") {
             self.attribute(path.join("write_protect"), "0")?;
@@ -293,7 +294,7 @@ fn named_acl_chap_survives_promotion_and_rotation() {
     );
     assert_eq!(
         std::fs::read_to_string(tpg.join("attrib/generate_node_acls")).unwrap(),
-        "1"
+        "0"
     );
     engine
         .execute(
@@ -311,7 +312,7 @@ fn named_acl_chap_survives_promotion_and_rotation() {
 }
 
 #[test]
-fn named_acl_is_added_to_active_target_without_changing_dynamic_acl_mode() {
+fn named_acl_on_active_target_refuses_unnamed_initiators() {
     let (dir, engine, mut spec) = fixture();
     engine
         .execute(Operation::Create(spec.clone()), &mut || Ok(()))
@@ -321,19 +322,34 @@ fn named_acl_is_added_to_active_target_without_changing_dynamic_acl_mode() {
         .path()
         .join("iscsi/iqn.2024-01.com.diskless:test/tpgt_1");
     std::fs::write(tpg.join("dynamic_sessions"), "active session\n").unwrap();
+    // Targets provisioned by earlier releases admitted every initiator.
+    for attribute in ["generate_node_acls", "cache_dynamic_acls"] {
+        std::fs::write(tpg.join("attrib").join(attribute), "1").unwrap();
+    }
     engine
         .execute(Operation::EnsureAcl(spec.clone()), &mut || Ok(()))
         .unwrap();
     let acl = tpg.join("acls/iqn.2026-01.client:client.pc001");
     assert!(acl.join("lun_0/diskless").is_symlink());
     assert!(acl.join("lun_1/diskless").is_symlink());
+    for attribute in ["generate_node_acls", "cache_dynamic_acls"] {
+        assert_eq!(
+            std::fs::read_to_string(tpg.join("attrib").join(attribute)).unwrap(),
+            "0"
+        );
+    }
     assert_eq!(
-        std::fs::read_to_string(tpg.join("attrib/generate_node_acls")).unwrap(),
-        "1"
+        std::fs::read_to_string(tpg.join("dynamic_sessions")).unwrap(),
+        "active session\n"
     );
+    // An ACL created before this setting existed is updated on the next ensure.
+    let timeout = acl.join("attrib/nopin_response_timeout");
+    assert_eq!(std::fs::read_to_string(&timeout).unwrap(), "5");
+    std::fs::write(&timeout, "30").unwrap();
     engine
         .execute(Operation::EnsureAcl(spec), &mut || Ok(()))
         .unwrap();
+    assert_eq!(std::fs::read_to_string(&timeout).unwrap(), "5");
     assert!(engine
         .execute(
             Operation::Create(IscsiTargetSpec::new(
@@ -348,6 +364,37 @@ fn named_acl_is_added_to_active_target_without_changing_dynamic_acl_mode() {
 }
 
 #[test]
+fn only_chap_service_targets_admit_unnamed_initiators() {
+    let chap = ChapCredentials {
+        username: "servicing-test".into(),
+        password: "syntheticsecret1".into(),
+    };
+    let client = || Some("iqn.2026-01.client:client.pc001".to_owned());
+    for (initiator, chap, expected) in [
+        (None, Some(chap.clone()), "1"),
+        (None, None, "0"),
+        (client(), Some(chap), "0"),
+        (client(), None, "0"),
+    ] {
+        let (dir, engine, mut spec) = fixture();
+        spec.initiator_iqn = initiator;
+        spec.chap = chap;
+        engine
+            .execute(Operation::Create(spec), &mut || Ok(()))
+            .unwrap();
+        let attributes = dir
+            .path()
+            .join("iscsi/iqn.2024-01.com.diskless:test/tpgt_1/attrib");
+        for attribute in ["generate_node_acls", "cache_dynamic_acls"] {
+            assert_eq!(
+                std::fs::read_to_string(attributes.join(attribute)).unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn failed_named_acl_mapping_keeps_promoted_live_acl_for_retry() {
     let (dir, engine, mut spec) = fixture();
     engine
@@ -358,6 +405,7 @@ fn failed_named_acl_mapping_keeps_promoted_live_acl_for_retry() {
         .path()
         .join("iscsi/iqn.2024-01.com.diskless:test/tpgt_1");
     std::fs::write(tpg.join("dynamic_sessions"), "active session\n").unwrap();
+    std::fs::write(tpg.join("attrib/generate_node_acls"), "1").unwrap();
     *engine.fs.fail.borrow_mut() = Some("lun_1/write_protect".into());
     assert!(engine
         .execute(Operation::EnsureAcl(spec.clone()), &mut || Ok(()))
@@ -366,6 +414,11 @@ fn failed_named_acl_mapping_keeps_promoted_live_acl_for_retry() {
     assert!(
         acl.exists(),
         "live ACL must never be deleted during rollback"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tpg.join("attrib/generate_node_acls")).unwrap(),
+        "1",
+        "an incomplete client ACL must not lock the client out"
     );
     assert_eq!(
         std::fs::read_to_string(tpg.join("dynamic_sessions")).unwrap(),

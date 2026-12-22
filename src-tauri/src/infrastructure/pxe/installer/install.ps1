@@ -184,24 +184,16 @@ function Connect-Target([string]$Target, [string]$Portal) {
     if (-not (Get-Command 'iscsicli.exe' -ErrorAction SilentlyContinue)) {
         throw 'Dedicated WinPE requires the iSCSI Initiator (WinPE-iSCSI optional component) to connect the installer target: iscsicli.exe unavailable'
     }
-    # The initiator's node name lives in its service parameters, and the
-    # WinPE default would fall back to a read-only dynamic ACL instead of the
-    # target's named ACL. Set it before the demand-start service reads it;
-    # the iscsidsc node-name call is not available from WinPE.
-    $IscsiService = 'HKLM:\SYSTEM\CurrentControlSet\Services\MSiSCSI'
-    if (-not (Test-Path $IscsiService)) {
+    if (-not (Get-Service -Name 'MSiSCSI' -ErrorAction SilentlyContinue)) {
         throw 'Dedicated WinPE lacks the iSCSI Initiator service (WinPE-iSCSI optional component)'
     }
-    # New-Item -Force deletes an existing key together with its values, which
-    # would drop the ServiceDll registration the image ships; the service then
-    # fails to start with "System error 2". Only create a missing key.
-    if (-not (Test-Path "$IscsiService\Parameters")) {
-        New-Item -Path "$IscsiService\Parameters" -Force | Out-Null
-    }
-    Set-ItemProperty -Path "$IscsiService\Parameters" -Name InitiatorName -Value $InitiatorIqn
-    if ((Get-Service -Name 'MSiSCSI' -ErrorAction SilentlyContinue).Status -ne 'Running') {
+    if ((Get-Service -Name 'MSiSCSI').Status -ne 'Running') {
         Enable-IscsiInitiator
     }
+    # The target admits only the client's assigned name. The running service owns
+    # its node name and ignores an InitiatorName value under its registry
+    # parameters, so set the name through the service before any login.
+    Invoke-Iscsi @('NodeName', $InitiatorIqn) 'Set the installer iSCSI initiator name'
     # Discovery only seeds the portal list, and the session target is known by
     # name; a discovery session the target refuses must not stop the explicit
     # login below.

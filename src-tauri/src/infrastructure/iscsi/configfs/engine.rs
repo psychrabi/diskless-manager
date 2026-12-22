@@ -1,7 +1,7 @@
 use super::{fs::ConfigFs, identifier, validate_chap, validate_spec, Operation, Reply};
 use crate::infrastructure::iscsi::{
-    ChapCredentials, IscsiLunBacking, IscsiLunSpec, IscsiLunState, IscsiProvisionResult,
-    IscsiTargetSpec, IscsiTargetState,
+    model::ACL_NOPIN_RESPONSE_TIMEOUT_SECS, ChapCredentials, IscsiLunBacking, IscsiLunSpec,
+    IscsiLunState, IscsiProvisionResult, IscsiTargetSpec, IscsiTargetState,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -66,6 +66,11 @@ impl<F: ConfigFs> Engine<F> {
                 let mut undo = Vec::new();
                 let operation = self
                     .ensure_acl(&spec, &mut undo)
+                    // Close the target only once the client's own ACL is usable.
+                    .and_then(|()| match spec.initiator_iqn {
+                        Some(_) => self.restrict_initiators(&spec),
+                        None => Ok(()),
+                    })
                     .and_then(|_| self.ensure_fileio_acl_mappings_readonly(&spec.target_iqn));
                 // A new directory may have promoted a live dynamic ACL; removing it would end its session.
                 Self::combine(operation, save())?;
@@ -399,6 +404,21 @@ impl<F: ConfigFs> Engine<F> {
             .write(&directory.join("auth/password"), &chap.password)
     }
 
+    /// Admit only named ACLs unless this is a CHAP-protected service target.
+    /// Established sessions are unaffected; the setting governs new logins.
+    fn restrict_initiators(&self, spec: &IscsiTargetSpec) -> Result<()> {
+        let value = if spec.admits_unnamed_initiators() {
+            "1"
+        } else {
+            "0"
+        };
+        let attributes = self.tpg(&spec.target_iqn).join("attrib");
+        for attribute in ["generate_node_acls", "cache_dynamic_acls"] {
+            self.fs.write(&attributes.join(attribute), value)?;
+        }
+        Ok(())
+    }
+
     fn ensure_acl(&self, spec: &IscsiTargetSpec, undo: &mut Vec<Undo>) -> Result<()> {
         let Some(initiator) = spec.initiator_iqn.as_ref() else {
             return Ok(());
@@ -418,6 +438,10 @@ impl<F: ConfigFs> Engine<F> {
         if !self.fs.exists(&acl)? {
             self.mkdir(&acl, undo)?;
         }
+        self.fs.write(
+            &acl.join("attrib/nopin_response_timeout"),
+            &ACL_NOPIN_RESPONSE_TIMEOUT_SECS.to_string(),
+        )?;
         // Promoted ACLs use node_auth rather than the TPG's dynamic credentials.
         if let Some(chap) = spec.chap.as_ref() {
             self.write_chap(&acl, chap)?;
@@ -519,13 +543,9 @@ impl<F: ConfigFs> Engine<F> {
             // it must never be set for a target that carries a writable block
             // LUN. File LUNs are protected individually through their per-ACL
             // write_protect bit (see ensure_fileio_acl_mappings_readonly).
-            for (attribute, value) in [
-                ("generate_node_acls", "1"),
-                ("cache_dynamic_acls", "1"),
-                ("demo_mode_write_protect", "0"),
-            ] {
-                self.fs.write(&tpg.join("attrib").join(attribute), value)?;
-            }
+            self.fs
+                .write(&tpg.join("attrib/demo_mode_write_protect"), "0")?;
+            self.restrict_initiators(spec)?;
             let mut backstores = self.backstores()?;
             for lun in &spec.luns {
                 if let Some(path) = backstores.get(&lun.backstore) {

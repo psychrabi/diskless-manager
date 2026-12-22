@@ -901,8 +901,7 @@ mod tests {
             "function Invoke-Iscsi",
             "function Get-TargetSessions",
             "Get-IscsiSession -ErrorAction Stop | Where-Object TargetNodeAddress -EQ $Target",
-            "Services\\MSiSCSI",
-            "-Name InitiatorName -Value $InitiatorIqn",
+            "@('NodeName', $InitiatorIqn)",
             "function Enable-IscsiInitiator",
             "The WinPE iSCSI initiator service ended",
             "@('QAddTargetPortal', $Portal)",
@@ -915,6 +914,13 @@ mod tests {
                 "the installer connects the target itself: {login}"
             );
         }
+        // The target refuses the WinPE default name, and only a running service
+        // accepts the assigned one.
+        let connect = script.split_once("function Connect-Target").unwrap().1;
+        let started = connect.find("Enable-IscsiInitiator").unwrap();
+        let named = connect.find("@('NodeName', $InitiatorIqn)").unwrap();
+        assert!(started < named);
+        assert!(named < connect.find("'QAddTargetPortal'").unwrap());
         // The adapter check runs before the login so a NIC-less image reports
         // its own cause instead of a login timeout, and the login runs before
         // any storage lookup.
@@ -959,25 +965,6 @@ mod tests {
         assert!(
             !enable.contains("$Port = Get-CimInstance Win32_Service"),
             "a kernel driver cannot be probed through Win32_Service"
-        );
-    }
-
-    #[test]
-    fn installer_never_recreates_the_initiator_service_parameters_key() {
-        let script = include_str!("installer/install.ps1");
-        // New-Item -Force deletes an existing key with all of its values, so it
-        // would drop the ServiceDll registration the image ships and MSiSCSI
-        // would then end with "System error 2" before any iSCSI work happens.
-        let guarded = script
-            .find("if (-not (Test-Path \"$IscsiService\\Parameters\"))")
-            .expect("creating the service parameters key must be guarded");
-        let create = script
-            .find("New-Item -Path \"$IscsiService\\Parameters\" -Force")
-            .expect("the guard creates a missing parameters key");
-        assert!(guarded < create);
-        assert!(
-            create - guarded < 120,
-            "the creation must sit inside the guard"
         );
     }
 
