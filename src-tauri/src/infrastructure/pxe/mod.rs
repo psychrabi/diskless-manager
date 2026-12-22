@@ -2,6 +2,7 @@ pub mod assets;
 pub mod driver_injection;
 pub mod driver_manifest;
 pub mod driver_selection;
+pub mod ibft;
 pub mod installation;
 mod ipxe;
 pub mod live_boot;

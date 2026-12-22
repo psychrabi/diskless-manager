@@ -18,6 +18,9 @@ pub mod gui;
 #[path = "winpe_gui.rs"]
 pub mod gui;
 
+#[cfg(any(windows, test))]
+#[path = "../../../src-tauri/src/infrastructure/pxe/ibft.rs"]
+mod ibft;
 #[cfg(windows)]
 #[path = "../../../src-tauri/src/domain/network_diagnostics.rs"]
 mod network_diagnostics;
@@ -39,6 +42,8 @@ mod windows_personalization;
 mod windows_remote_console;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_volume_safety.rs"]
 mod windows_volume_safety;
+#[cfg(any(windows, test))]
+mod winpe_boot_nic;
 #[cfg(any(windows, test))]
 mod winpe_inventory;
 

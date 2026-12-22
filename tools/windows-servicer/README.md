@@ -158,8 +158,11 @@ The release executables are
 `tools\windows-servicer\target\release\diskless-windows-servicer.exe` and
 `tools\windows-servicer\target\release\diskless-windows-servicer-gui.exe`.
 The console executable can run directly; the GUI executable opens the worker
-window without exposing the CLI. `install-client.ps1` installs the console
-executable and configures optional reporting to Diskless Manager; see
+window without exposing the CLI. The default build's GUI uses GPUI and needs a
+full Windows desktop with D3D11 and DirectComposition. The `winpe` feature
+builds the native WinPE dialog; use that binary in WinPE images.
+`install-client.ps1` installs the console executable and configures optional
+reporting to Diskless Manager; see
 [reporter procedures](client-report/TESTING.md).
 The registry planning tests use fake inventories. They do not modify the host.
 Real driver installation, registry rollback, GUI behavior, and LAN boot require

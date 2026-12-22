@@ -326,6 +326,7 @@ impl RenderContext<'_> {
                 },
             )
             .replace("@@IQN@@", &self.session.target_iqn)
+            .replace("@@BOOT_NIC_MAC@@", self.client.mac.as_str())
             .replace(
                 "@@BYTES@@",
                 &self.session.expected_bytes.unwrap_or_default().to_string(),
@@ -397,6 +398,7 @@ mod tests {
             assert!(script.contains(&format!("$AdaptExisting = {expected}\n")));
             assert!(!script.contains("@@"));
             assert!(script.contains("$ExpectedIqn = 'iqn.test:clone'"));
+            assert!(script.contains("$ExpectedBootMac = '02:00:00:00:00:01'"));
             assert!(script.contains("$ExpectedBytes = [UInt64]'123'"));
             assert!(script.contains("$Portal = '192.0.2.1'"));
             assert!(script.contains("$InitiatorIqn = 'iqn.2026-01.client:client.pc001'"));
@@ -1068,5 +1070,86 @@ mod tests {
             .unwrap();
         assert!(windows.find("Get-IscsiConnection -IscsiSession").unwrap() < unconnected);
         assert!(unconnected < windows.find("diskpart.exe").unwrap());
+    }
+
+    #[test]
+    fn winpe_prefers_ibft_then_the_bound_mac_before_iscsi_fallback() {
+        let script = include_str!("installer/install.ps1");
+        let query = script
+            .split_once("function Get-FirmwareIbftMac")
+            .unwrap()
+            .1
+            .split_once("function Report")
+            .unwrap()
+            .0;
+        assert!(query.contains("winpe-boot-nic"));
+        assert!(query.contains("ConvertFrom-Json"));
+        assert!(query.contains("$ExitCode -ne 0"));
+        assert!(query.contains("$Response.ok -ne $true"));
+        assert!(query.contains("Write-Warning"));
+        assert!(
+            query.contains("return $null"),
+            "a lookup failure must fall back"
+        );
+        assert!(query.contains("return (ConvertTo-NormalizedMac ([string]$Response.boot_mac))"));
+
+        let ibft = script
+            .find("$IbftMac = Get-FirmwareIbftMac $Servicer")
+            .unwrap();
+        let bound = script
+            .find("$BootAdapters = @(Find-PhysicalAdapterByMac $ExpectedMac)")
+            .unwrap();
+        let iscsi = script
+            .find("$BootConnections = @(Get-IscsiConnection -IscsiSession $Sessions[0]")
+            .unwrap();
+        let selected = script.find("$NicMac = ConvertTo-NormalizedMac").unwrap();
+        let verified = script
+            .find("if ($ExpectedMac -and $NicMac -ne $ExpectedMac)")
+            .unwrap();
+        let disks = script.find("$SessionDisks = @(Get-TargetDisks").unwrap();
+        assert!(ibft < bound, "iBFT must be preferred before the bound MAC");
+        assert!(
+            bound < iscsi,
+            "the bound MAC must precede the iSCSI fallback"
+        );
+        assert!(
+            iscsi < selected,
+            "selection must resolve one physical adapter"
+        );
+        assert!(
+            selected < verified && verified < disks,
+            "the selected MAC must be verified against the server binding before disk work"
+        );
+        assert!(script.contains("ConvertTo-NormalizedMac $_.MACAddress"));
+        assert!(
+            script
+                .find("$Servicer = 'X:\\Windows\\System32\\diskless-windows-servicer.exe'")
+                .unwrap()
+                < ibft
+        );
+    }
+
+    #[test]
+    fn winpe_renders_the_canonical_client_boot_mac_for_selection_and_verification() {
+        let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "AA-BB-CC-DD-EE-FF", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        let session = InstallationSession {
+            recipe: "windows".into(),
+            target_iqn: "iqn.test:clone".into(),
+            ..Default::default()
+        };
+        let script = RenderContext {
+            session: &session,
+            base: "http://boot",
+            api: "http://installer",
+            server: "192.0.2.1",
+            client: &client,
+            username: "",
+            password_hash: "",
+        }
+        .windows_script();
+        assert!(script.contains("$ExpectedBootMac = 'aa:bb:cc:dd:ee:ff'"));
+        assert!(!script.contains("@@"));
     }
 }

@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Base = '@@URL@@'
 $ExpectedIqn = '@@IQN@@'
+$ExpectedBootMac = '@@BOOT_NIC_MAC@@'
 $ExpectedBytes = [UInt64]'@@BYTES@@'
 $AdaptExisting = @@ADAPT_EXISTING@@
 $Portal = '@@PORTAL@@'
@@ -13,6 +14,42 @@ $ChapSecret = '@@CHAP_SECRET@@'
 $Disk = $null
 $ImagePath = $null
 $TemporaryMounts = @()
+function ConvertTo-NormalizedMac([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    $Hex = ($Value -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+    if ($Hex.Length -ne 12) { return $null }
+    return ($Hex -replace '(..)(?=.)', '$1:')
+}
+function Find-PhysicalAdapterByMac([string]$Mac) {
+    $TargetMac = ConvertTo-NormalizedMac $Mac
+    if (-not $TargetMac) { return @() }
+    return @(Get-CimInstance Win32_NetworkAdapter | Where-Object {
+        $_.PhysicalAdapter -and $_.PNPDeviceID -and
+        (ConvertTo-NormalizedMac $_.MACAddress) -eq $TargetMac
+    })
+}
+function Get-FirmwareIbftMac([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $ExitCode = 1
+    $Text = ''
+    try {
+        $Output = @(& $Path winpe-boot-nic 2>$null)
+        $ExitCode = $LASTEXITCODE
+        $Text = (($Output | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n").Trim()
+    } catch {
+        $Text = $_.Exception.Message
+    }
+    $Response = $null
+    if ($Text) {
+        try { $Response = $Text | ConvertFrom-Json -ErrorAction Stop } catch { $Response = $null }
+    }
+    if ($ExitCode -ne 0 -or -not $Response -or $Response.ok -ne $true) {
+        $Reason = if ($Response -and $Response.error) { [string]$Response.error } elseif ($Text) { $Text } else { "exit code $ExitCode" }
+        Write-Warning "Firmware iBFT boot NIC lookup failed: $Reason; falling back to the bound MAC or iSCSI session"
+        return $null
+    }
+    return (ConvertTo-NormalizedMac ([string]$Response.boot_mac))
+}
 function Report([string]$State, [int]$Progress, [string]$Message) {
     Invoke-RestMethod -Uri "$Base/report" -Method Post -ContentType 'application/json' -Body (@{state=$State;progress=$Progress;message=$Message} | ConvertTo-Json -Compress) | Out-Null
     if ($OperatorGui) { Write-Output "DISKLESS_GUI_STATUS $Message" }
@@ -488,39 +525,62 @@ try {
     # SATA/NVMe disks never qualify.
     $Sessions = @(Get-IscsiSession | Where-Object TargetNodeAddress -EQ $ExpectedIqn)
     if ($Sessions.Count -ne 1) { throw 'Expected exactly one assigned iSCSI target session' }
-    # Use the iSCSI initiator address to identify the boot adapter.
-    # PNPDeviceID is an instance path; DISM boot arming needs HardwareID and
-    # CompatibleID values to build a valid CriticalDeviceDatabase key.
-    # A logged-out session has no connection objects, and the association
-    # query then throws instead of returning nothing. Treat that as a
-    # reachability failure so the operator sees the real cause.
-    try {
-        $BootConnections = @(Get-IscsiConnection -IscsiSession $Sessions[0] -ErrorAction Stop | Where-Object { $_.InitiatorAddress })
-    } catch {
-        $BootConnections = @()
+    # Prefer the firmware iBFT boot NIC when present, then the server-bound
+    # client MAC. The installer WIM boots without a SAN hook, so some firmware
+    # has no iBFT; keep the iSCSI initiator address and sole-adapter lookup as
+    # the fallback. The final MAC check below still enforces the server binding.
+    $IbftMac = Get-FirmwareIbftMac $Servicer
+    $ExpectedMac = ConvertTo-NormalizedMac $ExpectedBootMac
+    $BootAdapters = @()
+    if ($IbftMac) {
+        $BootAdapters = @(Find-PhysicalAdapterByMac $IbftMac)
+        if ($BootAdapters.Count -gt 1) { throw 'The firmware iBFT boot MAC matches multiple physical network adapters' }
+        if ($BootAdapters.Count -eq 0) { Write-Warning "Firmware iBFT boot NIC $IbftMac is not present; falling back to the bound MAC or iSCSI session" }
     }
-    # A login that follows the default route reports the unspecified address
-    # 0.0.0.0 instead of the boot NIC address. Treating that as an address
-    # matches no adapter and drops the installer into the unconnected-session
-    # failure even though the target is logged in and connected.
-    $InitiatorAddresses = @($BootConnections | Select-Object -ExpandProperty InitiatorAddress -Unique |
-        Where-Object { $_ -and $_ -ne '0.0.0.0' -and $_ -ne '::' })
-    if ($InitiatorAddresses.Count -gt 1) { throw 'Expected one iSCSI boot NIC address' }
-    if ($InitiatorAddresses.Count -eq 1) {
-        $BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress -contains $InitiatorAddresses[0] })
-    } else {
-        # A session logged in by the installer can omit the initiator address,
-        # so the only addressed physical adapter identifies the boot NIC.
-        $BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress })
+    if ($BootAdapters.Count -eq 0 -and $ExpectedMac) {
+        $BootAdapters = @(Find-PhysicalAdapterByMac $ExpectedMac)
+        if ($BootAdapters.Count -gt 1) { throw 'The server-bound boot MAC matches multiple physical network adapters' }
+        if ($BootAdapters.Count -eq 0) { Write-Warning "Server-bound boot NIC $ExpectedMac is not present; falling back to the iSCSI session" }
     }
-    if ($BootConfigs.Count -ne 1) { throw 'The assigned iSCSI target has no connected session; check the WinPE boot NIC address and network' }
-    $BootAdapters = @(Get-CimInstance Win32_NetworkAdapter | Where-Object { $_.Index -eq $BootConfigs[0].Index -and $_.PhysicalAdapter -and $_.PNPDeviceID })
-    if ($BootAdapters.Count -ne 1) { throw 'The iSCSI boot address does not identify one physical PnP adapter' }
+    if ($BootAdapters.Count -eq 0) {
+        # Use the iSCSI initiator address to identify the boot adapter.
+        # PNPDeviceID is an instance path; DISM boot arming needs HardwareID and
+        # CompatibleID values to build a valid CriticalDeviceDatabase key.
+        # A logged-out session has no connection objects, and the association
+        # query then throws instead of returning nothing. Treat that as a
+        # reachability failure so the operator sees the real cause.
+        try {
+            $BootConnections = @(Get-IscsiConnection -IscsiSession $Sessions[0] -ErrorAction Stop | Where-Object { $_.InitiatorAddress })
+        } catch {
+            $BootConnections = @()
+        }
+        # A login that follows the default route reports the unspecified address
+        # 0.0.0.0 instead of the boot NIC address. Treating that as an address
+        # matches no adapter and drops the installer into the unconnected-session
+        # failure even though the target is logged in and connected.
+        $InitiatorAddresses = @($BootConnections | Select-Object -ExpandProperty InitiatorAddress -Unique |
+            Where-Object { $_ -and $_ -ne '0.0.0.0' -and $_ -ne '::' })
+        if ($InitiatorAddresses.Count -gt 1) { throw 'Expected one iSCSI boot NIC address' }
+        if ($InitiatorAddresses.Count -eq 1) {
+            $BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress -contains $InitiatorAddresses[0] })
+        } else {
+            # A session logged in by the installer can omit the initiator address,
+            # so the only addressed physical adapter identifies the boot NIC.
+            $BootConfigs = @(Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object { $_.IPEnabled -and $_.IPAddress })
+        }
+        if ($BootConfigs.Count -ne 1) { throw 'The assigned iSCSI target has no connected session; check the WinPE boot NIC address and network' }
+        $BootAdapters = @(Get-CimInstance Win32_NetworkAdapter | Where-Object { $_.Index -eq $BootConfigs[0].Index -and $_.PhysicalAdapter -and $_.PNPDeviceID })
+        if ($BootAdapters.Count -ne 1) { throw 'The iSCSI boot address does not identify one physical PnP adapter' }
+    }
     $BootDevices = @(Get-CimInstance Win32_PnPEntity -Filter "ClassGuid='{4d36e972-e325-11ce-bfc1-08002be10318}'" | Where-Object { $_.PNPDeviceID -eq $BootAdapters[0].PNPDeviceID })
     if ($BootDevices.Count -ne 1) { throw 'The iSCSI boot adapter has no unique network PnP device' }
     $NicIds = @(@($BootDevices[0].HardwareID) + @($BootDevices[0].CompatibleID) | Where-Object { $_ } | Select-Object -Unique)
     if (-not $NicIds) { throw 'The iSCSI boot adapter has no PnP hardware or compatible IDs' }
-    $NicMac = $BootAdapters[0].MACAddress
+    $NicMac = ConvertTo-NormalizedMac $BootAdapters[0].MACAddress
+    if (-not $NicMac) { throw 'The selected boot adapter has no valid MAC address' }
+    if ($ExpectedMac -and $NicMac -ne $ExpectedMac) {
+        throw "The selected boot NIC MAC $NicMac does not match the server-bound client MAC $ExpectedMac"
+    }
     $SessionDisks = @(Get-TargetDisks $Sessions[0])
     $Disks = @($SessionDisks | Where-Object { $_.BusType -eq 'iSCSI' -and $_.Size -eq $ExpectedBytes })
     for ($Attempt = 0; $Disks.Count -eq 0 -and $Attempt -lt 18; $Attempt++) {

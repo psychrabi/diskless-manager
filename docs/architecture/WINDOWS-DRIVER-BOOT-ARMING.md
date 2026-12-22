@@ -134,9 +134,13 @@ sibling on another PCI location is not counted as this client's binding.
 
 For NexBoot WinPE adaptation, the planned NIC groups and package IDs are stored
 with the installation session and reused by the adaptation manifest. WinPE
-reports the connection belonging to the assigned iSCSI session; the server
-checks that the actual adapter is covered before returning the full shared boot
-contract. The server records a `preparing` revision before starting WinPE.
+selects the boot adapter from the firmware iBFT boot NIC when present, then the
+server-bound client MAC rendered into the session script, then the assigned
+iSCSI session's initiator address or sole addressed adapter, and refuses to
+continue unless the selected adapter MAC matches the client's bound MAC. It
+reports that adapter's hardware/compatible IDs, MAC and optional PnP instance;
+the server checks that the actual adapter is covered before returning the full
+shared boot contract. The server records a `preparing` revision before starting WinPE.
 After the resulting image passes normal-boot verification, cleanup writes a
 durable `serviced-<revision>` snapshot and advances that revision to
 `awaiting-test`; later clients with the same source, package, NIC and arm-policy

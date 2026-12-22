@@ -72,3 +72,4 @@ docs/superpowers/plans/*
 tools/windows-servicer/target/
 
 release/*
+graphify-out/

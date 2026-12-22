@@ -42,6 +42,7 @@ commands:
   service start|stop|restart         control the persistent agent service
   service status [--config <path>]   print service state and the last report result
   service run [config]               host the service (started by the service control manager)
+  winpe-boot-nic                     print the firmware iBFT boot NIC MAC as JSON
   winpe-inventory <host:port file>  report the routed NIC to the enrollment listener
   winpe-network-diagnostics <host:port file> <run ID file>
                                      measure the link to the enrollment server
@@ -274,6 +275,29 @@ pub fn run() -> i32 {
                     1
                 }
             }
+        }
+        #[cfg(windows)]
+        Some("winpe-boot-nic") => {
+            let result = (|| -> anyhow::Result<serde_json::Value> {
+                anyhow::ensure!(
+                    std::env::args().len() == 2,
+                    "winpe-boot-nic accepts no arguments"
+                );
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "boot_mac": crate::winpe_boot_nic::read_ibft_boot_mac()?,
+                }))
+            })();
+            let (code, response) = match result {
+                Ok(result) => (0, result),
+                Err(error) => (
+                    1,
+                    serde_json::json!({"ok": false, "error": format!("{error:#}")}),
+                ),
+            };
+            write_json(&response)
+                .map(|_| code)
+                .unwrap_or_else(report_output_error)
         }
         #[cfg(windows)]
         Some("winpe-inventory") => match crate::winpe_inventory::run() {
@@ -702,6 +726,7 @@ mod tests {
         assert!(USAGE.contains("service install"));
         assert!(USAGE.contains("service status"));
         assert!(USAGE.contains("report-service"));
+        assert!(USAGE.contains("winpe-boot-nic"));
         assert!(USAGE.contains("Run without arguments"));
     }
 }
