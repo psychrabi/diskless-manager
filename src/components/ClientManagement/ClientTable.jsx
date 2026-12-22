@@ -2,8 +2,7 @@ import { forwardRef, useEffect, useMemo, useState } from "react";
 import { TableVirtuoso } from "react-virtuoso";
 import { Search } from "lucide-react";
 import { useAppStore } from "../../store/useAppStore";
-import { useMetrics } from "@/contexts/useMetrics";
-import { getClientIoMetrics } from "@/api/modules/dashboard";
+import { useClientMetrics } from "@/hooks/useClientMetrics";
 import { Input } from "@/components/ui/input";
 import { FilterToggleGroup, NoMatchesState } from "@/components/ui/FilterToolbar";
 import { isOnlineStatus } from "@/lib/clientStatus";
@@ -67,57 +66,21 @@ const FILTERS = [
 const ClientTable = ({ handleClientContextMenu, focusClient }) => {
   const clients = useAppStore((state) => state.clients);
   const setClients = useAppStore((state) => state.setClients);
-  const { metrics, isConnected } = useMetrics();
-  const [polledMetrics, setPolledMetrics] = useState(null);
-  const liveClients = isConnected ? metrics?.clients : null;
-  const hasLiveClients = Array.isArray(liveClients);
-  const activeMetrics = hasLiveClients ? liveClients : polledMetrics;
+  const metricsMap = useClientMetrics();
   // The deep-linked client seeds the search box. The caller keys this
   // component on the focused client so a new link restarts from a clean view.
   const [query, setQuery] = useState(focusClient?.name ?? "");
   const [statusFilter, setStatusFilter] = useState("all");
   const scrollParent = document.getElementById("main-content");
 
-  const metricsMap = useMemo(() => {
-    const map = {};
-    activeMetrics?.forEach((metric) => {
-      map[metric.ip] = metric;
-    });
-    return map;
-  }, [activeMetrics]);
-
   useEffect(() => {
-    if (hasLiveClients) return;
-
-    const controller = new AbortController();
-    let timeout;
-    const refresh = async () => {
-      try {
-        const result = await getClientIoMetrics(controller.signal);
-        if (!controller.signal.aborted && Array.isArray(result.clients)) {
-          setPolledMetrics(result.clients);
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) console.warn("Client metrics polling failed:", error);
-      } finally {
-        if (!controller.signal.aborted) timeout = setTimeout(refresh, 5000);
-      }
-    };
-    refresh();
-    return () => {
-      controller.abort();
-      clearTimeout(timeout);
-    };
-  }, [hasLiveClients]);
-
-  useEffect(() => {
-    if (!activeMetrics) return;
+    if (!metricsMap) return;
 
     const updatedClients = syncClientStatuses(clients, metricsMap);
     if (updatedClients !== clients) {
       setClients(updatedClients);
     }
-  }, [clients, activeMetrics, metricsMap, setClients]);
+  }, [clients, metricsMap, setClients]);
 
   const shownClients = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -175,7 +138,7 @@ const ClientTable = ({ handleClientContextMenu, focusClient }) => {
               itemContent={(_, client) => (
                 <ClientTableRow
                   client={client}
-                  clientMetrics={metricsMap[client.ip] || null}
+                  clientMetrics={metricsMap?.[client.ip] || null}
                   onMoreActions={handleClientContextMenu}
                 />
               )}

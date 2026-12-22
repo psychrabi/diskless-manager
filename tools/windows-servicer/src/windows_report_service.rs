@@ -72,6 +72,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
         .context("service config path was not initialized")
         .and_then(|path| {
             crate::windows_client_report::start_boot_console(path);
+            crate::windows_client_report::ensure_boot_gateway(path);
             crate::windows_client_report::run_report_client_with_retry(
                 path,
                 crate::windows_client_report::REPORT_ATTEMPTS,

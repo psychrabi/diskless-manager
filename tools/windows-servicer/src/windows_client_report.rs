@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -287,7 +287,7 @@ fn run_with_timeout_accepting(
     timeout: Duration,
     accepted_exit_codes: &[i32],
 ) -> Result<(String, i32)> {
-    let mut child = Command::new(program)
+    let mut child = crate::background_command(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -387,8 +387,6 @@ pub(crate) fn start_boot_console(config_path: &Path) {
     let log = ClientLog::for_config(config_path);
     log_early_boot_status(&log);
     let config = match ReporterConfig::load(config_path) {
-        // A verification boot ends in a shutdown and needs no console.
-        Ok(config) if config.installation_verification => return,
         Ok(config) => config,
         Err(error) => return log.write(&format!("early console skipped: {error:#}")),
     };
@@ -397,6 +395,10 @@ pub(crate) fn start_boot_console(config_path: &Path) {
         Ok(None) => return log.write("early console skipped: firmware names no iSCSI target"),
         Err(error) => return log.write(&format!("early console skipped: {error:#}")),
     };
+    // A verification boot ends in a shutdown and needs no console.
+    if verification_attempt(&config, &target).is_some() {
+        return;
+    }
     let started = retry_report(REPORT_ATTEMPTS, EARLY_CONSOLE_RETRY_DELAY, || {
         crate::windows_remote_console::ensure(
             &config.server_url,
@@ -407,6 +409,26 @@ pub(crate) fn start_boot_console(config_path: &Path) {
     });
     if let Err(error) = started {
         log.write(&format!("early console unavailable: {error:#}"));
+    }
+}
+
+/// Give the boot NIC its default gateway, which firmware does not pass on. A
+/// failure leaves the client on its own subnet and never blocks the report.
+#[cfg(windows)]
+pub(crate) fn ensure_boot_gateway(config_path: &Path) {
+    let log = ClientLog::for_config(config_path);
+    let result = ReporterConfig::load(config_path).and_then(|config| {
+        let Some(mac) = crate::winpe_boot_nic::read_ibft_boot_mac()? else {
+            return Ok(());
+        };
+        retry_report(REPORT_ATTEMPTS, EARLY_CONSOLE_RETRY_DELAY, || {
+            crate::windows_boot_gateway::ensure_route(&config.server_url, &mac, &|message| {
+                log.write(message)
+            })
+        })
+    });
+    if let Err(error) = result {
+        log.write(&format!("default gateway not set: {error:#}"));
     }
 }
 
@@ -642,9 +664,9 @@ fn report_flow(config: ReporterConfig, log: &ClientLog, boot_nic_check: bool) ->
     };
     report.validate()?;
 
-    if config.installation_verification {
+    if let Some(attempt) = verification_attempt(&config, &report.target_iqn) {
         log.write("installation verification requested");
-        if post_verification(&config, &report, &boot.mac_address)? {
+        if post_verification(&config, &report, attempt, &boot.mac_address)? {
             log.write("installation verified; shutting down");
             run_bounded("shutdown.exe", &["/s", "/t", "0", "/f"])
                 .context("verified installation could not be shut down")?;
@@ -686,19 +708,32 @@ fn report_flow(config: ReporterConfig, log: &ClientLog, boot_nic_check: bool) ->
     Ok(())
 }
 
-fn post_verification(config: &ReporterConfig, report: &ClientReport, mac: &str) -> Result<bool> {
+/// The attempt number when this boot runs from a session's verification target
+/// (`<prefix>:verify.<session>.<attempt>`). A published image keeps the
+/// verification setting, so its normal boots are told apart by the target.
+fn verification_attempt(config: &ReporterConfig, target_iqn: &str) -> Option<i64> {
+    if !config.installation_verification {
+        return None;
+    }
+    let (_, name) = target_iqn.rsplit_once(':')?;
+    let (session, attempt) = name.strip_prefix("verify.")?.split_once('.')?;
+    if session.is_empty() {
+        return None;
+    }
+    attempt.parse().ok()
+}
+
+fn post_verification(
+    config: &ReporterConfig,
+    report: &ClientReport,
+    attempt: i64,
+    mac: &str,
+) -> Result<bool> {
     config.report_endpoint()?;
     let endpoint = format!(
         "{}/api/pxe/installation-verifications",
         config.server_url.trim_end_matches('/')
     );
-    let attempt = report
-        .target_iqn
-        .rsplit('.')
-        .next()
-        .context("verification target omitted the attempt number")?
-        .parse::<i64>()
-        .context("verification target has an invalid attempt number")?;
     let temp = tempfile::tempdir().context("failed to stage verification report")?;
     let body_path = temp.path().join("verification.json");
     std::fs::write(

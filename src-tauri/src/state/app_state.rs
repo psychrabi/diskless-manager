@@ -217,6 +217,7 @@ impl AppState {
             crate::persistence::repositories::installation::InstallationRepository::new(
                 state.db_pool.clone(),
             );
+        installations.fail_interrupted_assignments().await?;
         for session in installations.saving_sessions().await? {
             crate::application::installation_service::InstallationService::new(state.clone())
                 .resume_saving(session.id);

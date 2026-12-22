@@ -29,6 +29,8 @@ mod ibft;
 mod network_diagnostics;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_boot_arming.rs"]
 mod windows_boot_arming;
+#[cfg(any(windows, test))]
+mod windows_boot_gateway;
 mod windows_client_report;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_driver_injection.rs"]
 mod windows_driver_injection;
@@ -146,10 +148,23 @@ pub(crate) fn report_output_error(error: std::io::Error) -> i32 {
     1
 }
 
+/// A command without its own console window. The graphical tool has no console,
+/// so Windows would otherwise open one for every child process.
+pub(crate) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut command,
+        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+    );
+    command
+}
+
 pub(crate) fn is_elevated() -> bool {
     #[cfg(windows)]
     {
-        let output = match std::process::Command::new("whoami.exe")
+        let output = match background_command("whoami.exe")
             .args(["/groups", "/fo", "csv", "/nh"])
             .output()
         {

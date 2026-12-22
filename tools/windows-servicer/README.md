@@ -44,14 +44,15 @@ Use packages matching the Windows release, build and architecture.
 ## Prepare a reference PC
 
 1. Run `diskless-windows-servicer-gui.exe` (or `diskless-windows-servicer.exe`
-   with no arguments) on the Windows reference PC. Use **Restart elevated**, or
+   with no arguments) on the Windows reference PC. The sidebar opens each page;
+   Status stays visible below all of them. Use **Restart elevated**, or
    right-click the executable and choose **Run as administrator**. A server
    connection is not required for local preparation.
 2. Extract the NIC vendor's signed driver package into a directory, enter it
-   in **Driver directory**, and click **Install local NIC drivers**. Only
+   in **Driver directory** on **Drivers and reports**, and click **Install local NIC drivers**. Only
    network-class INFs are installed; Windows PnP performs signature checks.
    Reboot first if installation requests it.
-3. Click **Refresh boot adapters** and select the wired PCI Ethernet adapter
+3. On **Diskless boot**, click **Refresh boot adapters** and select the wired PCI Ethernet adapter
    that firmware/iPXE will use. USB, Wi-Fi, and virtual adapters are not offered.
 4. Click **Preview preparation** to see the intended registry changes.
    Confirm the checkbox and click **Prepare for diskless boot** to apply them.
@@ -132,6 +133,7 @@ one-shot `DisklessManagerReporter` service that prepared images register.
 .\diskless-windows-servicer.exe service uninstall
 ```
 
+The **Service** page of the graphical tool installs and controls it too.
 Install and control the service from an elevated session. Run
 `install-client.ps1` first so the client report configuration exists;
 `service install` validates it before registering anything. The service reads

@@ -3,7 +3,10 @@ use crate::{
     core::image::CreateImageRequest,
     domain::{Client, InstallerProfile},
     infrastructure::iscsi::{ChapCredentials, IscsiLunSpec, IscsiTargetSpec},
-    infrastructure::pxe::installation::{self, RenderContext},
+    infrastructure::pxe::{
+        installation::{self, RenderContext},
+        windows_client_tools,
+    },
     persistence::repositories::installation::{InstallationRepository, InstallationSession},
     state::AppState,
 };
@@ -144,10 +147,22 @@ fn shared_driver_revision_id(session_config: &str) -> Result<Option<String>> {
     Ok(scope.shared_driver_revision_id)
 }
 
+/// Snapshot an automatically assigned image gets when it has none to boot from.
+const PUBLISHED_SNAPSHOT: &str = "installed";
+
+fn serviced_snapshot_name(revision_id: &str) -> Result<String> {
+    let compact_id = revision_id.replace('-', "");
+    ensure!(
+        compact_id.len() >= 12,
+        "shared Windows revision ID is invalid"
+    );
+    Ok(format!("serviced-{compact_id}"))
+}
+
 /// The WinPE image may bake an old servicer; the server is the source of truth.
 /// Return `(bytes, lowercase sha256)` for the current helper under the boot root.
-fn servicer_metadata(root: &std::path::Path) -> Option<(u64, String)> {
-    let path = root.join("tools/windows-servicer/diskless-windows-servicer.exe");
+fn servicer_metadata(root: &std::path::Path, name: &str) -> Option<(u64, String)> {
+    let path = root.join("tools/windows-servicer").join(name);
     let metadata = std::fs::symlink_metadata(&path).ok()?;
     if !metadata.file_type().is_file() {
         return None;
@@ -280,12 +295,7 @@ impl InstallationService {
                 .published_image_id
                 .as_deref()
                 .context("published shared Windows revision has no image")?;
-            let compact_id = revision_id.replace('-', "");
-            ensure!(
-                compact_id.len() >= 12,
-                "shared Windows revision ID is invalid"
-            );
-            let snapshot_name = format!("serviced-{compact_id}");
+            let snapshot_name = serviced_snapshot_name(&revision_id)?;
             let snapshots = self.state.application.images.snapshots(image_id).await?;
             if !snapshots
                 .iter()
@@ -344,21 +354,23 @@ impl InstallationService {
                 })?;
         }
         self.remove_adaptation_bundle(&session.id).await;
-        let assignment_error = if session.assign_on_ready {
-            match self.assign_published_image(&session).await {
-                Ok(()) => None,
-                Err(error) => {
-                    tracing::warn!(session_id = %session.id, %error, "published image assignment failed");
-                    Some(error.to_string().chars().take(512).collect::<String>())
-                }
-            }
-        } else {
-            None
-        };
         self.repository
-            .finish_published_cleanup(&session, assignment_error.as_deref())
+            .finish_published_cleanup(&session)
             .await
-            .context("failed to finalize published cleanup")
+            .context("failed to finalize published cleanup")?;
+        if !session.assign_on_ready {
+            return Ok(());
+        }
+        // The closed session no longer reserves the client; this task still
+        // holds its mutation lock.
+        let error = self.assign_published_image(&session).await.err();
+        if let Some(error) = &error {
+            tracing::warn!(session_id = %session.id, error = %format_args!("{error:#}"), "published image assignment failed");
+        }
+        self.repository
+            .record_assignment(&session.id, error.map(|error| error.to_string()).as_deref())
+            .await
+            .context("failed to record the published image assignment")
     }
     /// Bundles live outside the Apache-served boot root so they stay token-scoped.
     fn driver_bundle_root(&self) -> std::path::PathBuf {
@@ -399,15 +411,17 @@ impl InstallationService {
             tracing::warn!(session_id = %id, %error, "failed to remove installation driver bundle");
         }
     }
-    /// Assign the published image through the normal reconciliation path after the
+    /// Assign the published image like an administrator would, after the
     /// verification client is off. Failure is recorded on the session but never
-    /// unpublishes or removes the image.
+    /// unpublishes or removes the image. Clients boot a private clone of a
+    /// snapshot; an image assigned without one is refused at boot.
     async fn assign_published_image(&self, session: &InstallationSession) -> Result<()> {
         let image_id = session
             .published_image_id
             .as_deref()
             .context("published image is missing")?;
-        let image = self.state.application.images.get(image_id).await?;
+        let images = &self.state.application.images;
+        let image = images.get(image_id).await?;
         ensure!(
             image.status == "ready",
             "published image is not ready for assignment"
@@ -415,20 +429,28 @@ impl InstallationService {
         let client = self.client(&session.client_id).await?;
         self.ensure_offline(&client).await?;
         self.ensure_assigned_volume_unmounted(&client).await?;
-        self.repository
-            .assign_published_image(&session.id, &image.name)
-            .await?;
-        let state = self.state.clone();
-        let client_id = session.client_id.clone();
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            runtime.block_on(crate::core::reconciliation::repair_client_storage(
-                &state, &client_id,
-            ))
-        })
+        let snapshot = match shared_driver_revision_id(&session.config_json)? {
+            Some(revision) => serviced_snapshot_name(&revision)?,
+            None => PUBLISHED_SNAPSHOT.to_owned(),
+        };
+        if !images
+            .snapshots(image_id)
+            .await?
+            .iter()
+            .any(|existing| existing.name == snapshot && existing.status == "ready")
+        {
+            images.create_snapshot(image_id, &snapshot).await?;
+        }
+        crate::api::handlers::clients::apply_assignment_locked(
+            &self.state,
+            &session.client_id,
+            crate::core::client::UpdateClientRequest {
+                snapshot: Some(format!("{}@{snapshot}", image.name)),
+                master: Some(image.name),
+                ..Default::default()
+            },
+        )
         .await
-        .context("published image storage reconciliation task failed")??;
-        Ok(())
     }
     /// The owned task retains mutation guards if an HTTP timeout drops the waiting request.
     pub async fn create(
@@ -1379,6 +1401,19 @@ impl InstallationService {
             .get(id)
             .await?
             .context("installation session does not exist")?;
+        if s.state == "verifying" {
+            // Same end state as an expired verification, so the draft can still
+            // be verified again and cleanup still requires the client offline.
+            return self
+                .repository
+                .transition(
+                    &s,
+                    "verification_failed",
+                    s.progress,
+                    "Administrator stopped the boot verification",
+                )
+                .await;
+        }
         self.repository.transition(&s,"cancelled",s.progress,"Boot credentials revoked; power off client before closing recovery. A running installer cannot be remotely stopped.").await
     }
     pub async fn retry(&self, id: &str) -> Result<()> {
@@ -1695,8 +1730,12 @@ impl InstallationService {
         let settings = self.state.settings.read().await.clone();
         let base = Self::installer_api_base(&settings);
         let servicer_root = settings.http.root_dir.clone();
-        let servicer = tokio::task::spawn_blocking(move || {
-            servicer_metadata(std::path::Path::new(&servicer_root))
+        let (servicer, gui) = tokio::task::spawn_blocking(move || {
+            let root = std::path::Path::new(&servicer_root);
+            (
+                servicer_metadata(root, windows_client_tools::SERVICER),
+                servicer_metadata(root, windows_client_tools::SERVICER_GUI),
+            )
         })
         .await
         .context("Windows servicer metadata task failed")?;
@@ -1708,6 +1747,8 @@ impl InstallationService {
             "servicer_url": servicer.as_ref().map(|_| format!("{base}/api/installer/{id}/{token}/servicer.exe")),
             "servicer_sha256": servicer.as_ref().map(|(_, sha256)| sha256.clone()),
             "servicer_bytes": servicer.as_ref().map(|(bytes, _)| *bytes),
+            "servicer_gui_url": gui.as_ref().map(|_| format!("{base}/api/installer/{id}/{token}/servicer-gui.exe")),
+            "servicer_gui_sha256": gui.as_ref().map(|(_, sha256)| sha256.clone()),
             "boot_arm": boot_arm,
             "reporter": {
                 "server_url": base,
@@ -1763,6 +1804,7 @@ impl InstallationService {
         id: &str,
         token: &str,
         ip: IpAddr,
+        name: &'static str,
     ) -> Result<axum::body::Body> {
         let session = self.authorize(id, token, ip).await?;
         ensure!(
@@ -1775,7 +1817,8 @@ impl InstallationService {
         );
         let root = self.state.settings.read().await.http.root_dir.clone();
         let path = std::path::Path::new(&root)
-            .join("tools/windows-servicer/diskless-windows-servicer.exe");
+            .join("tools/windows-servicer")
+            .join(name);
         let file = tokio::fs::File::open(&path)
             .await
             .with_context(|| format!("Windows servicer is not available at {}", path.display()))?;
@@ -2086,6 +2129,24 @@ mod tests {
         assert_eq!(session.state, "recovery_required");
         assert!(session.closed_at.is_none());
         assert!(session.token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_verification_stops_it_and_keeps_the_draft_for_retry() {
+        let state = test_state().await;
+        session_row(&state, "verifying", "2999-01-01T00:00:00Z").await;
+        let service = InstallationService::new(state.clone());
+        service.cancel("session-a").await.unwrap();
+        let session = InstallationRepository::new(state.db_pool.clone())
+            .get("session-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.state, "verification_failed");
+        assert_eq!(session.draft_image_id.as_deref(), Some("image-a"));
+        assert!(session.closed_at.is_none());
+        let boot = service.boot_for_client("client-a").await.unwrap().unwrap();
+        assert!(!boot.contains("sanboot"), "{boot}");
     }
 
     #[tokio::test]
