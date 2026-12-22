@@ -8,7 +8,7 @@ use crate::windows_boot_arming::{
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BootAdapter {
@@ -158,7 +158,7 @@ fn powershell(script: &str, input: &[u8]) -> Result<Vec<u8>> {
     let executable =
         std::path::PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot is missing")?)
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let mut child = Command::new(executable)
+    let mut child = crate::background_command(executable)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

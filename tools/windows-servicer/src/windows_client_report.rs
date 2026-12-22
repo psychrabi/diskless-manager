@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -287,14 +287,7 @@ fn run_with_timeout_accepting(
     timeout: Duration,
     accepted_exit_codes: &[i32],
 ) -> Result<(String, i32)> {
-    let mut command = Command::new(program);
-    // The graphical tool has no console, so Windows would open one for a child.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(
-        &mut command,
-        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
-    );
-    let mut child = command
+    let mut child = crate::background_command(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
