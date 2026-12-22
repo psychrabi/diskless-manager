@@ -289,12 +289,22 @@ impl TargetCliProvisioner {
                     format!("readonly={}", lun.readonly),
                 ]
             };
-            self.execute(args).with_context(|| {
-                format!(
-                    "failed to create iSCSI backstore '{}' for '{}'",
-                    lun.backstore, device
-                )
-            })?;
+            if let Err(error) = self.execute(args) {
+                let duplicate_file = lun.backing == IscsiLunBacking::File
+                    && format!("{error:#}")
+                        .contains(&format!("storage object for {device} already exists:"));
+                if duplicate_file {
+                    return Err(error).context(
+                        "Installer media already has an iSCSI backstore. Finish or cancel the session using this media, or recover its leftover target before retrying",
+                    );
+                }
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to create iSCSI backstore '{}' for '{}'",
+                        lun.backstore, device
+                    )
+                });
+            }
         }
 
         Ok(())
@@ -1293,7 +1303,10 @@ exit 0
                     vec![IscsiLunSpec::new(0, "boot", "/dev/null")],
                 )
                 .unwrap()
-            } else if scenario == "fileio" || scenario == "fileio_acl_conflict" {
+            } else if matches!(
+                scenario.as_str(),
+                "fileio" | "fileio_acl_conflict" | "duplicate_file"
+            ) {
                 IscsiTargetSpec::with_luns(
                     "iqn.2024-01.com.diskless:client.test",
                     vec![
@@ -1364,6 +1377,12 @@ exit 0
                 let commands =
                     fs::read_to_string(std::env::var("DISKLESS_COMMAND_LOG").unwrap()).unwrap();
                 assert!(commands.contains("demo_mode_write_protect=0"), "{commands}");
+            } else if scenario == "duplicate_file" {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(
+                    error.contains("Finish or cancel the session using this media"),
+                    "{error}"
+                );
             } else if scenario == "mismatch" || scenario == "failure" {
                 let error = format!("{:#}", result.unwrap_err());
                 assert!(
@@ -1407,7 +1426,12 @@ case "$*" in
   *'/acls/iqn.test:client ls') if test -f "$DISKLESS_COMMAND_LOG.client_mapping"; then printf '  o- mapped_lun1 [lun1 fileio/installer (ro)]\n'; fi;;
   *'/backstores/block create boot '*) : > "$DISKLESS_COMMAND_LOG.created";;
   *'/backstores/block create game '*) if test "$DISKLESS_INVENTORY_TEST" = failure; then exit 1; fi;;
-  *'/backstores/fileio create installer '*) : > "$DISKLESS_COMMAND_LOG.fileio";;
+  *'/backstores/fileio create installer '*)
+    if test "$DISKLESS_INVENTORY_TEST" = duplicate_file; then
+      printf 'storage object for %s already exists: other_installer\n' "$DISKLESS_ISO_PATH" >&2
+      exit 1
+    fi
+    : > "$DISKLESS_COMMAND_LOG.fileio";;
   *'/acls/iqn.test:client create 1 1 1') : > "$DISKLESS_COMMAND_LOG.client_mapping";;
 esac
 exit 0
@@ -1426,6 +1450,7 @@ exit 0
             "stale_fileio",
             "fileio_acl_conflict",
             "dual_backstore_cleanup",
+            "duplicate_file",
         ] {
             fs::write(&log, "").unwrap();
             let _ = fs::remove_file(dir.path().join("commands.created"));

@@ -483,10 +483,8 @@ pub(crate) async fn assignment_workflow(
                     }
                 }
                 return Err(error).with_context(|| {
-            format!(
-                "could not start Boot NIC adaptation for client '{target_mac}'; power the client off and retry"
-            )
-            });
+                    format!("could not start Boot NIC adaptation for client '{target_mac}'")
+                });
             }
         };
         return Ok(WindowsAssignmentPreparation {
