@@ -76,13 +76,11 @@ impl DhcpService {
         validate_dhcp_config(config)?;
         validate_server_consistency(&self.settings)?;
 
-        let interfaces = self.settings.server.interface.join(" ");
-        if interfaces.trim().is_empty() {
+        if self.settings.server.interface.is_empty() {
             anyhow::bail!("At least one DHCP interface must be configured");
         }
-        for interface in &self.settings.server.interface {
-            validate_interface_name(interface)?;
-        }
+        let interfaces =
+            serving_interfaces(&self.settings.server.interface, SYSFS_NET.as_ref())?.join(" ");
 
         let dhcp_config = render_dhcp_config(config);
         let dhcp_path = PathBuf::from("/etc/dhcp/dhcpd.conf");
@@ -617,6 +615,42 @@ fn validate_interface_name(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+const SYSFS_NET: &str = "/sys/class/net";
+
+/// Resolve the configured LAN NICs to the interfaces a DHCP daemon must bind.
+///
+/// A NIC enslaved to a Linux bridge carries no IPv4 address; the bridge does.
+/// ISC dhcpd refuses to start ("Not configured to listen on any interfaces")
+/// and dnsmasq never answers when told to listen on such a port, so each
+/// bridge port is replaced by its bridge. Order is kept and duplicates are
+/// dropped. Interfaces that are absent from `sysfs` are passed through as
+/// configured, so the result never depends on hardware being present.
+fn serving_interfaces(
+    configured: &[String],
+    sysfs: &std::path::Path,
+) -> anyhow::Result<Vec<String>> {
+    let mut serving: Vec<String> = Vec::with_capacity(configured.len());
+    for interface in configured {
+        validate_interface_name(interface)?;
+        let interface = interface.trim();
+        let bridge = std::fs::read_link(sysfs.join(interface).join("master"))
+            .ok()
+            .and_then(|master| master.file_name()?.to_str().map(str::to_owned))
+            .filter(|master| sysfs.join(master).join("bridge").is_dir());
+        let name = match bridge {
+            Some(bridge) => {
+                info!("DHCP will listen on bridge {bridge} for its port {interface}");
+                bridge
+            }
+            None => interface.to_owned(),
+        };
+        if !serving.contains(&name) {
+            serving.push(name);
+        }
+    }
+    Ok(serving)
+}
+
 /// Render a separate dnsmasq instance that provides PXE information only.
 /// The existing router retains address allocation. Never run both DHCP modes.
 pub fn proxy_dhcp(settings: &Settings) -> anyhow::Result<String> {
@@ -632,9 +666,8 @@ pub fn proxy_dhcp(settings: &Settings) -> anyhow::Result<String> {
         "select at least one LAN interface"
     );
     let mut out = String::from("port=0\nbind-dynamic\n");
-    for nic in &settings.server.interface {
-        validate_interface_name(nic)?;
-        out.push_str(&format!("interface={}\n", nic.trim()));
+    for nic in serving_interfaces(&settings.server.interface, SYSFS_NET.as_ref())? {
+        out.push_str(&format!("interface={nic}\n"));
     }
     let host = parse_ipv4("next_server_ip", &d.next_server_ip)?;
     out.push_str(&format!(
@@ -728,6 +761,26 @@ fn validate_boot_filename(value: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_port_is_served_through_its_bridge() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let net = sysfs.path();
+        for dir in ["br0/bridge", "eno2", "eno3", "bond0/bonding", "eno4"] {
+            std::fs::create_dir_all(net.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(net.join("br0"), net.join("eno2/master")).unwrap();
+        std::os::unix::fs::symlink(net.join("br0"), net.join("eno3/master")).unwrap();
+        // A bond master is not a bridge; only bridges move the address.
+        std::os::unix::fs::symlink(net.join("bond0"), net.join("eno4/master")).unwrap();
+
+        let configured = ["eno2", "eno3", "eno4", "eno9"].map(String::from);
+        assert_eq!(
+            serving_interfaces(&configured, net).unwrap(),
+            vec!["br0", "eno4", "eno9"]
+        );
+        assert!(serving_interfaces(&["bad name".into()], net).is_err());
+    }
 
     #[test]
     fn proxy_preserves_router_leases_and_routes_each_firmware() {
