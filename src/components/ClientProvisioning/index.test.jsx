@@ -294,7 +294,7 @@ describe("Client provisioning page", () => {
           error: null,
         },
         events: [],
-        actions: [],
+        actions: ["cancel"],
       },
     ]);
     renderPage();
@@ -306,6 +306,9 @@ describe("Client provisioning page", () => {
     expect(within(article).getByRole("status")).toHaveTextContent(
       "Power on PC001 so it can PXE boot and report the verification result.",
     );
+
+    await user.click(within(article).getByRole("button", { name: "Stop verification" }));
+    await waitFor(() => expect(api.cancel).toHaveBeenCalledWith("session-verifying"));
   });
 
   it("keeps polling while a wrapped installation session is still active", async () => {

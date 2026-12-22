@@ -55,7 +55,7 @@ pub async fn list(
     let mut result = Vec::new();
     for session in sessions {
         let actions = match session.state.as_str() {
-            "waiting" | "installing" | "adapting" | "manual" => json!(["cancel"]),
+            "waiting" | "installing" | "adapting" | "verifying" | "manual" => json!(["cancel"]),
             "saving" => json!(["retry"]),
             "verification_failed" => json!(["retry", "cancel", "close"]),
             "failed" | "cancelled" | "recovery_required" => json!(["close", "retry_cleanup"]),

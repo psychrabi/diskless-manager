@@ -1379,6 +1379,19 @@ impl InstallationService {
             .get(id)
             .await?
             .context("installation session does not exist")?;
+        if s.state == "verifying" {
+            // Same end state as an expired verification, so the draft can still
+            // be verified again and cleanup still requires the client offline.
+            return self
+                .repository
+                .transition(
+                    &s,
+                    "verification_failed",
+                    s.progress,
+                    "Administrator stopped the boot verification",
+                )
+                .await;
+        }
         self.repository.transition(&s,"cancelled",s.progress,"Boot credentials revoked; power off client before closing recovery. A running installer cannot be remotely stopped.").await
     }
     pub async fn retry(&self, id: &str) -> Result<()> {
@@ -2086,6 +2099,24 @@ mod tests {
         assert_eq!(session.state, "recovery_required");
         assert!(session.closed_at.is_none());
         assert!(session.token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_verification_stops_it_and_keeps_the_draft_for_retry() {
+        let state = test_state().await;
+        session_row(&state, "verifying", "2999-01-01T00:00:00Z").await;
+        let service = InstallationService::new(state.clone());
+        service.cancel("session-a").await.unwrap();
+        let session = InstallationRepository::new(state.db_pool.clone())
+            .get("session-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.state, "verification_failed");
+        assert_eq!(session.draft_image_id.as_deref(), Some("image-a"));
+        assert!(session.closed_at.is_none());
+        let boot = service.boot_for_client("client-a").await.unwrap().unwrap();
+        assert!(!boot.contains("sanboot"), "{boot}");
     }
 
     #[tokio::test]
