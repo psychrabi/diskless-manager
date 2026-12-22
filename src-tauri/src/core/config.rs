@@ -384,10 +384,20 @@ impl HttpConfig {
     /// iPXE would then attempt a TLS handshake against the plaintext listener
     /// and fail with a broken-pipe error before the WinPE kernel is fetched.
     pub fn boot_base_url(&self) -> String {
-        if self.port == 80 {
-            format!("http://{}", self.server_ip)
+        match self.boot_port() {
+            80 => format!("http://{}", self.server_ip),
+            port => format!("http://{}:{port}", self.server_ip),
+        }
+    }
+
+    /// Port the boot-file web server listens on. Port 443 saved together with
+    /// TLS names an HTTPS listener that is never generated, so plain HTTP
+    /// stays on port 80 in that case.
+    pub fn boot_port(&self) -> u16 {
+        if self.tls_enabled && self.port == 443 {
+            80
         } else {
-            format!("http://{}:{}", self.server_ip, self.port)
+            self.port
         }
     }
 }

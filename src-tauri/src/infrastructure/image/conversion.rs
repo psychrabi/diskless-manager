@@ -145,8 +145,6 @@ impl ImageConversionBackend for QemuImgBackend {
             "qemu-img",
             "convert",
             "-p",
-            "-f",
-            "auto",
             "-O",
             "raw",
             source_string,

@@ -44,7 +44,7 @@ for M in /sys/class/net/*/device/modalias; do
   if [ -z "$IDS" ]; then IDS="\"$ID\""; else IDS="$IDS,\"$ID\""; fi
 done
 [ -n "$IDS" ] || IDS='"ibft"'
-OSV=$(uname -r | tr -cd 'A-Za-z0-9_.-+')
+OSV=$(uname -r | tr -cd 'A-Za-z0-9_.+-')
 ARCH=$(uname -m | tr -cd 'A-Za-z0-9_')
 BODY=$(printf '{"target_iqn":"%s","attempt":%s,"os_family":"linux","os_version":"%s","architecture":"%s","boot_nic_ids":[%s],"boot_nic_mac":null}' "$TARGET" "$ATTEMPT" "$OSV" "$ARCH" "$IDS")
 I=0

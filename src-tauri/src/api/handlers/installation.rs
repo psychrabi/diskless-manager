@@ -425,14 +425,18 @@ pub async fn payload(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((id, token, asset)): Path<(String, String, String)>,
 ) -> Result<Response<Body>, ApiError> {
-    let body=InstallationService::new(state).payload(&id,&token,peer.ip(),&asset).await.map_err(|_|error(StatusCode::FORBIDDEN,"Installation payload denied; verify session state, prerequisites and assigned client address"))?;
+    let (body, size) = InstallationService::new(state).payload(&id,&token,peer.ip(),&asset).await.map_err(|_|error(StatusCode::FORBIDDEN,"Installation payload denied; verify session state, prerequisites and assigned client address"))?;
     let content_type = match asset.as_str() {
         "user-data" | "meta-data" | "ks.cfg" | "disk-gate.sh" | "install.ps1" | "startnet.cmd" => {
             "text/plain; charset=utf-8"
         }
         _ => "application/octet-stream",
     };
-    Response::builder()
+    let mut response = Response::builder();
+    if let Some(size) = size {
+        response = response.header(header::CONTENT_LENGTH, size);
+    }
+    response
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-store")
         .header("Referrer-Policy", "no-referrer")

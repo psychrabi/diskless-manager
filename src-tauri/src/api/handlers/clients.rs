@@ -980,14 +980,16 @@ pub async fn request_inventory_boot(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let name = client_boot::request_inventory_boot(&state.db_pool, &id)
+    let http_root = std::path::PathBuf::from(&state.settings.read().await.http.root_dir);
+    let name = client_boot::request_inventory_boot(&state.db_pool, &http_root, &id)
         .await
         .map_err(|error| {
             let status = match error {
                 InventoryBootError::NotFound(_) => StatusCode::NOT_FOUND,
                 InventoryBootError::InstallationOpen
                 | InventoryBootError::SuperOpen
-                | InventoryBootError::EligibilityChanged => StatusCode::CONFLICT,
+                | InventoryBootError::EligibilityChanged
+                | InventoryBootError::AssetMissing(_) => StatusCode::CONFLICT,
                 InventoryBootError::Internal(source) => {
                     tracing::error!(client_id = %id, error = %format_args!("{source:#}"), "inventory boot request failed");
                     return api_error(
@@ -1341,9 +1343,51 @@ mod error_contract_tests {
         );
     }
 
+    /// Serve boot files from a temporary root holding the WinPE inventory set.
+    async fn publish_inventory_winpe(state: &super::AppState) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let winpe = root.path().join("boot/winpe");
+        std::fs::create_dir_all(&winpe).unwrap();
+        for asset in ["wimboot", "BCD", "boot.sdi", "boot-inventory.wim"] {
+            std::fs::write(winpe.join(asset), "fixture").unwrap();
+        }
+        state.settings.write().await.http.root_dir = root.path().display().to_string();
+        root
+    }
+
+    #[tokio::test]
+    async fn inventory_boot_is_refused_until_its_winpe_image_is_published() {
+        let state = test_state().await;
+        let root = publish_inventory_winpe(&state).await;
+        let client = super::ClientManager::new(state.db_pool.clone())
+            .create(client_request("tank/image/windows"))
+            .await
+            .unwrap();
+        std::fs::remove_file(root.path().join("boot/winpe/boot-inventory.wim")).unwrap();
+        let (status, error) = super::request_inventory_boot(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(client.id.to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(error.0["message"]
+            .as_str()
+            .unwrap()
+            .contains("boot-inventory.wim"));
+        let requested: i64 =
+            sqlx::query_scalar("SELECT inventory_boot_requested FROM clients WHERE id = ?")
+                .bind(client.id.as_str())
+                .fetch_one(&state.db_pool)
+                .await
+                .unwrap();
+        assert_eq!(requested, 0);
+    }
+
     #[tokio::test]
     async fn provisioned_client_can_request_a_one_shot_inventory_boot() {
         let state = test_state().await;
+        let _root = publish_inventory_winpe(&state).await;
         let mut request = client_request("tank/image/windows");
         request.snapshot = Some("tank/image/windows@clean".into());
         let client = super::ClientManager::new(state.db_pool.clone())
@@ -1381,6 +1425,7 @@ mod error_contract_tests {
     #[tokio::test]
     async fn inventory_boot_accepts_a_client_name_or_mac() {
         let state = test_state().await;
+        let _root = publish_inventory_winpe(&state).await;
         let client = super::ClientManager::new(state.db_pool.clone())
             .create(client_request("tank/image/windows"))
             .await

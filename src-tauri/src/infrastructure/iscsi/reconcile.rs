@@ -142,6 +142,42 @@ fn confirmed_sessions_at(path: &std::path::Path) -> Result<bool> {
 ///
 /// The configfs path is absent when the target does not exist. That is
 /// treated as no active sessions rather than as an infrastructure error.
+/// Every target on this server that an initiator is connected to. State that
+/// cannot be read is an error, so callers never stop a target they cannot see.
+pub fn connected_targets() -> Result<Vec<String>> {
+    connected_targets_at(Path::new("/sys/kernel/config/target/iscsi"))
+}
+
+fn connected_targets_at(fabric: &Path) -> Result<Vec<String>> {
+    let targets = match fs::read_dir(fabric) {
+        Ok(targets) => targets,
+        // The iSCSI fabric is not loaded, so nothing can be connected.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("failed to list iSCSI targets"),
+    };
+    let mut connected = Vec::new();
+    for target in targets {
+        let target = target.context("failed to list iSCSI targets")?;
+        let name = target.file_name().to_string_lossy().into_owned();
+        // Other entries are fabric attributes such as `discovery_auth`.
+        if !name.starts_with("iqn.") && !name.starts_with("eui.") && !name.starts_with("naa.") {
+            continue;
+        }
+        for group in fs::read_dir(target.path())
+            .with_context(|| format!("failed to inspect iSCSI target {name}"))?
+        {
+            let group = group?;
+            if group.file_name().to_string_lossy().starts_with("tpgt_")
+                && confirmed_sessions_at(&group.path().join("dynamic_sessions"))?
+            {
+                connected.push(name.clone());
+                break;
+            }
+        }
+    }
+    Ok(connected)
+}
+
 pub fn target_has_active_sessions(target_iqn: &str) -> Result<bool> {
     if target_iqn.trim().is_empty() {
         return Ok(false);
@@ -158,6 +194,43 @@ pub fn target_has_active_sessions(target_iqn: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::has_active_sessions_content;
+
+    #[test]
+    fn connected_targets_cover_dynamic_and_named_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(super::connected_targets_at(&root.path().join("absent"))
+            .unwrap()
+            .is_empty());
+        std::fs::create_dir_all(root.path().join("discovery_auth")).unwrap();
+        for name in ["idle", "dynamic", "named"] {
+            std::fs::create_dir_all(root.path().join(format!("iqn.test:{name}/tpgt_1/acls")))
+                .unwrap();
+            std::fs::write(
+                root.path()
+                    .join(format!("iqn.test:{name}/tpgt_1/dynamic_sessions")),
+                if name == "dynamic" {
+                    "iqn.client\n"
+                } else {
+                    ""
+                },
+            )
+            .unwrap();
+        }
+        let acl = root.path().join("iqn.test:named/tpgt_1/acls/iqn.client:pc");
+        std::fs::create_dir_all(&acl).unwrap();
+        std::fs::write(
+            acl.join("info"),
+            "InitiatorName: iqn.client:pc\nSession State: TARG_SESS_STATE_LOGGED_IN\n",
+        )
+        .unwrap();
+        let mut connected = super::connected_targets_at(root.path()).unwrap();
+        connected.sort();
+        assert_eq!(connected, ["iqn.test:dynamic", "iqn.test:named"]);
+
+        // Unknown state must not be reported as idle.
+        std::fs::remove_file(root.path().join("iqn.test:idle/tpgt_1/dynamic_sessions")).unwrap();
+        assert!(super::connected_targets_at(root.path()).is_err());
+    }
 
     #[test]
     fn named_acl_peers_include_only_logged_in_connections() {

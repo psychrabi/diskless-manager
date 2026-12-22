@@ -49,7 +49,7 @@ const ServiceManagement = () => {
       title: "Stop all services",
       description: `This stops ${
         names.length ? names.join(", ") : "every managed service"
-      }. Clients that are booting or streaming their disk lose their session immediately, and no new client can be provisioned until the services are started again.`,
+      }. Clients that are still booting are interrupted, and no new client can be provisioned until the services are started again. The server refuses while a client is using its disk.`,
       confirmText: "Stop all services",
       cancelText: "Cancel",
       confirmVariant: "destructive",

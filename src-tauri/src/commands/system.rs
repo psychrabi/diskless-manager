@@ -437,6 +437,7 @@ pub async fn test_ssh_connection(request: SshTestRequest) -> Result<SshTestResul
     let config = SshConfig {
         connection_timeout: 10,
         command_timeout: 30,
+        port: request.port.unwrap_or(22),
         username: request.username,
         password: request.password,
         disable_host_key_verification: false,
@@ -507,6 +508,7 @@ pub async fn execute_ssh_command(
     let config = SshConfig {
         connection_timeout: 10,
         command_timeout: 60, // Longer timeout for custom commands
+        port: 22,
         username,
         password,
         disable_host_key_verification: false,
@@ -563,6 +565,7 @@ pub async fn get_windows_system_info(
     let config = SshConfig {
         connection_timeout: 10,
         command_timeout: 30,
+        port: 22,
         username,
         password,
         disable_host_key_verification: false,

@@ -20,6 +20,8 @@ pub(crate) enum InventoryBootError {
     SuperOpen,
     #[error("client is no longer eligible for an inventory boot; finish or close its installation or Super session and retry")]
     EligibilityChanged,
+    #[error("WinPE inventory image is missing or empty: {0}; publish it before requesting an inventory boot")]
+    AssetMissing(&'static str),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -29,6 +31,7 @@ pub(crate) enum InventoryBootError {
 /// Installation and Super sessions own the next boot until they close.
 pub(crate) async fn request_inventory_boot(
     pool: &sqlx::SqlitePool,
+    http_root: &std::path::Path,
     client_id: &str,
 ) -> Result<String, InventoryBootError> {
     // `client_id` may be a name or MAC; every query below uses the ID.
@@ -51,6 +54,21 @@ pub(crate) async fn request_inventory_boot(
         || existing.is_super_client()
     {
         return Err(InventoryBootError::SuperOpen);
+    }
+    // Without its WinPE files the client would fail the boot it was sent to.
+    for asset in ["wimboot", "BCD", "boot.sdi", "boot-inventory.wim"] {
+        match tokio::fs::metadata(http_root.join("boot/winpe").join(asset)).await {
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+            Ok(_) => return Err(InventoryBootError::AssetMissing(asset)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(InventoryBootError::AssetMissing(asset));
+            }
+            Err(error) => {
+                return Err(InventoryBootError::Internal(
+                    anyhow::Error::new(error).context("Failed to check the WinPE inventory image"),
+                ));
+            }
+        }
     }
     // Re-check session ownership in the write. The lookups above only select
     // the error to show, and cannot guarantee no session has opened since.

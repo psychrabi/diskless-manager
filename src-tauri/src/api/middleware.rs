@@ -257,6 +257,10 @@ fn is_public_endpoint(method: &Method, path: &str) -> bool {
     )
 }
 
+/// How long a request body may stay silent. Unfinished uploads hold a
+/// concurrency slot, so without a limit a few of them block the listener.
+pub(crate) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn user_request_is_allowed(method: &Method, path: &str) -> bool {
     if path.starts_with("/ws/winpe-console/")
         || path.starts_with("/ws/client-console/")
@@ -274,22 +278,41 @@ fn user_request_is_allowed(method: &Method, path: &str) -> bool {
         return true;
     }
 
-    // Users may operate the system and manage resources, but cannot remove
-    // data or change the server's settings.
-    !matches!(method, &Method::DELETE)
-        && !matches!(
-            path,
-            "/api/services/install"
-                | "/api/system/restart-manager"
-                | "/api/system/initialize"
-                | "/api/system/cache/clear"
-                | "/api/system/network/apply"
-                | "/api/disks/pool"
-                | "/api/zfs/datasets"
-        )
-        && !(path.starts_with("/api/clients/") && path.ends_with("/chap/rotate"))
-        && !(path.starts_with("/api/disks/") && path.ends_with("/rename"))
-        && !(path == "/api/system/settings" && matches!(method, &Method::PUT | &Method::PATCH))
+    // Users run the day-to-day system. Everything else that changes state is
+    // for administrators, so a new route stays closed until it is listed here.
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    matches!(
+        (method.as_str(), segments.as_slice()),
+        ("POST", ["api", "clients" | "groups"])
+            | ("PUT", ["api", "clients" | "groups", _])
+            | ("PUT", ["api", "clients", _, "group"])
+            | (
+                "POST",
+                [
+                    "api",
+                    "clients",
+                    _,
+                    "shutdown" | "reboot" | "remote-desktop" | "inventory-boot"
+                ],
+            )
+            | ("POST", ["api", "clients", _, "nvmeof", "prepare"])
+            | ("POST", ["api", "operations", _, "cancel"])
+            | ("POST", ["api", "alarms", _, "acknowledge"])
+            | ("POST", ["api", "images"])
+            | ("PUT", ["api", "images", _])
+            | (
+                "POST",
+                [
+                    "api",
+                    "images",
+                    _,
+                    "clone" | "snapshots" | "verify" | "set-default"
+                ]
+            )
+            | ("POST", ["api", "services", _, "start" | "restart"])
+            | ("POST", ["api", "system", "network", "detect"])
+            | ("POST", ["api", "system", "reconciliation", ..])
+    )
 }
 
 pub async fn require_auth(
@@ -399,6 +422,41 @@ mod tests {
         assert!(!user_request_is_allowed(
             &Method::PATCH,
             "/api/system/settings"
+        ));
+    }
+
+    #[test]
+    fn unlisted_changes_are_admin_only() {
+        for path in [
+            "/api/images/import",
+            "/api/images/import-scan",
+            "/api/images/master/resize",
+            "/api/services/iscsi/stop",
+            "/api/services/all/stop",
+            "/api/system/enrollment/open",
+            "/api/system/privileged-access",
+            "/api/license/activate",
+            "/api/ssh/test-connection",
+            "/api/some/future/route",
+        ] {
+            assert!(!user_request_is_allowed(&Method::POST, path), "{path}");
+        }
+        assert!(!user_request_is_allowed(
+            &Method::PUT,
+            "/api/images/master/rename"
+        ));
+        for path in [
+            "/api/groups",
+            "/api/clients/pc/reboot",
+            "/api/images/master/snapshots",
+            "/api/services/all/restart",
+            "/api/alarms/one/acknowledge",
+        ] {
+            assert!(user_request_is_allowed(&Method::POST, path), "{path}");
+        }
+        assert!(user_request_is_allowed(
+            &Method::PUT,
+            "/api/clients/pc/group"
         ));
     }
 

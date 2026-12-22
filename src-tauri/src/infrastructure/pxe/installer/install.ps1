@@ -402,6 +402,10 @@ function Get-TargetDisks($Session) {
         }).Count -eq 1
     })
     if ($Disks.Count -gt 0) { return $Disks }
+    # Size alone cannot tell two iSCSI disks apart, so it only counts while the
+    # assigned target is the single connected one.
+    $Connected = @(Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object IsConnected)
+    if ($Connected.Count -ne 1 -or $Connected[0].TargetNodeAddress -ne $ExpectedIqn) { return }
     $Candidates
 }
 
@@ -816,6 +820,8 @@ try {
     try { $Available = Invoke-WebRequest -UseBasicParsing -Method Head -Uri "$Base/install.wim" }
     catch { throw "install.wim is unavailable, refusing to repartition the target: $($_.Exception.Message)" }
     if ($Available.StatusCode -ne 200) { throw "install.wim is unavailable, refusing to repartition the target ($($Available.StatusCode))" }
+    $ImageBytes = [Int64]([string]@($Available.Headers['Content-Length'])[0])
+    if ($ImageBytes -le 0) { throw 'install.wim has no size, refusing to repartition the target' }
     $Again = @(Get-TargetDisks $Sessions[0] | Where-Object { $_.Number -eq $Disk.Number -and $_.BusType -eq 'iSCSI' -and $_.Size -eq $ExpectedBytes })
     if ($Again.Count -ne 1 -or $Again[0].IsBoot -or $Again[0].IsSystem) { throw 'Target identity changed before partition' }
     $Disk | Set-Disk -IsOffline $false
@@ -847,7 +853,9 @@ try {
     # WebClient streams straight to disk; Invoke-WebRequest buffers the whole image in memory.
     $Client = New-Object System.Net.WebClient
     try { $Client.DownloadFile("$Base/install.wim", $ImagePath) } finally { $Client.Dispose() }
-    Run 'dism.exe' @('/Apply-Image',"/ImageFile:$ImagePath",'/Index:1',"/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch")
+    $Received = (Get-Item -LiteralPath $ImagePath).Length
+    if ($Received -ne $ImageBytes) { throw "install.wim download is incomplete: $Received of $ImageBytes bytes" }
+    Run 'dism.exe' @('/Apply-Image',"/ImageFile:$ImagePath",'/Index:1',"/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch",'/Verify')
     # The staged image and DISM scratch are not part of the installed system.
     Remove-Item $ImagePath -Force
     Remove-Item $Scratch -Recurse -Force

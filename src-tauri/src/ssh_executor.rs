@@ -22,6 +22,8 @@ pub struct SshConfig {
     pub connection_timeout: u64,
     /// Command execution timeout in seconds
     pub command_timeout: u64,
+    /// TCP port of the SSH server
+    pub port: u16,
     /// SSH username
     pub username: String,
     /// Optional password for password-based authentication.
@@ -46,6 +48,7 @@ impl Default for SshConfig {
         Self {
             connection_timeout: 5,
             command_timeout: 30,
+            port: 22,
             username: "root".to_string(),
             password: None,
             disable_host_key_verification: false,
@@ -105,6 +108,7 @@ impl SshExecutor {
         debug!("Executing SSH command on {}: {}", host, command);
 
         let host_owned = host.to_string();
+        let port = self.config.port;
         let worker_host = host_owned.clone();
         let command_owned = command.to_string();
         let username = self.config.username.clone();
@@ -121,6 +125,7 @@ impl SshExecutor {
             tokio::task::spawn_blocking(move || {
                 let session = Self::create_connection_blocking(
                     &worker_host,
+                    port,
                     &username,
                     password.as_deref(),
                     connection_timeout,
@@ -175,6 +180,7 @@ impl SshExecutor {
         }
 
         let host_owned = host.to_string();
+        let port = self.config.port;
         let worker_host = host_owned.clone();
         let local_root = local_root.to_path_buf();
         let remote_root = PathBuf::from(remote_root);
@@ -189,6 +195,7 @@ impl SshExecutor {
             tokio::task::spawn_blocking(move || {
                 let session = Self::create_connection_blocking(
                     &worker_host,
+                    port,
                     &username,
                     password.as_deref(),
                     connection_timeout,
@@ -290,6 +297,7 @@ impl SshExecutor {
         debug!("Creating new SSH connection to {}", host);
 
         let host_owned = host.to_string();
+        let port = self.config.port;
         let user = self.config.username.clone();
         let password = self.config.password.clone();
         let connection_timeout = self.config.connection_timeout;
@@ -299,6 +307,7 @@ impl SshExecutor {
         tokio::task::spawn_blocking(move || {
             Self::create_connection_blocking(
                 &host_owned,
+                port,
                 &user,
                 password.as_deref(),
                 connection_timeout,
@@ -316,13 +325,14 @@ impl SshExecutor {
     /// Blocking-only SSH connection logic (runs in spawn_blocking).
     fn create_connection_blocking(
         host: &str,
+        port: u16,
         username: &str,
         password: Option<&str>,
         connection_timeout: u64,
         io_timeout: u64,
         disable_host_key_verification: bool,
     ) -> Result<Session, AppError> {
-        let address = format!("{}:22", host)
+        let address = (host, port)
             .to_socket_addrs()
             .map_err(|e| AppError::SshConnection(format!("Failed to resolve {}: {}", host, e)))?
             .next()
@@ -359,7 +369,7 @@ impl SshExecutor {
         })?;
 
         if !disable_host_key_verification {
-            Self::verify_host_key(&session, host)?;
+            Self::verify_host_key(&session, host, port)?;
         }
 
         // Authenticate. Prefer an explicitly supplied password. For unattended
@@ -452,7 +462,7 @@ impl SshExecutor {
         )))
     }
 
-    fn verify_host_key(session: &Session, host: &str) -> Result<(), AppError> {
+    fn verify_host_key(session: &Session, host: &str, port: u16) -> Result<(), AppError> {
         let (key, _) = session.host_key().ok_or_else(|| {
             AppError::SshConnection("SSH server did not provide a host key".to_string())
         })?;
@@ -484,7 +494,13 @@ impl SshExecutor {
                 "no known host key is configured for SSH verification".to_string(),
             ));
         }
-        match known_hosts.check(host, key) {
+        // Entries for other ports are recorded as `[host]:port`.
+        let result = if port == 22 {
+            known_hosts.check(host, key)
+        } else {
+            known_hosts.check_port(host, port, key)
+        };
+        match result {
             CheckResult::Match => Ok(()),
             CheckResult::Mismatch => Err(AppError::SshConnection(
                 "SSH host key does not match known hosts".to_string(),
@@ -607,6 +623,7 @@ mod tests {
         let config = SshConfig {
             connection_timeout: 10,
             command_timeout: 60,
+            port: 2222,
             username: "admin".to_string(),
             password: Some("testpass".to_string()),
             disable_host_key_verification: false,
@@ -616,6 +633,7 @@ mod tests {
         let executor = SshExecutor::with_config(config);
         assert_eq!(executor.config.connection_timeout, 10);
         assert_eq!(executor.config.command_timeout, 60);
+        assert_eq!(executor.config.port, 2222);
         assert_eq!(executor.config.username, "admin");
         assert_eq!(executor.config.password.as_deref(), Some("testpass"));
         assert!(!executor.config.disable_host_key_verification);

@@ -362,6 +362,9 @@ pub fn create_app(state: AppState) -> Router {
             };
             response
         })
+        .layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+            crate::api::middleware::BODY_IDLE_TIMEOUT,
+        ))
         .layer(cors)
         .layer(axum::middleware::from_fn_with_state(
             rate_limiter,

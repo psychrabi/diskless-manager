@@ -93,6 +93,10 @@ pub fn enroll_router(state: AppState) -> Router {
         )
         .merge(verification_router)
         .with_state(state)
+        // Applied to the body, so slow provisioning and downloads are unaffected.
+        .layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+            crate::api::middleware::BODY_IDLE_TIMEOUT,
+        ))
         .layer(tower::limit::ConcurrencyLimitLayer::new(16))
 }
 
@@ -534,7 +538,19 @@ async fn enroll_client(
                 crate::infrastructure::pxe::render_network_diagnostics_boot(&run_id)
             } else {
                 let provisioning = !client.master.trim().is_empty() && client.master != "pending";
-                if provisioning {
+                if provisioning
+                    && client.chap_enabled
+                    && !peer_is_client(&client, remote.ip()).await
+                {
+                    // The boot script carries the CHAP secret. A MAC in the
+                    // URL is not proof of identity: any machine can send one.
+                    warn!(
+                        client = %client.name,
+                        peer = %remote.ip(),
+                        "refused boot credentials: the request did not come from this client's network card"
+                    );
+                    crate::infrastructure::pxe::render_enrollment_wrong_peer()
+                } else if provisioning {
                     let client_id = client.id.to_string();
                     let lock_client_id = client_id.clone();
                     let requesting_mac = parsed.to_string();
@@ -794,6 +810,32 @@ async fn submit_inventory(
         StatusCode::OK,
         Json(serde_json::json!({"ok": true, "mac": parsed.as_str()})),
     )
+}
+
+/// Whether a request really comes from this client. The kernel's neighbour
+/// table names the network card behind a local address, which still works when
+/// another DHCP server handed out an unexpected one. A routed peer has no
+/// entry and must use the client's reserved address.
+async fn peer_is_client(client: &crate::domain::Client, peer: std::net::IpAddr) -> bool {
+    let table = tokio::fs::read_to_string("/proc/net/arp")
+        .await
+        .unwrap_or_default();
+    match neighbour_mac(&table, peer) {
+        Some(mac) => mac == client.mac,
+        None => peer_matches_client_ip(&client.ip.to_string(), peer),
+    }
+}
+
+fn neighbour_mac(table: &str, peer: std::net::IpAddr) -> Option<MacAddress> {
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let (address, mac) = (fields.first()?, fields.get(3)?);
+        // An unresolved neighbour is listed with an all-zero address.
+        if !peer_matches_client_ip(address, peer) || *mac == "00:00:00:00:00:00" {
+            return None;
+        }
+        MacAddress::parse(mac).ok()
+    })
 }
 
 fn peer_matches_client_ip(client_ip: &str, peer: std::net::IpAddr) -> bool {
@@ -1246,6 +1288,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reset_rows, 0);
+    }
+
+    #[test]
+    fn neighbour_table_names_the_card_behind_an_address() {
+        let table = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                     192.0.2.50       0x1         0x2         02:00:00:00:00:0d     *        eth0\n\
+                     192.0.2.51       0x1         0x0         00:00:00:00:00:00     *        eth0\n";
+        let mac = |ip: &str| super::neighbour_mac(table, ip.parse().unwrap());
+        assert_eq!(
+            mac("192.0.2.50"),
+            Some(MacAddress::parse("02:00:00:00:00:0d").unwrap())
+        );
+        assert_eq!(mac("::ffff:192.0.2.50"), mac("192.0.2.50"));
+        assert_eq!(mac("192.0.2.51"), None);
+        assert_eq!(mac("192.0.2.5"), None);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_upload_releases_its_slot() {
+        let state = test_state().await;
+        // Skip the wait. The handler reads the body before using the database.
+        tokio::time::pause();
+        let peer: ConnectInfo<SocketAddr> = ConnectInfo("192.0.2.50:68".parse().unwrap());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/inventory/02:00:00:00:00:0d")
+            .extension(peer)
+            .header("content-type", "application/json")
+            .body(Body::from_stream(futures::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >()))
+            .unwrap();
+        let response = tokio::time::timeout(
+            crate::api::middleware::BODY_IDLE_TIMEOUT * 2,
+            enroll_router(state).oneshot(request),
+        )
+        .await
+        .expect("a silent body must not hold the request open")
+        .unwrap();
+        assert!(!response.status().is_success());
+    }
+
+    #[tokio::test]
+    async fn chap_credentials_are_refused_to_another_machine() {
+        let state = test_state().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, target_iqn, chap_enabled, chap_user, chap_secret, created_at, updated_at) VALUES ('chap', 'chap', '02:00:00:00:00:cc', '192.0.2.77', 'pool/master', 1, 'iqn.test:chap', 1, 'synthetic-user', 'synthetic-password', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&state.db_pool).await.unwrap();
+        // The test peer is 192.0.2.50, not the client's 192.0.2.77.
+        let (_, script) = get_enroll(&state, "02:00:00:00:00:cc").await;
+        assert!(script.contains("does not match"), "{script}");
+        assert!(!script.contains("synthetic-password"));
     }
 
     #[tokio::test]

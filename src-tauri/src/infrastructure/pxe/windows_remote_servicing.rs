@@ -298,6 +298,7 @@ impl RemoteWindowsServicer {
         SshExecutor::with_config(SshConfig {
             connection_timeout: self.connection_timeout,
             command_timeout: self.command_timeout,
+            port: 22,
             username,
             password,
             disable_host_key_verification: false,

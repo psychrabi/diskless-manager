@@ -105,7 +105,7 @@ pub async fn member_size(iso: &Path, member: &str) -> Result<u64> {
 /// Small metadata is decoded only after the exact member's advertised size is bounded.
 pub async fn member_text(iso: &Path, member: &str) -> Result<String> {
     ensure_small_member(iso, member).await?;
-    let bytes = axum::body::to_bytes(member_body(iso, member).await?, 64 * 1024).await?;
+    let bytes = axum::body::to_bytes(member_body(iso, member).await?.0, 64 * 1024).await?;
     Ok(String::from_utf8(bytes.to_vec())?)
 }
 async fn ensure_small_member(iso: &Path, member: &str) -> Result<()> {
@@ -115,8 +115,9 @@ async fn ensure_small_member(iso: &Path, member: &str) -> Result<()> {
     Ok(())
 }
 
-/// Stream one validated archive member; killing/dropping the HTTP body terminates 7z.
-pub async fn member_body(iso: &Path, member: &str) -> Result<Body> {
+/// Stream one validated archive member and its exact size; killing/dropping the
+/// HTTP body terminates 7z.
+pub async fn member_body(iso: &Path, member: &str) -> Result<(Body, u64)> {
     let size = member_size(iso, member).await?;
     let mut child = Command::new("7z")
         .args(["x", "-so", "-bd", "-y", "--"])
@@ -152,7 +153,7 @@ pub async fn member_body(iso: &Path, member: &str) -> Result<Body> {
             Ok(Some((buffer, (child, stdout, seen + read as u64))))
         },
     );
-    Ok(Body::from_stream(stream))
+    Ok((Body::from_stream(stream), size))
 }
 
 pub struct RenderContext<'a> {

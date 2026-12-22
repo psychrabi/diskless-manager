@@ -183,6 +183,19 @@ reboot
     .to_string()
 }
 
+/// iPXE response served when a client's boot credentials were requested from a
+/// machine that is not that client.
+#[must_use]
+pub fn render_enrollment_wrong_peer() -> String {
+    r##"#!ipxe
+echo Diskless Manager: this network card does not match the registered client.
+echo Boot from the registered card, or use the client's reserved IP address.
+sleep 30
+reboot
+"##
+    .to_string()
+}
+
 /// iPXE response served when the enrollment request itself could not be
 /// understood. Retries are deferred so clients poll rather than hammer the
 /// server on a broken configuration.

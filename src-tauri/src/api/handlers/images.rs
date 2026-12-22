@@ -344,16 +344,28 @@ pub async fn delete_image(
     }
 }
 
+/// Import a disk image from a server path. The server reads the path with its
+/// own privileges, so only an administrator may name one.
 pub async fn import_image(
     State(state): State<AppState>,
+    axum::Extension(claims): axum::Extension<crate::types::Claims>,
     Json(request): Json<crate::core::image::ImportImageRequest>,
-) -> Result<Json<Image>, StatusCode> {
+) -> Result<Json<Image>, ImageApiError> {
+    if !claims.is_admin() {
+        return Err(image_api_error(
+            StatusCode::FORBIDDEN,
+            "Administrator role required",
+        ));
+    }
     let service = image_service(&state);
 
     service.import(request).await.map(Json).map_err(|error| {
-        log::error!("Failed to import image: {}", error);
+        log::error!("Failed to import image: {error:#}");
 
-        StatusCode::INTERNAL_SERVER_ERROR
+        image_api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to import image; see the server log",
+        )
     })
 }
 

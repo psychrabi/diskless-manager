@@ -1708,13 +1708,15 @@ impl InstallationService {
         });
         Ok(axum::body::Body::from_stream(stream))
     }
+    /// Installer payload and, when it is known up front, its exact size, so the
+    /// client can tell a complete download from an interrupted one.
     pub async fn payload(
         &self,
         id: &str,
         token: &str,
         ip: IpAddr,
         asset: &str,
-    ) -> Result<axum::body::Body> {
+    ) -> Result<(axum::body::Body, Option<u64>)> {
         let s = self.authorize(id, token, ip).await?;
         let c = self.client(&s.client_id).await?;
         if asset == "media.iso" && s.recipe == "ubuntu" {
@@ -1726,6 +1728,7 @@ impl InstallationService {
                 .await?
                 .context("installation media missing")?;
             let file = tokio::fs::File::open(media.managed_path).await?;
+            let size = file.metadata().await?.len();
             let stream = futures::stream::try_unfold(file, |mut file| async move {
                 use tokio::io::AsyncReadExt;
                 let mut bytes = vec![0u8; 64 * 1024];
@@ -1736,7 +1739,7 @@ impl InstallationService {
                 bytes.truncate(n);
                 Ok(Some((bytes, file)))
             });
-            return Ok(axum::body::Body::from_stream(stream));
+            return Ok((axum::body::Body::from_stream(stream), Some(size)));
         }
         if let Some(member) = installation::media_member(&s.recipe, asset) {
             let media = self
@@ -1746,9 +1749,13 @@ impl InstallationService {
                 .get(&s.media_id)
                 .await?
                 .context("installation media missing")?;
-            return installation::member_body(&media.managed_path, &member).await;
+            let (body, size) = installation::member_body(&media.managed_path, &member).await?;
+            return Ok((body, Some(size)));
         }
-        Ok(axum::body::Body::from(self.text(&s, &c, asset).await?))
+        Ok((
+            axum::body::Body::from(self.text(&s, &c, asset).await?),
+            None,
+        ))
     }
 }
 pub(crate) fn winpe_console_active(session: &InstallationSession) -> bool {

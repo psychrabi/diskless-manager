@@ -7,7 +7,7 @@ use axum::{
 };
 use serde_json::Value;
 
-use crate::api::error::internal_status;
+use crate::api::error::{api_error, internal_status, require_admin, ApiResult};
 use crate::services::{write_with_sudo_tee, ServiceManager};
 use crate::state::AppState;
 
@@ -160,15 +160,56 @@ pub async fn start_service(
     Ok(Json(response))
 }
 
+/// Stopping the iSCSI target removes the disk under every running client.
+fn refuse_while_connected(connected: &[String]) -> ApiResult<()> {
+    if connected.is_empty() {
+        return Ok(());
+    }
+    Err(api_error(
+        StatusCode::CONFLICT,
+        format!(
+            "{} client disk(s) are in use. Shut those clients down before stopping iSCSI.",
+            connected.len()
+        ),
+        serde_json::json!({ "targets": connected }),
+    ))
+}
+
+async fn ensure_no_client_connected() -> ApiResult<()> {
+    let connected = tokio::task::spawn_blocking(crate::infrastructure::iscsi::connected_targets)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result)
+        .map_err(|error| {
+            log::error!("Failed to check iSCSI sessions: {error:#}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not check for connected clients; nothing was stopped",
+                Value::Null,
+            )
+        })?;
+    refuse_while_connected(&connected)
+}
+
 pub async fn stop_service(
     State(state): State<AppState>,
+    Extension(claims): Extension<crate::types::Claims>,
     Path(name): Path<String>,
-) -> Result<Json<String>, StatusCode> {
+) -> ApiResult<Json<String>> {
+    require_admin(&claims)?;
+    let _guard = state.client_mutations.lock().await;
+    if name == "iscsi" {
+        ensure_no_client_connected().await?;
+    }
     let settings = state.settings.read().await;
     let service_manager = ServiceManager::new(settings.clone(), state.db_pool.clone());
     service_manager.stop(&name).await.map_err(|error| {
         log::error!("Failed to stop '{}': {:#}", name, error);
-        StatusCode::INTERNAL_SERVER_ERROR
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to stop {name}"),
+            Value::Null,
+        )
     })?;
     let response = format!("Service {} stopped", name);
     Ok(Json(response))
@@ -191,8 +232,6 @@ pub async fn restart_service(
 
 /// Queue a systemd restart without waiting for this HTTP server to exit.
 pub async fn restart_manager(State(state): State<AppState>) -> impl IntoResponse {
-    use crate::api::error::api_error;
-
     let Ok(_guard) = state.client_mutations.try_lock() else {
         return api_error(
             StatusCode::CONFLICT,
@@ -264,13 +303,23 @@ pub async fn start_all_services(State(state): State<AppState>) -> Result<Json<St
     Ok(Json("All services started successfully".to_string()))
 }
 
-pub async fn stop_all_services(State(state): State<AppState>) -> Result<Json<String>, StatusCode> {
+pub async fn stop_all_services(
+    State(state): State<AppState>,
+    Extension(claims): Extension<crate::types::Claims>,
+) -> ApiResult<Json<String>> {
+    require_admin(&claims)?;
+    let _guard = state.client_mutations.lock().await;
+    ensure_no_client_connected().await?;
     let settings = state.settings.read().await;
     let service_manager = ServiceManager::new(settings.clone(), state.db_pool.clone());
-    service_manager
-        .stop_all()
-        .await
-        .map_err(internal_status("Failed to stop services"))?;
+    service_manager.stop_all().await.map_err(|error| {
+        log::error!("Failed to stop services: {error:#}");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to stop services",
+            Value::Null,
+        )
+    })?;
     Ok(Json("All services stopped successfully".to_string()))
 }
 
@@ -466,6 +515,41 @@ pub async fn install_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iscsi_is_not_stopped_under_connected_clients() {
+        assert!(super::refuse_while_connected(&[]).is_ok());
+        let (status, body) =
+            super::refuse_while_connected(&["iqn.test:pc001".to_owned()]).unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body.0["details"]["targets"][0], "iqn.test:pc001");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_service_requires_an_administrator() {
+        let state = crate::state::AppState::for_tests(crate::test_support::memory_pool().await);
+        let claims = crate::types::Claims {
+            sub: "user".into(),
+            username: "user".into(),
+            role: "user".into(),
+            exp: i64::MAX,
+            iat: 0,
+            session_version: 0,
+        };
+        let (status, _) = super::stop_service(
+            axum::extract::State(state.clone()),
+            axum::Extension(claims.clone()),
+            axum::extract::Path("iscsi".to_owned()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        let (status, _) =
+            super::stop_all_services(axum::extract::State(state), axum::Extension(claims))
+                .await
+                .unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+    }
 
     #[test]
     fn boot_script_follows_settings_and_rejects_paths_outside_tftp_root() {
