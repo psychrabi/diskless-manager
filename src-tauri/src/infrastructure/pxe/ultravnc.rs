@@ -213,6 +213,14 @@ mod tests {
         assert!(rule.contains("$Rule.RemoteAddresses = $Portal"));
     }
 
+    #[test]
+    fn winpe_copies_the_injected_console_files() {
+        // A moved wimboot file can no longer be opened, so UltraVNC never ran.
+        let script = include_str!("installer/install.ps1");
+        assert!(script.contains("Copy-Item -LiteralPath $File.FullName"));
+        assert!(!script.contains("Move-Item -LiteralPath $File.FullName"));
+    }
+
     fn archive(files: &[&str]) -> Vec<u8> {
         let mut bytes = std::io::Cursor::new(Vec::new());
         {

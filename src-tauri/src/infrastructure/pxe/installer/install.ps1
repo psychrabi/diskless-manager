@@ -433,10 +433,15 @@ function Start-WinPeConsole {
         $Injected = @(Get-ChildItem -LiteralPath $System32 -Filter 'diskless-uvnc-*' -File -ErrorAction SilentlyContinue)
         if ($Injected.Count -eq 0) { return }
         New-Item -ItemType Directory -Path $Directory -Force -ErrorAction Stop | Out-Null
+        # Copy, never move: WinPE can no longer read a wimboot-injected file
+        # once it was moved out of its directory.
         foreach ($File in $Injected) {
-            Move-Item -LiteralPath $File.FullName -Destination (Join-Path $Directory $File.Name.Substring('diskless-uvnc-'.Length)) -Force -ErrorAction Stop
+            Copy-Item -LiteralPath $File.FullName -Destination (Join-Path $Directory $File.Name.Substring('diskless-uvnc-'.Length)) -Force -ErrorAction Stop
         }
-        if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { return }
+        if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
+            Write-Warning 'The boot server did not deliver a usable UltraVNC server; the WinPE console is unavailable'
+            return
+        }
     }
     if ($Portal -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
         Write-Warning 'WinPE console requires an IPv4 boot server'
