@@ -483,8 +483,22 @@ EnableDriver=0
     New-Item -ItemType File -Path (Join-Path $Directory 'ultravnc.portable') -Force -ErrorAction Stop | Out-Null
     # The WinPE firewall drops inbound connections. Admit the console port from
     # the boot server only; UltraVNC enforces the same source in AuthHosts.
-    & netsh.exe advfirewall firewall add rule name=DisklessWinPEConsole dir=in action=allow protocol=TCP localport=5900 remoteip=$Portal | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not open TCP 5900 in the WinPE firewall; the console may be unreachable' }
+    # WinPE ships netsh without its advfirewall context, so the rule goes
+    # through the firewall's COM interface.
+    try {
+        $Rule = New-Object -ComObject HNetCfg.FWRule
+        $Rule.Name = 'DisklessWinPEConsole'
+        $Rule.Protocol = 6
+        $Rule.LocalPorts = '5900'
+        $Rule.RemoteAddresses = $Portal
+        $Rule.Direction = 1
+        $Rule.Action = 1
+        $Rule.Profiles = 0x7fffffff
+        $Rule.Enabled = $true
+        (New-Object -ComObject HNetCfg.FwPolicy2).Rules.Add($Rule)
+    } catch {
+        Write-Warning "Could not open TCP 5900 in the WinPE firewall; the console may be unreachable: $($_.Exception.Message)"
+    }
     Start-Process -FilePath $Executable -ArgumentList '-run' -WorkingDirectory $Directory -PassThru -ErrorAction Stop
 }
 $WinPeConsole = $null

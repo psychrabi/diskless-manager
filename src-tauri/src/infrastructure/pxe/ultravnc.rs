@@ -199,6 +199,20 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn winpe_opens_the_console_port_without_the_netsh_context_it_lacks() {
+        let script = include_str!("installer/install.ps1");
+        // WinPE's netsh has no advfirewall context, so that rule never applied.
+        assert!(!script.contains("netsh.exe advfirewall"));
+        let rule = script
+            .split_once("New-Object -ComObject HNetCfg.FWRule")
+            .and_then(|(_, rest)| rest.split_once(".Rules.Add($Rule)"))
+            .expect("the installer adds a firewall rule")
+            .0;
+        assert!(rule.contains("$Rule.LocalPorts = '5900'"));
+        assert!(rule.contains("$Rule.RemoteAddresses = $Portal"));
+    }
+
     fn archive(files: &[&str]) -> Vec<u8> {
         let mut bytes = std::io::Cursor::new(Vec::new());
         {
