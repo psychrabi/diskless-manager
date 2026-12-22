@@ -1433,11 +1433,11 @@ impl WorkerApp {
             .role(Role::ComboBox)
             .aria_label("Boot NIC")
             .aria_expanded(dropdown_open)
+            .focusable()
+            .tab_stop(!busy)
+            .focus_visible(|style| style.border_color(rgb(ACCENT)))
             .when(!busy, |this| {
-                this.focusable()
-                    .tab_stop(true)
-                    .focus_visible(|style| style.border_color(rgb(ACCENT)))
-                    .cursor_pointer()
+                this.cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.boot_nic_open = !this.boot_nic_open;
                         cx.notify();
@@ -1805,11 +1805,13 @@ fn action_button(
         .text_color(rgb(if enabled { TEXT } else { DISABLED_TEXT }))
         .role(Role::Button)
         .aria_label(label)
+        // A disabled control keeps its focus: Tab does nothing in a window
+        // without a focused element, and every operation disables its button.
+        .focusable()
+        .tab_stop(enabled)
+        .focus_visible(|style| style.border_color(rgb(ACCENT)))
         .when(enabled, |this| {
-            this.focusable()
-                .tab_stop(true)
-                .focus_visible(|style| style.border_color(rgb(ACCENT)))
-                .cursor_pointer()
+            this.cursor_pointer()
                 .hover(|style| style.bg(rgb(BUTTON_HOVER)))
                 .on_click(on_click)
         })
@@ -1838,13 +1840,10 @@ fn checkbox(
         })
         .text_sm()
         .text_color(rgb(if enabled { TEXT } else { DISABLED_TEXT }))
-        .when(enabled, |this| {
-            this.focusable()
-                .tab_stop(true)
-                .focus_visible(|style| style.text_color(rgb(ACCENT)))
-                .cursor_pointer()
-                .on_click(on_click)
-        })
+        .focusable()
+        .tab_stop(enabled)
+        .focus_visible(|style| style.text_color(rgb(ACCENT)))
+        .when(enabled, |this| this.cursor_pointer().on_click(on_click))
         .child(
             div()
                 .flex()
