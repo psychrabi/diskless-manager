@@ -1486,7 +1486,8 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
                 .by_index(index)
                 .expect("zip entry")
                 .name()
-                .to_owned()
+                .expect("entry name")
+                .into_owned()
         })
         .collect::<Vec<_>>();
     assert!(

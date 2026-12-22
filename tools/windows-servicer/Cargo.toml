@@ -29,7 +29,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "system-proxy"] }
 tempfile = "3"
-zip = "2.2"
+zip = { version = "9.0.5", default-features = false, features = ["deflate", "deflate64"] }
 # Image preparation hashes request payloads, and that module is compiled into
 # every helper build. Keeping the crate portable lets the shared arming code be
 # linted and tested on a non-Windows host.

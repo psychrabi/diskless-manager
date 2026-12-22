@@ -322,7 +322,10 @@ fn extract_driver_archive(source: &Path, destination: &Path) -> Result<()> {
         let Some(enclosed) = entry.enclosed_name().map(|path| path.to_path_buf()) else {
             bail!(
                 "unsafe path in driver archive: {}",
-                entry.name().replace('\\', "/")
+                entry
+                    .name()
+                    .context("driver archive has an unreadable entry name")?
+                    .replace('\\', "/")
             );
         };
         if entry.is_symlink() {
