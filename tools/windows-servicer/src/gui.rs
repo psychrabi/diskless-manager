@@ -35,25 +35,31 @@ const ACCENT: u32 = 0x4f8cff;
 const OK: u32 = 0x6fbf73;
 const WARN: u32 = 0xe0b050;
 
+/// The window's shortcuts. `KeyBinding::new` panics on a name it cannot parse;
+/// that includes `secondary-`, which only `KeyBinding::load` resolves.
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("backspace", Backspace, None),
+        KeyBinding::new("delete", Delete, None),
+        KeyBinding::new("left", Left, None),
+        KeyBinding::new("right", Right, None),
+        KeyBinding::new("shift-left", SelectLeft, None),
+        KeyBinding::new("shift-right", SelectRight, None),
+        KeyBinding::new("tab", FocusNext, None),
+        KeyBinding::new("shift-tab", FocusPrevious, None),
+        KeyBinding::new("home", Home, None),
+        KeyBinding::new("end", End, None),
+        KeyBinding::new("ctrl-a", SelectAll, None),
+        KeyBinding::new("ctrl-v", Paste, None),
+        KeyBinding::new("ctrl-c", Copy, None),
+        KeyBinding::new("ctrl-x", Cut, None),
+        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
+    ]
+}
+
 pub fn run() -> anyhow::Result<()> {
     application().run(|cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("backspace", Backspace, None),
-            KeyBinding::new("delete", Delete, None),
-            KeyBinding::new("left", Left, None),
-            KeyBinding::new("right", Right, None),
-            KeyBinding::new("shift-left", SelectLeft, None),
-            KeyBinding::new("shift-right", SelectRight, None),
-            KeyBinding::new("tab", FocusNext, None),
-            KeyBinding::new("shift-tab", FocusPrevious, None),
-            KeyBinding::new("home", Home, None),
-            KeyBinding::new("end", End, None),
-            KeyBinding::new("secondary-a", SelectAll, None),
-            KeyBinding::new("secondary-v", Paste, None),
-            KeyBinding::new("secondary-c", Copy, None),
-            KeyBinding::new("secondary-x", Cut, None),
-            KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
-        ]);
+        cx.bind_keys(key_bindings());
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -1863,5 +1869,14 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
             }
             OperationOutcome::info(message)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// An invalid shortcut once closed the window before it could open.
+    #[test]
+    fn every_shortcut_is_valid() {
+        assert!(!super::key_bindings().is_empty());
     }
 }
