@@ -44,12 +44,14 @@ pub fn run() -> anyhow::Result<()> {
             KeyBinding::new("right", Right, None),
             KeyBinding::new("shift-left", SelectLeft, None),
             KeyBinding::new("shift-right", SelectRight, None),
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrevious, None),
             KeyBinding::new("home", Home, None),
             KeyBinding::new("end", End, None),
-            KeyBinding::new("cmd-a", SelectAll, None),
-            KeyBinding::new("cmd-v", Paste, None),
-            KeyBinding::new("cmd-c", Copy, None),
-            KeyBinding::new("cmd-x", Cut, None),
+            KeyBinding::new("secondary-a", SelectAll, None),
+            KeyBinding::new("secondary-v", Paste, None),
+            KeyBinding::new("secondary-c", Copy, None),
+            KeyBinding::new("secondary-x", Cut, None),
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
         ]);
         cx.on_window_closed(|cx, _window_id| {
@@ -71,6 +73,9 @@ pub fn run() -> anyhow::Result<()> {
             |window, cx| {
                 let view = cx.new(WorkerApp::loaded);
                 view.update(cx, |app, cx| app.start_polling(cx));
+                // Tab actions dispatch from the focused element, so start with one.
+                let first_field = view.read(cx).server_url.focus_handle(cx);
+                window.focus(&first_field, cx);
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
                     weak.read_with(cx, |app, _| !app.busy).unwrap_or(true)
@@ -87,6 +92,8 @@ pub fn run() -> anyhow::Result<()> {
 actions!(
     text_input,
     [
+        FocusNext,
+        FocusPrevious,
         Backspace,
         Delete,
         Left,
@@ -1290,6 +1297,7 @@ impl WorkerApp {
             .when(!busy, |this| {
                 this.focusable()
                     .tab_stop(true)
+                    .focus_visible(|style| style.border_color(rgb(ACCENT)))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.boot_nic_open = !this.boot_nic_open;
@@ -1547,6 +1555,8 @@ impl Render for WorkerApp {
             .flex()
             .flex_col()
             .size_full()
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .bg(rgb(WINDOW_BG))
             .text_color(rgb(TEXT))
             .child(
@@ -1648,6 +1658,7 @@ fn action_button(
         .when(enabled, |this| {
             this.focusable()
                 .tab_stop(true)
+                .focus_visible(|style| style.border_color(rgb(ACCENT)))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BUTTON_HOVER)))
                 .on_click(on_click)
@@ -1680,6 +1691,7 @@ fn checkbox(
         .when(enabled, |this| {
             this.focusable()
                 .tab_stop(true)
+                .focus_visible(|style| style.text_color(rgb(ACCENT)))
                 .cursor_pointer()
                 .on_click(on_click)
         })
