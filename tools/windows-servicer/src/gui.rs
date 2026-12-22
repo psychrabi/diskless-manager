@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use gpui::{
     actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds,
     ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
@@ -34,6 +35,60 @@ const SEPARATOR: u32 = 0x333333;
 const ACCENT: u32 = 0x4f8cff;
 const OK: u32 = 0x6fbf73;
 const WARN: u32 = 0xe0b050;
+const SIDEBAR_BG: u32 = 0x161616;
+const SELECTED_BG: u32 = 0x2f3a4a;
+
+const WINDOW_WIDTH: f32 = 940.;
+const WINDOW_HEIGHT: f32 = 680.;
+
+/// The pages of the sidebar, in order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    Settings,
+    Drivers,
+    Boot,
+    Service,
+    About,
+}
+
+impl Page {
+    const ALL: [Self; 5] = [
+        Self::Settings,
+        Self::Drivers,
+        Self::Boot,
+        Self::Service,
+        Self::About,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Settings => "Settings",
+            Self::Drivers => "Drivers and reports",
+            Self::Boot => "Diskless boot",
+            Self::Service => "Service",
+            Self::About => "About",
+        }
+    }
+}
+
+/// The preferred size, reduced to fit `visible`: the screen without the
+/// taskbar. The size excludes the window frame, so `FRAME` leaves room for the
+/// title bar above it. The page scrolls when it is shortened.
+fn fitted_bounds(visible: Bounds<Pixels>) -> Bounds<Pixels> {
+    const FRAME: f32 = 64.;
+    let fitted = size(
+        px(WINDOW_WIDTH).min(visible.size.width - px(FRAME)),
+        px(WINDOW_HEIGHT).min(visible.size.height - px(FRAME)),
+    );
+    Bounds::centered_at(visible.center(), fitted)
+}
+
+fn window_bounds(cx: &App) -> WindowBounds {
+    match cx.primary_display() {
+        Some(display) => WindowBounds::Windowed(fitted_bounds(display.visible_bounds())),
+        None => WindowBounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx),
+    }
+}
 
 /// The window's shortcuts. `KeyBinding::new` panics on a name it cannot parse;
 /// that includes `secondary-`, which only `KeyBinding::load` resolves.
@@ -68,7 +123,7 @@ pub fn run() -> anyhow::Result<()> {
         .detach();
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(860.), px(800.)), cx)),
+                window_bounds: Some(window_bounds(cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Diskless Manager Windows Client".into()),
                     ..Default::default()
@@ -831,6 +886,7 @@ enum Operation {
     RestartElevated,
     Capabilities,
     ServiceRefresh,
+    ServiceInstall,
     ServiceStart,
     ServiceStop,
     ServiceRestart,
@@ -872,6 +928,7 @@ impl OperationOutcome {
 }
 
 struct WorkerApp {
+    page: Page,
     service_status: Option<crate::service_config::AgentServiceStatus>,
     adapters: Vec<BootAdapter>,
     selected_adapter: String,
@@ -920,6 +977,7 @@ impl WorkerApp {
             String::new()
         };
         Self {
+            page: Page::Settings,
             service_status: None,
             adapters: Vec::new(),
             selected_adapter: String::new(),
@@ -1101,17 +1159,115 @@ impl WorkerApp {
         cx.notify();
     }
 
-    fn render_header(&self) -> impl IntoElement {
+    fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.boot_nic_open = false;
+            self.page_scroll.set_offset(point(px(0.), px(0.)));
+            // The Install button depends on whether the service exists.
+            if page == Page::Service && self.service_status.is_none() {
+                self.start(Operation::ServiceRefresh, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Page list, with the states that matter on every page below it.
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.page;
+        let pages = Page::ALL.into_iter().enumerate().map(|(index, page)| {
+            let selected = page == current;
+            div()
+                .id(ElementId::named_usize("page", index))
+                .flex()
+                .items_center()
+                .h(px(32.))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(if selected { SELECTED_BG } else { SIDEBAR_BG }))
+                .text_sm()
+                .text_color(rgb(if selected { TEXT } else { MUTED }))
+                .role(Role::Tab)
+                .aria_label(page.title())
+                .aria_selected(selected)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.border_color(rgb(ACCENT)))
+                .cursor_pointer()
+                .when(selected, |this| this.bg(rgb(SELECTED_BG)))
+                .when(!selected, |this| {
+                    this.hover(|style| style.bg(rgb(BUTTON_BG)))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.show_page(page, cx)))
+                .child(page.title())
+        });
+        let pages = div()
+            .id("pages")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .gap_1()
+            .role(Role::TabList)
+            .aria_label("Pages")
+            .children(pages);
+
         div()
             .flex()
             .flex_col()
-            .gap_1()
+            .flex_shrink_0()
+            .w(px(190.))
+            .h_full()
+            .p_3()
+            .gap_3()
+            .bg(rgb(SIDEBAR_BG))
             .child(
                 div()
-                    .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Diskless Manager Windows Client"),
+                    .child("Diskless Manager"),
             )
+            .child(pages)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(if self.elevated { OK } else { WARN }))
+                    .child(if self.elevated {
+                        "Running elevated."
+                    } else {
+                        "Not running elevated; driver installation needs elevation."
+                    }),
+            )
+            .when(!self.elevated, |this| {
+                this.child(action_button(
+                    "restart-elevated",
+                    "Restart elevated",
+                    !self.busy,
+                    cx.listener(|this, _, _, cx| this.start(Operation::RestartElevated, cx)),
+                ))
+            })
+            .when(self.reboot_required, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(WARN))
+                        .child("Windows must restart to finish the changes."),
+                )
+                .child(action_button(
+                    "restart-now",
+                    "Restart now",
+                    !self.busy,
+                    cx.listener(|this, _, _, cx| this.start(Operation::Restart, cx)),
+                ))
+            })
+    }
+
+    fn render_about(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(div().text_sm().child(
                 "Install signed NIC drivers, then prepare this Windows installation for diskless iSCSI boot.",
             ))
@@ -1124,17 +1280,15 @@ impl WorkerApp {
                 Some(checksum) => format!("SHA-256: {checksum}"),
                 None => "SHA-256: unavailable".to_string(),
             }))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(if self.elevated { OK } else { WARN }))
-                    .child(if self.elevated {
-                        "Running elevated."
-                    } else {
-                        "Not running elevated; driver installation needs elevation."
-                    }),
-            )
-            .child(separator())
+            .child(div().flex().child(action_button(
+                "capabilities",
+                "Capabilities",
+                !self.busy,
+                cx.listener(|this, _, _, cx| this.start(Operation::Capabilities, cx)),
+            )))
+            .child(small_text(
+                "The command-line protocol remains available for server-side SSH servicing. Run this executable with no arguments to open this window.",
+            ))
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1153,10 +1307,6 @@ impl WorkerApp {
             .child(setting_row(
                 "Report config",
                 field("report-config", &self.config_path),
-            ))
-            .child(setting_row(
-                "Driver directory",
-                field("driver-directory", &self.driver_root),
             ))
             .child(setting_row(
                 "Export driver packages",
@@ -1206,18 +1356,6 @@ impl WorkerApp {
                         "Test server connection",
                         !self.busy,
                         cx.listener(|this, _, _, cx| this.start(Operation::TestConnection, cx)),
-                    ))
-                    .child(action_button(
-                        "restart-elevated",
-                        "Restart elevated",
-                        !self.busy && !self.elevated,
-                        cx.listener(|this, _, _, cx| this.start(Operation::RestartElevated, cx)),
-                    ))
-                    .child(action_button(
-                        "capabilities",
-                        "Capabilities",
-                        true,
-                        cx.listener(|this, _, _, cx| this.start(Operation::Capabilities, cx)),
                     )),
             )
     }
@@ -1225,13 +1363,14 @@ impl WorkerApp {
     fn render_client_operations(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy;
         let elevated = self.elevated;
-        let reboot_required = self.reboot_required;
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(separator())
-            .child(section_heading("Client operations"))
+            .child(setting_row(
+                "Driver directory",
+                field("driver-directory", &self.driver_root),
+            ))
             .child(
                 div()
                     .flex()
@@ -1260,12 +1399,6 @@ impl WorkerApp {
                         "Export all driver packages",
                         !busy && elevated,
                         cx.listener(|this, _, _, cx| this.start(Operation::ExportAllDrivers, cx)),
-                    ))
-                    .child(action_button(
-                        "restart-now",
-                        "Restart now",
-                        !busy && reboot_required,
-                        cx.listener(|this, _, _, cx| this.start(Operation::Restart, cx)),
                     )),
             )
     }
@@ -1344,7 +1477,7 @@ impl WorkerApp {
                         .px_2()
                         .py_1()
                         .text_sm()
-                        .when(is_selected, |this| this.bg(rgb(0x2f3a4a)))
+                        .when(is_selected, |this| this.bg(rgb(SELECTED_BG)))
                         .when(!busy, |this| {
                             this.cursor_pointer()
                                 .hover(|style| style.bg(rgb(BUTTON_HOVER)))
@@ -1363,8 +1496,6 @@ impl WorkerApp {
             .flex()
             .flex_col()
             .gap_2()
-            .child(separator())
-            .child(section_heading("Prepare for diskless boot"))
             .child(div().text_sm().child(
                 "Use a reference Windows 10/11 installation with the intended Ethernet NIC installed. This action changes this PC's boot settings.",
             ))
@@ -1439,6 +1570,10 @@ impl WorkerApp {
 
     fn render_service(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy;
+        let installed = self
+            .service_status
+            .as_ref()
+            .is_some_and(|status| status.installed);
         let service_state = self
             .service_status
             .as_ref()
@@ -1473,10 +1608,8 @@ impl WorkerApp {
             .flex()
             .flex_col()
             .gap_2()
-            .child(separator())
-            .child(section_heading("Persistent agent service"))
             .child(div().text_sm().child(
-                "Install and uninstall the agent from an elevated command line: diskless-windows-servicer.exe service install/uninstall.",
+                "The agent reports this client to the server when Windows starts and every six hours. Installing it needs administrator rights. To remove it, run diskless-windows-servicer.exe service uninstall from an elevated command line.",
             ))
             .child(details)
             .child(
@@ -1489,6 +1622,12 @@ impl WorkerApp {
                         "Refresh service status",
                         !busy,
                         cx.listener(|this, _, _, cx| this.start(Operation::ServiceRefresh, cx)),
+                    ))
+                    .child(action_button(
+                        "install-service",
+                        "Install service",
+                        !busy && self.elevated && !installed,
+                        cx.listener(|this, _, _, cx| this.start(Operation::ServiceInstall, cx)),
                     ))
                     .child(action_button(
                         "start-service",
@@ -1521,7 +1660,7 @@ impl WorkerApp {
             .child(
                 div()
                     .id("status-log")
-                    .max_h(px(210.))
+                    .max_h(px(150.))
                     .overflow_y_scroll()
                     .track_scroll(&self.status_scroll)
                     .p_2()
@@ -1550,42 +1689,47 @@ impl WorkerApp {
 
 impl Render for WorkerApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = self.render_header();
-        let settings = self.render_settings(cx);
-        let client_operations = self.render_client_operations(cx);
-        let boot_preparation = self.render_boot_preparation(cx);
-        let service = self.render_service(cx);
+        let sidebar = self.render_sidebar(cx);
+        let page = match self.page {
+            Page::Settings => self.render_settings(cx).into_any_element(),
+            Page::Drivers => self.render_client_operations(cx).into_any_element(),
+            Page::Boot => self.render_boot_preparation(cx).into_any_element(),
+            Page::Service => self.render_service(cx).into_any_element(),
+            Page::About => self.render_about(cx).into_any_element(),
+        };
+        // Outside the scrolled page: every operation reports here.
         let status = self.render_status();
 
         div()
             .flex()
-            .flex_col()
             .size_full()
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .bg(rgb(WINDOW_BG))
             .text_color(rgb(TEXT))
+            .child(sidebar)
             .child(
                 div()
-                    .id("client-page")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.page_scroll)
-                    .p_3()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(header)
-                    .child(settings)
-                    .child(client_operations)
-                    .child(boot_preparation)
-                    .child(service)
-                    .child(status)
-                    .child(separator())
-                    .child(small_text(
-                        "The command-line protocol remains available for server-side SSH servicing. Run this executable with no arguments to open this window.",
-                    )),
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .child(
+                        div()
+                            .id("client-page")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.page_scroll)
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(section_heading(self.page.title()))
+                            .child(page),
+                    )
+                    .child(div().flex_shrink_0().px_4().pb_3().child(status)),
             )
     }
 }
@@ -1719,6 +1863,30 @@ fn checkbox(
         .when(!visible_label.is_empty(), |this| this.child(visible_label))
 }
 
+/// Register the agent service through the console program beside this window.
+/// It hosts the service, so this executable must not register itself.
+fn install_service(report_config: &Path) -> anyhow::Result<String> {
+    let program = std::env::current_exe()
+        .context("failed to resolve this executable")?
+        .with_file_name("diskless-windows-servicer.exe");
+    anyhow::ensure!(
+        program.is_file(),
+        "{} is missing; keep it beside this program to install the service",
+        program.display()
+    );
+    let program = program
+        .to_str()
+        .context("the program path is not valid Unicode")?;
+    let report_config = report_config
+        .to_str()
+        .context("the report config path is not valid Unicode")?;
+    crate::windows_client_report::run_bounded(
+        program,
+        &["service", "install", "--report-config", report_config],
+    )?;
+    Ok("Installed the DisklessManagerAgent service. It starts with Windows; use Start service to start it now.".to_string())
+}
+
 fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -> OperationOutcome {
     let result: anyhow::Result<OperationOutcome> = match operation {
         Operation::ListBootNics => crate::windows_local_boot::list_adapters().map(|adapters| OperationOutcome {
@@ -1801,6 +1969,17 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
                 service_status: Some(status),
             })
         }
+        Operation::ServiceInstall => (|| {
+            let message = install_service(config_path)?;
+            let path = std::path::Path::new(crate::service_config::DEFAULT_SERVICE_CONFIG);
+            let status = crate::windows_agent_service::status(path)?;
+            Ok(OperationOutcome {
+                message,
+                reboot_required: false,
+                adapters: None,
+                service_status: Some(status),
+            })
+        })(),
         Operation::ServiceStart => (|| {
             crate::windows_agent_service::start()?;
             let path = std::path::Path::new(crate::service_config::DEFAULT_SERVICE_CONFIG);
@@ -1863,6 +2042,7 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
                 | Operation::ListBootNics
                 | Operation::PrepareBoot(_)
                 | Operation::ServiceRefresh
+                | Operation::ServiceInstall
                 | Operation::ServiceStart
                 | Operation::ServiceStop
                 | Operation::ServiceRestart => {}
@@ -1874,6 +2054,21 @@ fn run_operation(operation: Operation, config_path: &Path, driver_root: &Path) -
 
 #[cfg(test)]
 mod tests {
+    use super::{fitted_bounds, point, px, size, Bounds, WINDOW_HEIGHT, WINDOW_WIDTH};
+
+    #[test]
+    fn the_window_and_its_title_bar_fit_a_small_screen() {
+        let screen =
+            |width, height| Bounds::new(point(px(0.), px(0.)), size(px(width), px(height)));
+        let small = fitted_bounds(screen(1024., 560.));
+        assert_eq!(small.size, size(px(WINDOW_WIDTH), px(496.)));
+        assert_eq!(small.origin.y, px(32.));
+        assert_eq!(
+            fitted_bounds(screen(1920., 1032.)).size,
+            size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT))
+        );
+    }
+
     /// An invalid shortcut once closed the window before it could open.
     #[test]
     fn every_shortcut_is_valid() {

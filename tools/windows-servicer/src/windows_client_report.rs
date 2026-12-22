@@ -287,7 +287,14 @@ fn run_with_timeout_accepting(
     timeout: Duration,
     accepted_exit_codes: &[i32],
 ) -> Result<(String, i32)> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    // The graphical tool has no console, so Windows would open one for a child.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut command,
+        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+    );
+    let mut child = command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
