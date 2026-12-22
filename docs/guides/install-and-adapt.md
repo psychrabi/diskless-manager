@@ -6,10 +6,11 @@ The administrator-only **Image factory** page builds a new image without writing
 
 1. Add and validate installer media in **Installer Media**.
 2. In **Image factory**, select an enabled, powered-off client and validated media.
-3. Choose Windows, Ubuntu, or RHEL, then set the final image name and size. Linux recipes also need an administrator username and SHA-512 password hash.
-4. Confirm. The server checks the media, client ownership, firmware, size, and storage state before creating the draft and its isolated installer target.
-5. PXE boot the client. The installer writes only to the new draft. Windows WinPE boots without the firmware iSCSI disk, then the scoped installer script sets the client's initiator name and logs in to the session target itself, so startup does not wait for a slow firmware SAN boot; it identifies the boot NIC from the firmware iBFT table when present, otherwise from the server-bound client MAC or the assigned iSCSI session, verifies that MAC against the client binding, reports the adapter hardware IDs, receives a bounded driver bundle selected from the imported network-driver catalog, and runs the shared offline adaptation. Linux finalize writes client-agnostic iBFT boot configuration and installs the verification reporter. The installer acknowledges the server when adaptation finishes.
-6. The server waits for the installer target to disconnect, saves a snapshot, and boots a disposable verification candidate. A successful normal OS report publishes the draft. A failed or timed-out attempt can be retried; it cannot be overridden.
+3. Choose Windows, Ubuntu, RHEL, Fedora, or Debian, then set the final image name and size. Linux recipes also need an administrator username and SHA-512 password hash.
+4. Optionally fill the Linux **Installer profile**: hostname, timezone, locale, keyboard layout, one SSH public key, extra packages, and up to 16 single-line post-install commands. Empty fields keep the defaults. The disk gate and finalize steps are always kept.
+5. Confirm. The server checks the media, client ownership, firmware, size, and storage state before creating the draft and its isolated installer target.
+6. PXE boot the client. The installer writes only to the new draft. Windows WinPE boots without the firmware iSCSI disk, then the scoped installer script sets the client's initiator name and logs in to the session target itself, so startup does not wait for a slow firmware SAN boot; it identifies the boot NIC from the firmware iBFT table when present, otherwise from the server-bound client MAC or the assigned iSCSI session, verifies that MAC against the client binding, reports the adapter hardware IDs, receives a bounded driver bundle selected from the imported network-driver catalog, and runs the shared offline adaptation. Linux finalize writes client-agnostic iBFT boot configuration and installs the verification reporter. The installer acknowledges the server when adaptation finishes.
+7. The server waits for the installer target to disconnect, saves a snapshot, and boots a disposable verification candidate. A successful normal OS report publishes the draft. A failed or timed-out attempt can be retried; it cannot be overridden.
 
 Publishing leaves the client's existing assignment in place by default. If **Assign to this client after verification** was selected, the server waits for the client to power off, cleans up the verification resources, then assigns the published image through the normal storage reconciliation path and records the result in the session. If assignment fails, the image stays published and the failure is shown for administrator action; it is not rolled back.
 
@@ -36,6 +37,12 @@ Committing a Windows servicing clone and publishing it are separate steps. After
 - A locked version refuses deletion with `409`; an unknown version returns `404`. Deleting a version never deletes its image asset or snapshots.
 - Listing returns the newest version per base name; `?all=true` returns every version.
 
+## Preview a Linux answer file
+
+`POST /api/clients/{id}/installation-preview` accepts the same body as starting a factory session and returns the rendered `user-data` and `meta-data` (Ubuntu), `ks.cfg` (RHEL or Fedora), or `preseed.cfg` (Debian). It creates no session, writes no storage, and needs no powered-off client. The Image factory page exposes the profile fields and the same preview, so an administrator can inspect the exact answer file before confirming an erase.
+
+Post-install commands run as root in the installed system: through `curtin in-target` for Ubuntu, a target `%post` for RHEL and Fedora, and `in-target` for Debian. They are administrator-supplied shell, not a sandbox.
+
 ## Manual ISO boot
 
 Choose **Interactive ISO boot** to access an installer or recovery tool. The server attaches a new scratch disk at LUN 0 and the selected ISO read-only at LUN 1. Manual sessions never publish an image. Close the session after powering off the client; the scratch disk is discarded.
@@ -48,6 +55,7 @@ After a server restart, interrupted preparation/installer sessions require admin
 
 ## Limits
 
-- Unattended recipes require UEFI amd64 and the documented supported Windows, Ubuntu, or RHEL media.
+- Unattended recipes require UEFI amd64 and the documented supported Windows, Ubuntu, RHEL, Fedora, or Debian media.
+- Debian installs from the public `deb.debian.org` mirror by default and needs an installer environment that provides `open-iscsi`; the preseed attempts `anna-install open-iscsi-udeb` and powers off rather than partitioning if the disk gate fails. Validate it with your Debian media before production use. Fedora uses the same dracut/iBFT finalize path as RHEL.
 - Windows adaptation injects only boot NIC drivers that exist in the imported catalog. When nothing matches, adaptation continues with in-box drivers and verification is the gate.
 - Live WinPE, ZFS, LIO, and firmware behavior requires an explicitly opted-in hardware test; automated checks use fakes.

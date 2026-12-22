@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Input, PageHeader } from "@/components/ui";
+import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
@@ -7,7 +8,7 @@ import { useConfirm } from "@/contexts/confirmDialog";
 import { useAppStore } from "@/store/useAppStore";
 import { useToastStore } from "@/store/useToastStore";
 import {
-  listInstallations, startInstallation, clearInstallations, cancelInstallation, closeInstallationRecovery, retryInstallation,
+  listInstallations, startInstallation, previewInstallation, clearInstallations, cancelInstallation, closeInstallationRecovery, retryInstallation,
   getHardwareIdentity, captureHardwareIdentity, applyHardwareIdentity,
   removeHardwareIdentity, requestHardwareInventory,
 } from "@/api/modules/clientProvisioning";
@@ -21,6 +22,8 @@ const recipes = [
   ["interactive", "Interactive ISO boot"], ["windows", "Windows installation"],
   ["windows_adapt", "Adapt existing Windows image"],
   ["ubuntu", "Ubuntu unattended installation"], ["rhel", "RHEL / compatible unattended installation"],
+  ["fedora", "Fedora unattended installation"],
+  ["debian", "Debian unattended installation"],
 ];
 const factoryPhases = ["Prepare", "Install", "Adapt", "Save", "Verify", "Publish"];
 const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2, saving: 3, verifying: 4, published: 5 };
@@ -28,6 +31,7 @@ const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2
 // flight. Terminal states stop the poll instead of refreshing forever.
 const activeInstallStates = new Set(["preparing", "waiting", "installing", "adapting", "saving", "verifying", "manual"]);
 const activeIdentityStates = new Set(["preparing", "applying", "deleting"]);
+const emptyProfile = { hostname: "", timezone: "", locale: "", keyboard: "", sshKey: "", packages: "", postCommands: "" };
 
 export default function ClientProvisioning() {
   const clients = useAppStore((state) => state.clients);
@@ -38,6 +42,8 @@ export default function ClientProvisioning() {
   const [recipe, setRecipe] = useState("interactive");
   const [username, setUsername] = useState("");
   const [passwordHash, setPasswordHash] = useState("");
+  const [profile, setProfile] = useState(emptyProfile);
+  const [preview, setPreview] = useState(null);
   const [images, setImages] = useState([]);
   const [sourceImageId, setSourceImageId] = useState("");
   const [sourceSnapshot, setSourceSnapshot] = useState("");
@@ -55,7 +61,35 @@ export default function ClientProvisioning() {
   const client = clients.find((item) => item.id === clientId);
   const adapting = recipe === "windows_adapt";
   const sourceImage = images.find((image) => image.id === sourceImageId);
-  const linux = ["ubuntu", "rhel"].includes(recipe);
+  const linux = ["ubuntu", "rhel", "fedora", "debian"].includes(recipe);
+  const updateProfile = (field, value) => setProfile((current) => ({ ...current, [field]: value }));
+  const profilePayload = () => {
+    const value = {};
+    if (profile.hostname.trim()) value.hostname = profile.hostname.trim();
+    if (profile.timezone.trim()) value.timezone = profile.timezone.trim();
+    if (profile.locale.trim()) value.locale = profile.locale.trim();
+    if (profile.keyboard.trim()) value.keyboard = profile.keyboard.trim();
+    if (profile.sshKey.trim()) value.ssh_authorized_key = profile.sshKey.trim();
+    const packages = profile.packages.split(",").map((item) => item.trim()).filter(Boolean);
+    if (packages.length) value.packages = packages;
+    const commands = profile.postCommands.split("\n").map((item) => item.trim()).filter(Boolean);
+    if (commands.length) value.post_install_commands = commands;
+    return Object.keys(value).length ? value : undefined;
+  };
+  const buildRequest = () => {
+    const installerProfile = linux ? profilePayload() : undefined;
+    return {
+      recipe: adapting ? "windows" : recipe,
+      media_id: mediaId,
+      ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}),
+      ...(recipe !== "interactive" ? { image_name: imageName } : {}),
+      ...(!adapting && sizeGb ? { size_gb: Number(sizeGb) } : {}),
+      assign_on_ready: recipe !== "interactive" && assignOnReady,
+      confirm_erase: true,
+      ...(linux ? { username, password_hash: passwordHash, ...(installerProfile ? { profile: installerProfile } : {}) } : {}),
+    };
+  };
+  const canPreview = !busy && !loading && clientId && imageName && username && passwordHash;
 
   useEffect(() => {
     void fetchClients();
@@ -101,16 +135,22 @@ export default function ClientProvisioning() {
   };
   const chooseClient = (id) => {
     selectedClient.current = id;
-    setClientId(id); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setImageName(""); setAssignOnReady(false); setLoading(!!id);
+    setClientId(id); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setAssignOnReady(false); setLoading(!!id);
   };
   const start = () => run(async () => {
-    await startInstallation(clientId, { recipe: adapting ? "windows" : recipe, media_id: mediaId, ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}), ...(recipe !== "interactive" ? { image_name: imageName } : {}), ...(!adapting && sizeGb ? { size_gb: Number(sizeGb) } : {}), assign_on_ready: recipe !== "interactive" && assignOnReady, confirm_erase: true, ...(linux ? { username, password_hash: passwordHash } : {}) });
+    await startInstallation(clientId, buildRequest());
     setPasswordHash("");
   }, "Installation prepared. Boot the selected client to continue.", {
     title: "Prepare client installation", destructive: true,
     description: adapting ? `${client?.name} will adapt only a private clone of the selected Windows source snapshot. The source image and current assignment remain untouched. The new image is published only after verification, and assigned only if you explicitly opt in.` : `${client?.name} will install to a new private draft image. Its current assignment and storage remain untouched. The draft is published only after a successful normal boot verification.`,
   });
 
+  const loadPreview = async () => {
+    setBusy(true);
+    try { setPreview(await previewInstallation(clientId, buildRequest())); }
+    catch (err) { toastError("Installer preview", err.message || "Could not render the installer files."); }
+    finally { setBusy(false); }
+  };
   const canStart = !busy && !loading && mediaId && (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : recipe === "interactive" || client?.master && client.master !== "pending" ? true : sizeGb) && (!linux || (username && passwordHash));
 
   return (
@@ -275,6 +315,57 @@ export default function ClientProvisioning() {
                     <Input id="factory-password-hash" type="password" value={passwordHash} onChange={(event) => setPasswordHash(event.target.value)} autoComplete="new-password" placeholder="$6$…" className="h-10" />
                   </div>
                 </div>
+              )}
+
+              {linux && (
+                <details className="rounded-xl border border-border/70 bg-muted/10 p-3">
+                  <summary className="cursor-pointer text-[12px] font-medium text-foreground">Installer profile (optional)</summary>
+                  <p className="mt-1 text-xs leading-4 text-muted-foreground">Validated fields for the Ubuntu autoinstall or RHEL kickstart answer file. Empty fields keep the defaults; the disk gate and finalize steps are always kept.</p>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <div className="grid gap-1.5">
+                      <label htmlFor="factory-profile-hostname" className="text-xs font-medium text-muted-foreground">Hostname</label>
+                      <Input id="factory-profile-hostname" value={profile.hostname} onChange={(event) => updateProfile("hostname", event.target.value)} placeholder="diskless-client" className="h-10" disabled={busy} />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <label htmlFor="factory-profile-timezone" className="text-xs font-medium text-muted-foreground">Timezone</label>
+                      <Input id="factory-profile-timezone" value={profile.timezone} onChange={(event) => updateProfile("timezone", event.target.value)} placeholder="UTC" className="h-10" disabled={busy} />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <label htmlFor="factory-profile-locale" className="text-xs font-medium text-muted-foreground">Locale</label>
+                      <Input id="factory-profile-locale" value={profile.locale} onChange={(event) => updateProfile("locale", event.target.value)} placeholder="en_US.UTF-8" className="h-10" disabled={busy} />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <label htmlFor="factory-profile-keyboard" className="text-xs font-medium text-muted-foreground">Keyboard layout</label>
+                      <Input id="factory-profile-keyboard" value={profile.keyboard} onChange={(event) => updateProfile("keyboard", event.target.value)} placeholder="us" className="h-10" disabled={busy} />
+                    </div>
+                    <div className="grid gap-1.5 sm:col-span-2">
+                      <label htmlFor="factory-profile-ssh" className="text-xs font-medium text-muted-foreground">SSH public key</label>
+                      <Input id="factory-profile-ssh" value={profile.sshKey} onChange={(event) => updateProfile("sshKey", event.target.value)} placeholder="ssh-ed25519 AAAA… operator@example" className="h-10" disabled={busy} />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <label htmlFor="factory-profile-packages" className="text-xs font-medium text-muted-foreground">Extra packages</label>
+                      <Input id="factory-profile-packages" value={profile.packages} onChange={(event) => updateProfile("packages", event.target.value)} placeholder="htop, git" className="h-10" disabled={busy} />
+                    </div>
+                    <div className="grid gap-1.5 sm:col-span-2">
+                      <label htmlFor="factory-profile-commands" className="text-xs font-medium text-muted-foreground">Post-install commands (one per line)</label>
+                      <Textarea id="factory-profile-commands" rows={3} value={profile.postCommands} onChange={(event) => updateProfile("postCommands", event.target.value)} placeholder="systemctl enable --now sshd" disabled={busy} />
+                    </div>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <Button variant="outline" size="sm" onClick={loadPreview} disabled={!canPreview}>Preview generated files</Button>
+                    {preview && <Button variant="ghost" size="sm" onClick={() => setPreview(null)}>Clear preview</Button>}
+                  </div>
+                  {preview && (
+                    <div className="mt-3 grid gap-2">
+                      {Object.entries(preview.files || {}).map(([name, content]) => (
+                        <details key={name} open={name === "user-data" || name === "ks.cfg"}>
+                          <summary className="cursor-pointer text-xs font-medium text-muted-foreground">{name}</summary>
+                          <pre className="mt-1 max-h-72 overflow-auto rounded-lg bg-muted/40 p-3 text-[11px] leading-5">{content}</pre>
+                        </details>
+                      ))}
+                    </div>
+                  )}
+                </details>
               )}
 
               {recipe !== "interactive" && (

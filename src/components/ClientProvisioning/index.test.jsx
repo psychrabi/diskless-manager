@@ -7,6 +7,7 @@ const { api, store, toast, confirm } = vi.hoisted(() => ({
   api: {
     list: vi.fn(),
     start: vi.fn(),
+    preview: vi.fn(),
     cancel: vi.fn(),
     retry: vi.fn(),
     closeRecovery: vi.fn(),
@@ -24,6 +25,7 @@ const { api, store, toast, confirm } = vi.hoisted(() => ({
 vi.mock("@/api/modules/clientProvisioning", () => ({
   listInstallations: api.list,
   startInstallation: api.start,
+  previewInstallation: api.preview,
   cancelInstallation: api.cancel,
   retryInstallation: api.retry,
   closeInstallationRecovery: api.closeRecovery,
@@ -99,6 +101,7 @@ beforeEach(() => {
   api.list.mockResolvedValue([]);
   api.identity.mockResolvedValue({ profile: null, cache: null });
     api.start.mockResolvedValue({ id: "session-ready", state: "waiting", progress: 0 });
+  api.preview.mockResolvedValue({ files: { "user-data": "hostname: preview-pc\n", "meta-data": "instance-id: preview\n" } });
   api.cancel.mockResolvedValue({ status: "cancelled" });
   api.closeRecovery.mockResolvedValue({ status: "completed" });
 });
@@ -192,6 +195,38 @@ describe("Client provisioning page", () => {
         "Client provisioning",
         "Installation prepared. Boot the selected client to continue.",
       ),
+    );
+  });
+
+  it("previews and sends a bounded Linux installer profile", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await selectClient(user);
+    await user.selectOptions(screen.getByLabelText("Installer media"), "media-1");
+    await user.selectOptions(screen.getByLabelText("Installation method"), "ubuntu");
+    await user.type(screen.getByLabelText("Published image name"), "ubuntu-profile");
+    await user.type(screen.getByLabelText("Linux username"), "operator");
+    const passwordInput = screen.getByLabelText("SHA-512 password hash");
+    await user.click(passwordInput);
+    await user.paste(passwordHash);
+    await user.click(screen.getByText("Installer profile (optional)"));
+    await user.type(screen.getByLabelText("Hostname"), "preview-pc");
+    await user.type(screen.getByLabelText("Extra packages"), "htop, git");
+    await user.type(screen.getByLabelText("Post-install commands (one per line)"), "systemctl enable --now sshd");
+    await user.click(screen.getByRole("button", { name: "Preview generated files" }));
+    await waitFor(() =>
+      expect(api.preview).toHaveBeenCalledWith("client-1", expect.objectContaining({
+        recipe: "ubuntu",
+        profile: { hostname: "preview-pc", packages: ["htop", "git"], post_install_commands: ["systemctl enable --now sshd"] },
+      })),
+    );
+    expect(await screen.findByText("user-data")).toBeInTheDocument();
+    expect(screen.getByText(/hostname: preview-pc/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Create verified image" }));
+    await waitFor(() =>
+      expect(api.start).toHaveBeenCalledWith("client-1", expect.objectContaining({
+        profile: { hostname: "preview-pc", packages: ["htop", "git"], post_install_commands: ["systemctl enable --now sshd"] },
+      })),
     );
   });
 

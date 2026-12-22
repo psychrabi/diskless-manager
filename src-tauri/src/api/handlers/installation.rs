@@ -162,6 +162,21 @@ pub async fn create(
         .await
         .map_err(service_error)?)))
 }
+
+/// Render a profile's answer files without starting an installation.
+pub async fn preview(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+    Json(request): Json<CreateInstallation>,
+) -> Result<Json<Value>, ApiError> {
+    admin(&claims)?;
+    InstallationService::new(state)
+        .preview(&id, request)
+        .await
+        .map(Json)
+        .map_err(service_error)
+}
 /// Clear the client's finished installation history. Active sessions and any
 /// storage they still reserve are kept until their recovery action runs.
 pub async fn clear(

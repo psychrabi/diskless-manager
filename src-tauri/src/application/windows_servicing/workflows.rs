@@ -443,6 +443,7 @@ pub(crate) async fn assignment_workflow(
             .create(
                 client_id,
                 CreateInstallation {
+                    profile: None,
                     recipe: "windows".into(),
                     media_id,
                     image_name: Some(format!("adapt-{}", uuid::Uuid::new_v4().simple())),

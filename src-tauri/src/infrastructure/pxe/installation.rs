@@ -20,23 +20,27 @@ pub fn media_member(recipe: &str, asset: &str) -> Option<String> {
     let path = match (recipe, asset) {
         ("ubuntu", "vmlinuz") => "casper/vmlinuz",
         ("ubuntu", "initrd") => "casper/initrd",
-        ("rhel", "vmlinuz") => "images/pxeboot/vmlinuz",
-        ("rhel", "initrd") => "images/pxeboot/initrd.img",
+        ("rhel" | "fedora", "vmlinuz") => "images/pxeboot/vmlinuz",
+        ("rhel" | "fedora", "initrd") => "images/pxeboot/initrd.img",
+        ("debian", "vmlinuz") => "install.amd/vmlinuz",
+        ("debian", "initrd") => "install.amd/initrd.gz",
         ("windows", "install.wim") => "sources/install.wim",
-        ("rhel", p)
-            if p == ".treeinfo"
-                || matches!(
-                    p,
-                    ".discinfo"
-                        | "media.repo"
-                        | "RPM-GPG-KEY-redhat-release"
-                        | "EULA"
-                        | "images/product.img"
-                        | "images/updates.img"
-                )
-                || p == "images/install.img"
-                || p.starts_with("Packages/")
-                || p.starts_with("repodata/") =>
+        (recipe, p)
+            if matches!(recipe, "rhel" | "fedora")
+                && (p == ".treeinfo"
+                    || matches!(
+                        p,
+                        ".discinfo"
+                            | "media.repo"
+                            | "RPM-GPG-KEY-redhat-release"
+                            | "EULA"
+                            | "images/product.img"
+                            | "images/updates.img"
+                    )
+                    || p == "images/install.img"
+                    || p.starts_with("Packages/")
+                    || p.starts_with("repodata/")
+                    || (recipe == "fedora" && p.starts_with("RPM-GPG-KEY-fedora"))) =>
         {
             p
         }
@@ -156,6 +160,44 @@ pub async fn member_body(iso: &Path, member: &str) -> Result<(Body, u64)> {
     Ok((Body::from_stream(stream), size))
 }
 
+fn yaml_single(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn yaml_double(value: &str) -> String {
+    let mut out = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn shell_single(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn merged_packages(base: &[&str], extra: &[String]) -> Vec<String> {
+    let mut packages = base
+        .iter()
+        .map(|package| (*package).to_owned())
+        .collect::<Vec<_>>();
+    for package in extra {
+        if !packages.contains(package) {
+            packages.push(package.clone());
+        }
+    }
+    packages
+}
+
 pub struct RenderContext<'a> {
     pub session: &'a InstallationSession,
     /// Origin of the Apache vhost that serves WinPE kernel and initrd files.
@@ -166,6 +208,7 @@ pub struct RenderContext<'a> {
     pub client: &'a crate::domain::Client,
     pub username: &'a str,
     pub password_hash: &'a str,
+    pub profile: Option<&'a crate::domain::InstallerProfile>,
 }
 impl RenderContext<'_> {
     pub fn url(&self) -> String {
@@ -238,7 +281,8 @@ impl RenderContext<'_> {
                 format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/{boot_wim} boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd --name {script} {url}/install.ps1 {script} || goto failed\n{console}boot || goto failed\n",self.base,self.base,self.base,self.base)
             }
             "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
-            "rhel"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
+            "rhel" | "fedora"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
+            "debian"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp auto=true priority=critical preseed/url={url}/preseed.cfg netcfg/choose_interface=auto --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             _=>"goto failed\n".to_owned(),
         };
         format!("{prefix}{firmware_gate}{commands}:failed\necho Installer boot failed; consult installation session events.\nshell\n")
@@ -347,7 +391,26 @@ impl RenderContext<'_> {
             "/dev/disk/by-path/ip-{}:3260-iscsi-{}-lun-0",
             self.server, self.session.target_iqn
         );
-        format!("#cloud-config\nautoinstall:\n  version: 1\n  identity:\n    hostname: diskless-client\n    username: {}\n    password: '{}'\n  early-commands:\n    - 'wget -q -O /run/diskless-gate.sh {url}/disk-gate.sh && sh /run/diskless-gate.sh'\n  storage:\n    config:\n      - {{id: disk0, type: disk, path: '{path}', ptable: gpt, wipe: superblock-recursive, grub_device: false}}\n      - {{id: esp, type: partition, device: disk0, size: 536870912, flag: boot, grub_device: true}}\n      - {{id: esp-fs, type: format, volume: esp, fstype: fat32}}\n      - {{id: esp-mount, type: mount, device: esp-fs, path: /boot/efi}}\n      - {{id: root, type: partition, device: disk0, size: -1}}\n      - {{id: root-fs, type: format, volume: root, fstype: ext4}}\n      - {{id: root-mount, type: mount, device: root-fs, path: /}}\n  packages: [open-iscsi, curl]\n  late-commands:\n    - 'wget -q -O /run/diskless-finalize.sh {url}/linux-finalize.sh && sh /run/diskless-finalize.sh /target ubuntu'\n    - 'wget -q -O /dev/null --header=Content-Type:application/json --post-data=\"{{\\\"state\\\":\\\"installing\\\",\\\"progress\\\":95,\\\"message\\\":\\\"Installation finished; administrator must verify offline\\\"}}\" {url}/report'\n  error-commands:\n    - 'wget -q -O /dev/null --header=Content-Type:application/json --post-data=\"{{\\\"state\\\":\\\"failed\\\",\\\"progress\\\":10,\\\"message\\\":\\\"Ubuntu installer failed; inspect console\\\"}}\" {url}/report'\n  shutdown: poweroff\n",self.username,self.password_hash)
+        let profile = self.profile.cloned().unwrap_or_default();
+        let packages = merged_packages(&["open-iscsi", "curl"], &profile.packages);
+        let mut late_commands = format!(
+            "    - 'wget -q -O /run/diskless-finalize.sh {url}/linux-finalize.sh && sh /run/diskless-finalize.sh /target ubuntu'\n    - 'wget -q -O /dev/null --header=Content-Type:application/json --post-data=\"{{\\\"state\\\":\\\"installing\\\",\\\"progress\\\":95,\\\"message\\\":\\\"Installation finished; administrator must verify offline\\\"}}\" {url}/report'\n"
+        );
+        for command in &profile.post_install_commands {
+            let shell = format!("curtin in-target -- sh -c {}", shell_single(command));
+            late_commands.push_str(&format!("    - {}\n", yaml_double(&shell)));
+        }
+        let ssh = profile
+            .ssh_authorized_key
+            .as_deref()
+            .map(|key| {
+                format!(
+                    "  ssh:\n    install-server: true\n    authorized-keys:\n      - {}\n",
+                    yaml_single(key)
+                )
+            })
+            .unwrap_or_default();
+        format!("#cloud-config\nautoinstall:\n  version: 1\n  locale: {}\n  keyboard:\n    layout: {}\n  timezone: {}\n  identity:\n    hostname: {}\n    username: {}\n    password: '{}'\n{ssh}  early-commands:\n    - 'wget -q -O /run/diskless-gate.sh {url}/disk-gate.sh && sh /run/diskless-gate.sh'\n  storage:\n    config:\n      - {{id: disk0, type: disk, path: '{path}', ptable: gpt, wipe: superblock-recursive, grub_device: false}}\n      - {{id: esp, type: partition, device: disk0, size: 536870912, flag: boot, grub_device: true}}\n      - {{id: esp-fs, type: format, volume: esp, fstype: fat32}}\n      - {{id: esp-mount, type: mount, device: esp-fs, path: /boot/efi}}\n      - {{id: root, type: partition, device: disk0, size: -1}}\n      - {{id: root-fs, type: format, volume: root, fstype: ext4}}\n      - {{id: root-mount, type: mount, device: root-fs, path: /}}\n  packages: [{}]\n  late-commands:\n{late_commands}  error-commands:\n    - 'wget -q -O /dev/null --header=Content-Type:application/json --post-data=\"{{\\\"state\\\":\\\"failed\\\",\\\"progress\\\":10,\\\"message\\\":\\\"Ubuntu installer failed; inspect console\\\"}}\" {url}/report'\n  shutdown: poweroff\n", profile.locale.as_deref().unwrap_or("en_US.UTF-8"), profile.keyboard.as_deref().unwrap_or("us"), profile.timezone.as_deref().unwrap_or("UTC"), profile.hostname_or_default(), self.username, self.password_hash, packages.join(", "))
     }
     pub fn kickstart(&self) -> String {
         let url = self.url();
@@ -355,7 +418,88 @@ impl RenderContext<'_> {
             "disk/by-path/ip-{}:3260-iscsi-{}-lun-0",
             self.server, self.session.target_iqn
         );
-        format!("#version=RHEL9\ntext\npoweroff\nurl --url={url}/\nlang en_US.UTF-8\nkeyboard us\ntimezone UTC --utc\nrootpw --lock\nuser --name={} --password={} --iscrypted --groups=wheel\nnetwork --bootproto=dhcp --activate\n%pre --interpreter=/bin/sh --erroronfail\ncurl -fsS {url}/disk-gate.sh -o /run/diskless-gate.sh\nsh /run/diskless-gate.sh\n%end\nignoredisk --only-use={bypath}\nclearpart --all --initlabel --drives={bypath}\nbootloader --boot-drive={bypath}\npart /boot/efi --fstype=efi --size=512 --ondisk={bypath}\npart /boot --fstype=xfs --size=1024 --ondisk={bypath}\npart / --fstype=xfs --grow --size=4096 --ondisk={bypath}\n%packages\n@^minimal-environment\niscsi-initiator-utils\ncurl\n%end\n%post --nochroot --erroronfail\ncurl -fsS {url}/linux-finalize.sh -o /run/diskless-finalize.sh\nsh /run/diskless-finalize.sh /mnt/sysroot rhel\ncurl -fsS -H Content-Type:application/json -d '{{\"state\":\"installing\",\"progress\":95,\"message\":\"Installation finished; verify offline\"}}' {url}/report\n%end\n",self.username,self.password_hash)
+        let profile = self.profile.cloned().unwrap_or_default();
+        let base_packages: &[&str] = if self.session.recipe == "fedora" {
+            &[
+                "@^minimal-environment",
+                "iscsi-initiator-utils",
+                "curl",
+                "grubby",
+                "dracut",
+            ]
+        } else {
+            &["@^minimal-environment", "iscsi-initiator-utils", "curl"]
+        };
+        let mut packages = merged_packages(base_packages, &profile.packages);
+        if profile.ssh_authorized_key.is_some() && !packages.iter().any(|p| p == "openssh-server") {
+            packages.push("openssh-server".into());
+        }
+        let ssh_key = profile
+            .ssh_authorized_key
+            .as_deref()
+            .map(|key| {
+                let material = key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                format!("sshkey --username={} \"{material}\"\n", self.username)
+            })
+            .unwrap_or_default();
+        let post = if profile.post_install_commands.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "%post --erroronfail\n{}\n%end\n",
+                profile.post_install_commands.join("\n")
+            )
+        };
+        let version = if self.session.recipe == "fedora" {
+            "DEVEL"
+        } else {
+            "RHEL9"
+        };
+        format!("#version={version}\ntext\npoweroff\nurl --url={url}/\nlang {}\nkeyboard {}\ntimezone {} --utc\nrootpw --lock\nuser --name={} --password={} --iscrypted --groups=wheel\n{ssh_key}network --bootproto=dhcp --hostname={} --activate\n%pre --interpreter=/bin/sh --erroronfail\ncurl -fsS {url}/disk-gate.sh -o /run/diskless-gate.sh\nsh /run/diskless-gate.sh\n%end\nignoredisk --only-use={bypath}\nclearpart --all --initlabel --drives={bypath}\nbootloader --boot-drive={bypath}\npart /boot/efi --fstype=efi --size=512 --ondisk={bypath}\npart /boot --fstype=xfs --size=1024 --ondisk={bypath}\npart / --fstype=xfs --grow --size=4096 --ondisk={bypath}\n%packages\n{}\n%end\n%post --nochroot --erroronfail\ncurl -fsS {url}/linux-finalize.sh -o /run/diskless-finalize.sh\nsh /run/diskless-finalize.sh /mnt/sysroot rhel\ncurl -fsS -H Content-Type:application/json -d '{{\"state\":\"installing\",\"progress\":95,\"message\":\"Installation finished; verify offline\"}}' {url}/report\n%end\n{post}", profile.locale.as_deref().unwrap_or("en_US.UTF-8"), profile.keyboard.as_deref().unwrap_or("us"), profile.timezone.as_deref().unwrap_or("UTC"), self.username, self.password_hash, profile.hostname_or_default(), packages.join("\n"))
+    }
+    pub fn preseed(&self) -> String {
+        let url = self.url();
+        let bypath = format!(
+            "/dev/disk/by-path/ip-{}:3260-iscsi-{}-lun-0",
+            self.server, self.session.target_iqn
+        );
+        let profile = self.profile.cloned().unwrap_or_default();
+        let hostname = profile.hostname_or_default();
+        let locale = profile.locale.as_deref().unwrap_or("en_US.UTF-8");
+        let keyboard = profile.keyboard.as_deref().unwrap_or("us");
+        let timezone = profile.timezone.as_deref().unwrap_or("UTC");
+        let mut packages = vec!["open-iscsi", "curl"];
+        if profile.ssh_authorized_key.is_some() {
+            packages.push("openssh-server");
+        }
+        for package in &profile.packages {
+            if !packages.contains(&package.as_str()) {
+                packages.push(package);
+            }
+        }
+        let mut late = format!(
+            "wget -q -O /target/tmp/diskless-finalize.sh {url}/linux-finalize.sh && in-target sh /tmp/diskless-finalize.sh / ubuntu"
+        );
+        if let Some(key) = &profile.ssh_authorized_key {
+            let inner = format!(
+                "umask 077; install -d -m 700 -o {user} -g {user} /home/{user}/.ssh; printf '%s\\n' {key} >> /home/{user}/.ssh/authorized_keys; chown -R {user}:{user} /home/{user}/.ssh",
+                user = self.username,
+                key = shell_single(key),
+            );
+            late.push_str(&format!("; in-target sh -c {}", shell_single(&inner)));
+        }
+        for command in &profile.post_install_commands {
+            late.push_str(&format!("; in-target sh -c {}", shell_single(command)));
+        }
+        late.push_str(&format!(
+            "; wget -q -O /dev/null --header='Content-Type: application/json' --post-data='{{\"state\":\"installing\",\"progress\":95,\"message\":\"Installation finished; verify offline\"}}' {url}/report"
+        ));
+        format!(
+            "### Locale and console\nd-i debian-installer/locale string {locale}\nd-i keyboard-configuration/xkb-keymap select {keyboard}\nd-i console-setup/ask_detect boolean false\n\n### Network and identity\nd-i netcfg/choose_interface select auto\nd-i netcfg/hostname string {hostname}\nd-i netcfg/get_domain string\n\n### Package source\nd-i mirror/country string manual\nd-i mirror/http/hostname string deb.debian.org\nd-i mirror/http/directory string /debian\nd-i mirror/http/proxy string\nd-i mirror/suite string stable\n\n### Clock\nd-i time/zone string {timezone}\nd-i clock-setup/utc boolean true\nd-i clock-setup/ntp boolean false\n\n### Accounts\nd-i passwd/root-login boolean false\nd-i passwd/user-fullname string Diskless User\nd-i passwd/username string {user}\nd-i passwd/user-password-crypted password {hash}\nd-i user-setup/allow-password-weak boolean true\nd-i user-setup/encrypt-home boolean false\n\n### Target disk\nd-i partman-auto/method string regular\nd-i partman-auto/disk string {bypath}\nd-i partman-auto/choose_recipe select atomic\nd-i partman-lvm/device_remove_lvm boolean true\nd-i partman-md/device_remove_md boolean true\nd-i partman/alignment select optimal\nd-i partman/confirm_write_new_label boolean true\nd-i partman/choose_partition select finish\nd-i partman/confirm boolean true\nd-i partman/confirm_nooverwrite boolean true\n\n### Boot loader\nd-i grub-installer/only_debian boolean true\nd-i grub-installer/with_other_os boolean false\nd-i grub-installer/bootdev string {bypath}\nd-i grub-installer/force-efi-extra-removable boolean false\n\n### Packages\nd-i pkgsel/include string {packages}\nd-i pkgsel/upgrade select none\ntasksel tasksel/first multiselect standard, ssh-server\npopularity-contest popularity-contest/participate boolean false\n\n### Gate, adapt, and report\nd-i preseed/early_command string anna-install open-iscsi-udeb 2>/dev/null || true; wget -q -O /tmp/diskless-gate.sh {url}/disk-gate.sh && sh /tmp/diskless-gate.sh || poweroff -f\nd-i preseed/late_command string {late}\n\n### Finish\nd-i finish-install/reboot_in_progress note\nd-i cdrom-detect/eject boolean false\n",
+            user = self.username,
+            hash = self.password_hash,
+            packages = packages.join(" "),
+        )
     }
 }
 
@@ -394,6 +538,7 @@ mod tests {
                 client: &client,
                 username: "",
                 password_hash: "",
+                profile: None,
             }
             .windows_script();
             assert!(script.contains(&format!("$AdaptExisting = {expected}\n")));
@@ -428,6 +573,7 @@ mod tests {
             client: &client,
             username: "",
             password_hash: "",
+            profile: None,
         }
         .windows_script();
         assert!(script.contains("$ChapUser = 'synthetic-user'\n$ChapSecret = 'synthetic-secret'"));
@@ -451,6 +597,7 @@ mod tests {
             client: &client,
             username: "",
             password_hash: "",
+            profile: None,
         }
         .boot();
         // The installer WIM declares the ROOT\ISCSIPRT device, so WinPE logs
@@ -489,6 +636,7 @@ mod tests {
             client: &client,
             username: "",
             password_hash: "",
+            profile: None,
         }
         .boot();
         // BCD names ramdisk=[boot]\Boot\boot.wim. wimboot must receive the
@@ -520,6 +668,7 @@ mod tests {
             client: &client,
             username: "",
             password_hash: "",
+            profile: None,
         };
         let manifest = crate::infrastructure::pxe::ultravnc::UltraVncManifest {
             version: crate::infrastructure::pxe::ultravnc::ULTRAVNC_VERSION.into(),
@@ -560,6 +709,7 @@ mod tests {
                 client: &client,
                 username: "",
                 password_hash: "",
+                profile: None,
             };
             let boot = context.boot();
             let startup = context.windows_startnet();
@@ -835,6 +985,22 @@ mod tests {
         assert_eq!(
             media_member("rhel", "Packages/a/test.rpm").as_deref(),
             Some("Packages/a/test.rpm")
+        );
+        assert_eq!(
+            media_member("fedora", "vmlinuz").as_deref(),
+            Some("images/pxeboot/vmlinuz")
+        );
+        assert_eq!(
+            media_member("debian", "vmlinuz").as_deref(),
+            Some("install.amd/vmlinuz")
+        );
+        assert_eq!(
+            media_member("debian", "initrd").as_deref(),
+            Some("install.amd/initrd.gz")
+        );
+        assert_eq!(
+            media_member("fedora", "RPM-GPG-KEY-fedora-41-primary").as_deref(),
+            Some("RPM-GPG-KEY-fedora-41-primary")
         );
         for path in [
             "Packages/../../etc/passwd",
@@ -1135,9 +1301,138 @@ mod tests {
             client: &client,
             username: "",
             password_hash: "",
+            profile: None,
         }
         .windows_script();
         assert!(script.contains("$ExpectedBootMac = 'aa:bb:cc:dd:ee:ff'"));
         assert!(!script.contains("@@"));
+    }
+
+    #[test]
+    fn debian_preseed_keeps_the_gate_and_runs_profile_work_in_target() {
+        let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        let profile = crate::domain::InstallerProfile {
+            hostname: Some("lab-pc".into()),
+            timezone: Some("Europe/Berlin".into()),
+            locale: Some("de_DE.UTF-8".into()),
+            keyboard: Some("de".into()),
+            ssh_authorized_key: Some("ssh-ed25519 AAAATest operator@example".into()),
+            packages: vec!["htop".into(), "curl".into()],
+            post_install_commands: vec!["systemctl enable --now sshd".into()],
+        };
+        let session = InstallationSession {
+            id: "session".into(),
+            token: "token".into(),
+            recipe: "debian".into(),
+            target_iqn: "iqn.test:clone".into(),
+            ..Default::default()
+        };
+        let preseed = RenderContext {
+            session: &session,
+            base: "http://boot",
+            api: "http://installer",
+            server: "192.0.2.1",
+            client: &client,
+            username: "operator",
+            password_hash: "$6$salt$hash",
+            profile: Some(&profile),
+        }
+        .preseed();
+        assert!(preseed.contains("d-i netcfg/hostname string lab-pc"));
+        assert!(preseed.contains("d-i debian-installer/locale string de_DE.UTF-8"));
+        assert!(preseed.contains("d-i keyboard-configuration/xkb-keymap select de"));
+        assert!(preseed.contains("d-i time/zone string Europe/Berlin"));
+        assert!(preseed.contains("d-i mirror/http/hostname string deb.debian.org"));
+        assert!(preseed.contains("d-i partman-auto/disk string /dev/disk/by-path/ip-192.0.2.1:3260-iscsi-iqn.test:clone-lun-0"));
+        assert!(preseed.contains("d-i grub-installer/bootdev string /dev/disk/by-path/ip-192.0.2.1:3260-iscsi-iqn.test:clone-lun-0"));
+        assert!(preseed.contains("d-i pkgsel/include string open-iscsi curl openssh-server htop"));
+        assert!(preseed.contains("d-i preseed/early_command string"));
+        assert!(preseed.contains("disk-gate.sh"));
+        assert!(preseed.contains("|| poweroff -f"));
+        assert!(preseed.contains("in-target sh /tmp/diskless-finalize.sh / ubuntu"));
+        assert!(preseed.contains("in-target sh -c"));
+        assert!(preseed.contains("systemctl enable --now sshd"));
+        assert!(preseed.contains("--post-data="));
+    }
+
+    #[test]
+    fn fedora_kickstart_keeps_the_rhel_pipeline_with_dracut_tools() {
+        let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        let session = InstallationSession {
+            recipe: "fedora".into(),
+            target_iqn: "iqn.test:clone".into(),
+            ..Default::default()
+        };
+        let script = RenderContext {
+            session: &session,
+            base: "http://boot",
+            api: "http://installer",
+            server: "192.0.2.1",
+            client: &client,
+            username: "operator",
+            password_hash: "$6$salt$hash",
+            profile: None,
+        }
+        .kickstart();
+        assert!(script.starts_with("#version=DEVEL\n"));
+        assert!(script.contains("\ngrubby\n"));
+        assert!(script.contains("\ndracut\n"));
+        assert!(script.contains("sh /run/diskless-gate.sh"));
+        assert!(script.contains("sh /run/diskless-finalize.sh /mnt/sysroot rhel"));
+    }
+
+    #[test]
+    fn linux_profiles_shape_answer_files_without_losing_the_disk_gate() {
+        let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        let profile = crate::domain::InstallerProfile {
+            hostname: Some("lab-pc".into()),
+            timezone: Some("Europe/Berlin".into()),
+            locale: Some("de_DE.UTF-8".into()),
+            keyboard: Some("de".into()),
+            ssh_authorized_key: Some("ssh-ed25519 AAAATest operator@example".into()),
+            packages: vec!["htop".into(), "curl".into()],
+            post_install_commands: vec!["echo 'profile ok'".into()],
+        };
+        let session = InstallationSession {
+            recipe: "ubuntu".into(),
+            target_iqn: "iqn.test:clone".into(),
+            ..Default::default()
+        };
+        let context = RenderContext {
+            session: &session,
+            base: "http://boot",
+            api: "http://installer",
+            server: "192.0.2.1",
+            client: &client,
+            username: "operator",
+            password_hash: "$6$salt$hash",
+            profile: Some(&profile),
+        };
+        let ubuntu = context.ubuntu();
+        assert!(ubuntu.contains("hostname: lab-pc"));
+        assert!(ubuntu.contains("timezone: Europe/Berlin"));
+        assert!(ubuntu.contains("layout: de"));
+        assert!(ubuntu.contains("packages: [open-iscsi, curl, htop]"));
+        assert!(
+            ubuntu.contains("authorized-keys:\n      - 'ssh-ed25519 AAAATest operator@example'")
+        );
+        assert!(ubuntu.contains("sh /run/diskless-gate.sh"));
+        assert!(ubuntu.contains("sh /run/diskless-finalize.sh /target ubuntu"));
+        assert!(ubuntu.contains("curtin in-target -- sh -c"));
+        let kickstart = context.kickstart();
+        assert!(kickstart.contains("lang de_DE.UTF-8"));
+        assert!(kickstart.contains("keyboard de"));
+        assert!(kickstart.contains("timezone Europe/Berlin --utc"));
+        assert!(kickstart.contains("--hostname=lab-pc"));
+        assert!(kickstart.contains("sshkey --username=operator \"ssh-ed25519 AAAATest\""));
+        assert!(kickstart.contains("htop"));
+        assert!(kickstart.contains("openssh-server"));
+        assert!(kickstart.contains("%post --erroronfail\necho 'profile ok'\n%end"));
     }
 }

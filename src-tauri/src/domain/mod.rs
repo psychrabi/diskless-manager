@@ -2,6 +2,7 @@ pub mod boot_log;
 pub mod client;
 pub mod errors;
 pub mod image;
+pub mod installer_profile;
 pub mod network_diagnostics;
 pub mod provisioning;
 pub mod storage;
@@ -12,3 +13,4 @@ pub use client::{
 };
 
 pub use errors::DomainError;
+pub use installer_profile::InstallerProfile;

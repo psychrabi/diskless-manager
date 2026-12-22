@@ -1,7 +1,7 @@
 //! Client-bound installation sessions. Partitioning is performed only by scoped, identity-gated boot payloads.
 use crate::{
     core::image::CreateImageRequest,
-    domain::Client,
+    domain::{Client, InstallerProfile},
     infrastructure::iscsi::{ChapCredentials, IscsiLunSpec, IscsiTargetSpec},
     infrastructure::pxe::installation::{self, RenderContext},
     persistence::repositories::installation::{InstallationRepository, InstallationSession},
@@ -32,6 +32,8 @@ pub struct CreateInstallation {
     pub confirm_erase: bool,
     pub username: Option<String>,
     pub password_hash: Option<String>,
+    #[serde(default)]
+    pub profile: Option<InstallerProfile>,
     #[serde(skip)]
     pub shared_boot_nic_groups: Option<Vec<Vec<String>>>,
     #[serde(skip)]
@@ -437,6 +439,47 @@ impl InstallationService {
         let service = self.clone();
         tokio::spawn(async move { service.prepare(&client, request).await }).await?
     }
+
+    /// Render the answer files for a request without creating a session,
+    /// touching storage, or requiring the client to be offline.
+    pub async fn preview(
+        &self,
+        client_id: &str,
+        request: CreateInstallation,
+    ) -> Result<serde_json::Value> {
+        validate_request(&request)?;
+        let client = self.client(client_id).await?;
+        let settings = self.state.settings.read().await.clone();
+        let session = InstallationSession {
+            id: "preview".into(),
+            client_id: client.id.as_str().to_owned(),
+            recipe: request.recipe.clone(),
+            target_iqn: format!("{}:preview", settings.iscsi.target_prefix),
+            config_json: json!({
+                "username": request.username,
+                "password_hash": request.password_hash,
+                "profile": request.profile,
+            })
+            .to_string(),
+            token: "preview".into(),
+            expected_bytes: Some(0),
+            ..Default::default()
+        };
+        let assets: &[&str] = match request.recipe.as_str() {
+            "ubuntu" => &["user-data", "meta-data"],
+            "rhel" => &["ks.cfg"],
+            _ => anyhow::bail!("preview is available for Ubuntu and RHEL unattended recipes"),
+        };
+        let mut files = serde_json::Map::new();
+        for asset in assets {
+            files.insert(
+                (*asset).to_owned(),
+                serde_json::Value::String(self.text(&session, &client, asset).await?),
+            );
+        }
+        Ok(json!({ "files": files }))
+    }
+
     async fn prepare(&self, id: &str, request: CreateInstallation) -> Result<InstallationSession> {
         validate_request(&request)?;
         let _guard = self
@@ -556,6 +599,7 @@ impl InstallationService {
             assign_on_ready: request.assign_on_ready,
             token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             config_json: json!({"username":request.username,"password_hash":request.password_hash,
+                "profile":request.profile.as_ref(),
                 "adapt_existing":source.is_some(), "source_image_id":source.as_ref().map(|image| &image.id),
                 "source_image_name":source.as_ref().map(|image| &image.name), "source_snapshot":request.source_snapshot,
                 "shared_boot_nic_groups":request.shared_boot_nic_groups,
@@ -870,6 +914,16 @@ impl InstallationService {
                 )
                 .await?;
             }
+            if recipe == "debian" {
+                let info = installation::member_text(&media.managed_path, ".disk/info").await?;
+                ensure!(
+                    info.contains("Debian GNU/Linux") && info.contains("amd64"),
+                    "Debian recipe supports official amd64 installation media only"
+                );
+                for member in ["install.amd/vmlinuz", "install.amd/initrd.gz"] {
+                    installation::member_size(&media.managed_path, member).await?;
+                }
+            }
             if recipe == "ubuntu" {
                 let info = installation::member_text(&media.managed_path, ".disk/info").await?;
                 ensure!(
@@ -877,7 +931,7 @@ impl InstallationService {
                     "Ubuntu recipe supports Ubuntu Server 24.04 amd64 live-server ISO only"
                 );
             }
-            if recipe == "rhel" {
+            if matches!(recipe, "rhel" | "fedora") {
                 let info = installation::member_text(&media.managed_path, ".treeinfo").await?;
                 let values = info
                     .lines()
@@ -885,12 +939,26 @@ impl InstallationService {
                     .map(|(k, v)| (k.trim(), v.trim()))
                     .collect::<Vec<_>>();
                 ensure!(
-                    values.contains(&("arch", "x86_64"))
-                        && values
-                            .iter()
-                            .any(|(k, v)| *k == "version" && (v.starts_with("9.") || *v == "9")),
-                    "RHEL recipe supports RHEL 9 x86_64 full DVD installation media only"
+                    values.contains(&("arch", "x86_64")),
+                    "RHEL and Fedora recipes require x86_64 installation media"
                 );
+                let version = values
+                    .iter()
+                    .find_map(|(key, value)| (*key == "version").then_some(*value));
+                if recipe == "rhel" {
+                    ensure!(
+                        version.is_some_and(|v| v.starts_with("9.") || v == "9"),
+                        "RHEL recipe supports RHEL 9 x86_64 full DVD installation media only"
+                    );
+                } else {
+                    ensure!(
+                        version
+                            .and_then(|v| v.split('.').next())
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .is_some_and(|v| v >= 40),
+                        "Fedora recipe supports Fedora 40 or newer x86_64 installation media"
+                    );
+                }
                 for member in [".treeinfo", "images/install.img", "repodata/repomd.xml"] {
                     installation::member_size(&media.managed_path, member).await?;
                 }
@@ -1435,6 +1503,14 @@ impl InstallationService {
         let base = settings.http.boot_base_url();
         let api = Self::installer_api_base(&settings);
         let config: serde_json::Value = serde_json::from_str(&s.config_json)?;
+        let profile = config
+            .get("profile")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .map(serde_json::from_value::<InstallerProfile>)
+            .transpose()
+            .context("installation profile is invalid")?
+            .unwrap_or_default();
         let context = RenderContext {
             session: s,
             client: c,
@@ -1443,6 +1519,7 @@ impl InstallationService {
             server: &server,
             username: config["username"].as_str().unwrap_or(""),
             password_hash: config["password_hash"].as_str().unwrap_or(""),
+            profile: Some(&profile),
         };
         Ok(match asset {
             "boot" => {
@@ -1468,17 +1545,22 @@ impl InstallationService {
             }
             "startnet.cmd" if s.recipe == "windows" => context.windows_startnet(),
             "install.ps1" if s.recipe == "windows" => context.windows_script(),
-            "linux-finalize.sh" if matches!(s.recipe.as_str(), "ubuntu" | "rhel") => {
+            "linux-finalize.sh"
+                if matches!(s.recipe.as_str(), "ubuntu" | "rhel" | "fedora" | "debian") =>
+            {
                 context.linux_finalize()
             }
-            "disk-gate.sh" if matches!(s.recipe.as_str(), "ubuntu" | "rhel") => {
+            "disk-gate.sh"
+                if matches!(s.recipe.as_str(), "ubuntu" | "rhel" | "fedora" | "debian") =>
+            {
                 context.linux_gate()
             }
             "user-data" if s.recipe == "ubuntu" => context.ubuntu(),
             "meta-data" if s.recipe == "ubuntu" => {
                 format!("instance-id: {}\nlocal-hostname: diskless-client\n", s.id)
             }
-            "ks.cfg" if s.recipe == "rhel" => context.kickstart(),
+            "ks.cfg" if matches!(s.recipe.as_str(), "rhel" | "fedora") => context.kickstart(),
+            "preseed.cfg" if s.recipe == "debian" => context.preseed(),
             _ => anyhow::bail!("unsupported installation payload"),
         })
     }
@@ -1843,6 +1925,10 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
             "manual sessions do not accept unattended credentials"
         );
         ensure!(
+            r.profile.is_none(),
+            "manual sessions do not accept installer profiles"
+        );
+        ensure!(
             r.image_name.is_none(),
             "manual sessions do not accept a published image name"
         );
@@ -1851,17 +1937,24 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
     ensure!(
         matches!(
             r.recipe.as_str(),
-            "interactive" | "windows" | "ubuntu" | "rhel"
+            "interactive" | "windows" | "ubuntu" | "rhel" | "fedora" | "debian"
         ),
         "unsupported installation recipe"
     );
+    match (&r.profile, r.recipe.as_str()) {
+        (Some(profile), "ubuntu" | "rhel" | "fedora" | "debian") => profile.validate()?,
+        (Some(_), _) => anyhow::bail!(
+            "installer profiles are supported only for Ubuntu and RHEL unattended recipes"
+        ),
+        (None, _) => {}
+    }
     ensure!(
         r.image_name
             .as_deref()
             .is_some_and(|name| !name.trim().is_empty()),
         "factory recipe requires an image name"
     );
-    if matches!(r.recipe.as_str(), "ubuntu" | "rhel") {
+    if matches!(r.recipe.as_str(), "ubuntu" | "rhel" | "fedora" | "debian") {
         let user = r
             .username
             .as_deref()
@@ -2035,6 +2128,7 @@ mod tests {
             confirm_erase: true,
             username: Some("operator".into()),
             password_hash: Some(format!("$6$salt${}", "a".repeat(86))),
+            profile: None,
             shared_boot_nic_groups: None,
             expected_boot_nic_instance: None,
             shared_boot_driver_ids: None,
@@ -2051,6 +2145,71 @@ mod tests {
         assert!(validate_request(&r).is_err());
         r.recipe = "unknown".into();
         assert!(validate_request(&r).is_err());
+    }
+
+    #[test]
+    fn installer_profiles_are_limited_to_supported_recipes() {
+        let request = |recipe: &str, profile: serde_json::Value| {
+            let hash = "$6$salt$".to_owned() + &"a".repeat(86);
+            serde_json::from_value::<CreateInstallation>(json!({
+                "recipe": recipe,
+                "media_id": "media-a",
+                "image_name": "factory-image",
+                "confirm_erase": true,
+                "username": "operator",
+                "password_hash": hash,
+                "profile": profile,
+            }))
+            .unwrap()
+        };
+        assert!(validate_request(&request("ubuntu", json!({"hostname":"lab-pc"}))).is_ok());
+        assert!(validate_request(&request("rhel", json!({"hostname":"lab-pc"}))).is_ok());
+        assert!(validate_request(&request("fedora", json!({"hostname":"lab-pc"}))).is_ok());
+        assert!(validate_request(&request("debian", json!({"hostname":"lab-pc"}))).is_ok());
+        assert!(validate_request(&request("ubuntu", json!({"hostname":"Bad Host"}))).is_err());
+        assert!(validate_request(&request("windows", json!({"hostname":"lab-pc"}))).is_err());
+        assert!(validate_request(&request("interactive", json!({"hostname":"lab-pc"}))).is_err());
+    }
+
+    #[tokio::test]
+    async fn preview_renders_linux_profiles_without_creating_a_session() {
+        let state = test_state().await;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE clients SET created_at=?, updated_at=? WHERE id='client-a'")
+            .bind(&now)
+            .bind(&now)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let hash = "$6$salt$".to_owned() + &"a".repeat(86);
+        let request: CreateInstallation = serde_json::from_value(json!({
+            "recipe": "ubuntu",
+            "media_id": "media-a",
+            "image_name": "preview-image",
+            "confirm_erase": true,
+            "username": "operator",
+            "password_hash": hash,
+            "profile": {
+                "hostname": "preview-pc",
+                "packages": ["htop"],
+                "post_install_commands": ["echo ok"]
+            }
+        }))
+        .unwrap();
+        let preview = InstallationService::new(state.clone())
+            .preview("client-a", request)
+            .await
+            .unwrap();
+        let user_data = preview["files"]["user-data"].as_str().unwrap();
+        assert!(user_data.contains("hostname: preview-pc"));
+        assert!(user_data.contains("packages: [open-iscsi, curl, htop]"));
+        assert!(user_data.contains("sh /run/diskless-gate.sh"));
+        assert!(user_data.contains("curtin in-target -- sh -c"));
+        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installation_sessions")
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(sessions, 0);
     }
     #[test]
     fn bounded_unguessable_tokens_compare_without_prefix_acceptance() {

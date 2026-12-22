@@ -290,6 +290,10 @@ pub fn create_app(state: AppState) -> Router {
                 .delete(crate::api::handlers::installation::clear),
         )
         .route(
+            "/api/clients/{id}/installation-preview",
+            post(crate::api::handlers::installation::preview),
+        )
+        .route(
             "/api/installation-sessions/{id}/cancel",
             post(crate::api::handlers::installation::cancel),
         )
