@@ -98,6 +98,14 @@ impl InstallationRepository {
         .fetch_optional(&self.pool)
         .await?)
     }
+    /// Every open session whose client may currently be running WinPE.
+    pub async fn running_windows_sessions(&self) -> Result<Vec<InstallationSession>> {
+        Ok(sqlx::query_as(&format!(
+            "{SESSION_SELECT} WHERE closed_at IS NULL AND recipe='windows' AND state IN ('installing','adapting')"
+        ))
+        .fetch_all(&self.pool)
+        .await?)
+    }
     pub async fn list(&self, client: &str) -> Result<Vec<InstallationSession>> {
         Ok(sqlx::query_as(&format!(
             "{SESSION_SELECT} WHERE client_id=? ORDER BY created_at DESC"

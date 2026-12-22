@@ -54,6 +54,17 @@ pub async fn registration(pool: &SqlitePool, client_id: &str) -> Result<Option<(
         .context("failed to read the client console registration")
 }
 
+/// Clients whose registration still belongs to their current address.
+pub async fn registered_clients(pool: &SqlitePool) -> Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT client_id FROM client_remote_consoles \
+         JOIN clients ON clients.id = client_id AND clients.ip = registered_ip",
+    )
+    .fetch_all(pool)
+    .await
+    .context("failed to list client console registrations")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

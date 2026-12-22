@@ -44,6 +44,16 @@ committed images, sets up the console on every boot:
 A console failure is logged in the reporter log and never blocks the driver
 report. Images without the reporter have no client console.
 
+## Remote page
+
+The administrator-only Remote page (`/remote`) shows a live, view-only preview
+of every client whose console can be opened, and opens the full console on
+request. `GET /api/remote-consoles` lists those consoles without passwords. A
+client in WinPE is listed with its installation session instead of the console
+its installed Windows registered. A preview connects only while its tile is on
+screen, sends no input, and retries every 15 seconds after losing its
+connection.
+
 ## Relay and access
 
 - `GET /api/clients/{id}/console` returns the registered password with

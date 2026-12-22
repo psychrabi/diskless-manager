@@ -8,9 +8,10 @@
 
 use crate::{
     api::handlers::network_drivers::{resolve_report_client, verify_report_session},
-    application::remote_console,
+    application::{installation_service::winpe_console_active, remote_console},
     domain::Client,
     infrastructure::pxe::ultravnc,
+    persistence::repositories::installation::InstallationRepository,
     state::AppState,
     types::Claims,
 };
@@ -217,6 +218,39 @@ async fn console_target(state: &AppState, id: &str) -> Result<(Client, String), 
     Ok((client, password))
 }
 
+/// `GET /api/remote-consoles`: every console an administrator could open now.
+///
+/// A client in WinPE is listed with its installation session instead of the
+/// registration its installed Windows left behind. No password is included.
+pub async fn list(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, ApiError> {
+    admin(&claims)?;
+    // An expired session must not hide the client's own console.
+    let mut sessions = InstallationRepository::new(state.db_pool.clone())
+        .running_windows_sessions()
+        .await
+        .map_err(|failure| internal("Failed to list WinPE consoles", failure))?;
+    sessions.retain(winpe_console_active);
+    let registered = remote_console::registered_clients(&state.db_pool)
+        .await
+        .map_err(|failure| internal("Failed to list client consoles", failure))?;
+    let mut consoles: Vec<Value> = sessions
+        .iter()
+        .map(|session| {
+            json!({"client_id": session.client_id, "kind": "winpe", "session_id": session.id})
+        })
+        .collect();
+    consoles.extend(
+        registered
+            .iter()
+            .filter(|id| !sessions.iter().any(|session| &session.client_id == *id))
+            .map(|id| json!({"client_id": id, "kind": "client", "session_id": null})),
+    );
+    Ok(Json(json!(consoles)))
+}
+
 /// `GET /api/clients/{id}/console`: the registered password for the browser
 /// viewer. Never cached.
 pub async fn credentials(
@@ -287,4 +321,82 @@ pub async fn socket(
                 _ = validate => {}
             }
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(role: &str) -> Extension<Claims> {
+        Extension(Claims {
+            sub: "tester".into(),
+            username: "tester".into(),
+            role: role.into(),
+            exp: i64::MAX,
+            iat: 0,
+            session_version: 0,
+        })
+    }
+
+    async fn state() -> AppState {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        for (id, mac, ip) in [
+            ("booted", "00:11:22:33:44:01", "192.0.2.1"),
+            ("winpe", "00:11:22:33:44:02", "192.0.2.2"),
+            ("expired", "00:11:22:33:44:03", "192.0.2.3"),
+            ("moved", "00:11:22:33:44:04", "192.0.2.4"),
+        ] {
+            sqlx::query("INSERT INTO clients (id, name, mac, ip, master, keep_writeback, use_game_disk, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 'pool/master', 0, 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .bind(id).bind(id).bind(mac).bind(ip)
+                .execute(&pool).await.unwrap();
+            let registered = if id == "moved" { "192.0.2.99" } else { ip };
+            remote_console::register(&pool, id, "Abcd1234", registered)
+                .await
+                .unwrap();
+        }
+        for (client, deadline) in [
+            ("winpe", "2999-01-01T00:00:00Z"),
+            ("expired", "2020-01-01T00:00:00Z"),
+        ] {
+            sqlx::query("INSERT INTO installation_sessions (id, client_id, kind, recipe, source_ip, firmware, state, phase_deadline, created_at, updated_at) VALUES (?, ?, 'factory', 'windows', '192.0.2.2', 'uefi', 'installing', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .bind(format!("session-{client}")).bind(client).bind(deadline)
+                .execute(&pool).await.unwrap();
+        }
+        AppState::for_tests(pool)
+    }
+
+    #[tokio::test]
+    async fn the_list_names_only_consoles_that_can_be_opened_and_no_password() {
+        let Json(consoles) = list(State(state().await), claims("admin")).await.unwrap();
+        let mut found: Vec<_> = consoles
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["client_id"].as_str().unwrap(),
+                    entry["kind"].as_str().unwrap(),
+                    entry["session_id"].as_str(),
+                )
+            })
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                ("booted", "client", None),
+                ("expired", "client", None),
+                ("winpe", "winpe", Some("session-winpe")),
+            ]
+        );
+        assert!(!consoles.to_string().contains("Abcd1234"));
+    }
+
+    #[tokio::test]
+    async fn the_list_requires_an_administrator() {
+        let (status, _) = list(State(state().await), claims("user"))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
 }

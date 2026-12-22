@@ -8,6 +8,7 @@ import { createBrowserRouter } from "react-router-dom";
 import {
   Adminlayout,
   ClientManagement,
+  RemoteView,
   PendingRecovery,
   ImageManagement,
   NetworkDrivers,
@@ -72,6 +73,10 @@ export const router = createBrowserRouter([
       {
         path: "/clients",
         element: <ClientManagement />,
+      },
+      {
+        path: "/remote",
+        element: <RemoteView />,
       },
       {
         path: "/pending-recovery",

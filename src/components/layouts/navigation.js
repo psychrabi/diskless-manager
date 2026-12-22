@@ -1,4 +1,4 @@
-import { Boxes, Disc3, File, FilesIcon, HardDrive, KeyRound, Laptop2, LayoutDashboard, Network, RotateCw, Server, Settings, SlidersHorizontal, SquareLibrary, Terminal, Users2 } from "lucide-react";
+import { Boxes, Disc3, File, FilesIcon, HardDrive, KeyRound, Laptop2, LayoutDashboard, MonitorPlay, Network, RotateCw, Server, Settings, SlidersHorizontal, SquareLibrary, Terminal, Users2 } from "lucide-react";
 
 export const navSections = [
   {
@@ -11,6 +11,7 @@ export const navSections = [
     label: "Infrastructure",
     items: [
       { id: "clients", to: "/clients", label: "Clients", icon: Laptop2 },
+      { id: "remote", to: "/remote", label: "Remote", icon: MonitorPlay, adminOnly: true },
       { id: "groups", to: "/groups", label: "Groups", icon: Boxes },
       { id: "images", to: "/images", label: "Images", icon: FilesIcon },
       { id: "disks", to: "/disks", label: "Disks", icon: HardDrive },

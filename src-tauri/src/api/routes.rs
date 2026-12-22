@@ -300,6 +300,10 @@ pub fn create_app(state: AppState) -> Router {
             get(crate::api::handlers::installation::console_credentials),
         )
         .route(
+            "/api/remote-consoles",
+            get(crate::api::handlers::remote_console::list),
+        )
+        .route(
             "/api/clients/{id}/console",
             get(crate::api::handlers::remote_console::credentials),
         )

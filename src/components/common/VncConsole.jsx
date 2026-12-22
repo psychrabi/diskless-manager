@@ -1,50 +1,9 @@
-import { useEffect, useRef, useState } from "react";
-import { apiRequest } from "@/api/client";
 import { Button } from "@/components/ui";
+import { useVncViewer } from "@/hooks/useVncViewer";
 
-/**
- * Browser UltraVNC viewer relayed through the management server.
- *
- * `credentialsPath` returns the console password; `socketPath` is the
- * WebSocket relay. The auth token rides the WebSocket subprotocol so it never
- * appears in a URL.
- */
+/** Interactive browser UltraVNC console relayed through the management server. */
 export default function VncConsole({ credentialsPath, socketPath, label, onClose }) {
-  const screen = useRef(null);
-  const [status, setStatus] = useState(`Connecting to ${label}…`);
-
-  useEffect(() => {
-    let disposed = false;
-    let viewer;
-    const token = localStorage.getItem("authToken");
-    const connect = async () => {
-      const [{ default: RFB }, { password }] = await Promise.all([
-        import("@novnc/novnc"),
-        apiRequest(credentialsPath),
-      ]);
-      if (disposed) return;
-      const url = new URL(socketPath, window.location.href);
-      url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      viewer = new RFB(screen.current, url.href, {
-        credentials: { password },
-        wsProtocols: ["diskless-auth", token],
-      });
-      viewer.scaleViewport = true;
-      viewer.addEventListener("connect", () => {
-        if (!disposed) setStatus(`Connected to ${label}`);
-      });
-      viewer.addEventListener("disconnect", (event) => {
-        if (!disposed) setStatus(event.detail.clean ? "Console disconnected" : `Could not connect to UltraVNC on ${label}`);
-      });
-    };
-    void connect().catch((error) => {
-      if (!disposed) setStatus(error?.message || `Could not open the ${label} console`);
-    });
-    return () => {
-      disposed = true;
-      viewer?.disconnect();
-    };
-  }, [credentialsPath, socketPath, label]);
+  const { screen, status } = useVncViewer({ credentialsPath, socketPath, label });
 
   return (
     <section aria-label={`${label} console`} className="space-y-2">
