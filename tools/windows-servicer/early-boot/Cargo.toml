@@ -1,0 +1,25 @@
+[package]
+name = "diskless-early-boot"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Boot-stage program that applies a diskless client's name and address"
+
+# Kept apart from the servicer: this program runs before Win32 exists, so it is
+# `no_std`, imports only ntdll.dll, and needs its own linker settings.
+[workspace]
+
+[[bin]]
+name = "diskless-early-boot"
+path = "src/main.rs"
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

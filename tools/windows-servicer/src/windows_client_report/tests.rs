@@ -276,3 +276,15 @@ fn child_process_timeout_kills_a_hung_command() {
     assert!(error.to_string().contains("timeout"));
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn early_boot_status_is_read_from_reg_output() {
+    let output =
+        "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\X\r\n    EarlyBootStatus    REG_DWORD    0x7\r\n\r\n";
+    let status = parse_early_boot_status(output).unwrap();
+    assert_eq!(
+        describe_early_boot_status(status),
+        "early boot: firmware table yes, computer name set yes, address pinned no"
+    );
+    assert_eq!(parse_early_boot_status("ERROR"), None);
+}

@@ -369,7 +369,7 @@ impl InstallationService {
     }
     /// Booted clients reach the scoped installer API on the enrollment
     /// listener, not on the Apache vhost that serves kernel and initrd files.
-    fn installer_api_base(settings: &crate::core::config::Settings) -> String {
+    pub(crate) fn installer_api_base(settings: &crate::core::config::Settings) -> String {
         format!(
             "http://{}:{}",
             settings.http.server_ip,

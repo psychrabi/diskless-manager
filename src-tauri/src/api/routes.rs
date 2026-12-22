@@ -30,6 +30,7 @@ use crate::api::handlers::{
     client_network_diagnostics,
     client_personalization::{delete_personalization, get_personalization, put_personalization},
     client_storage::delete_client_writeback,
+    client_tools::add_client_tools,
     clients::{create_client, exit_legacy_super, request_inventory_boot},
     clients_v2::{get_client, get_client_boot_handoff, get_client_boot_history, list_clients},
     config::get_config,
@@ -131,6 +132,9 @@ fn request_timeout_for(path: &str) -> Duration {
             Duration::from_secs(900)
         }
         path if path.starts_with("/api/clients/") && path.contains("/super/") => {
+            Duration::from_secs(900)
+        }
+        path if path.starts_with("/api/images/") && path.ends_with("/client-tools") => {
             Duration::from_secs(900)
         }
         _ => Duration::from_secs(300),
@@ -486,6 +490,7 @@ fn image_routes() -> Router<AppState> {
         .route("/api/images/copies", get(list_copies))
         .route("/api/images/copies/{job_id}/cancel", post(cancel_copy))
         .route("/api/images/{id}/copy", post(copy_image))
+        .route("/api/images/{id}/client-tools", post(add_client_tools))
         .route(
             "/api/images/{id}/snapshots",
             post(create_snapshot).get(get_snapshots),

@@ -146,9 +146,19 @@ Service mode refuses `installation_verification = true`, because that report
 path can shut the machine down. Keep verification on the one-shot
 `report-client` path.
 
+## Boot-stage program
+
+`early-boot/` builds `diskless-early-boot.exe`, a separate native-subsystem
+program with no dependencies. Windows runs it before services and the sign-in
+screen to apply a diskless client's computer name and address. It cannot be
+started from a desktop. See
+[remote consoles](../../docs/architecture/REMOTE-CONSOLE.md#add-the-console-and-client-setup-to-an-image).
+
 ## Build and checks
 
 ```powershell
+cargo build --release --locked --manifest-path tools\windows-servicer\early-boot\Cargo.toml
+cargo test --locked --manifest-path tools\windows-servicer\early-boot\Cargo.toml
 cargo build --release --locked --manifest-path tools\windows-servicer\Cargo.toml
 cargo test --locked --manifest-path tools\windows-servicer\Cargo.toml
 cargo clippy --locked --manifest-path tools\windows-servicer\Cargo.toml --all-targets --all-features -- -D warnings

@@ -54,6 +54,9 @@ jobs:
           cargo fmt --manifest-path tools/windows-servicer/Cargo.toml -- --check
           cargo test --locked --manifest-path tools/windows-servicer/Cargo.toml
           cargo clippy --locked --manifest-path tools/windows-servicer/Cargo.toml --all-targets -- -D warnings
+          cargo fmt --manifest-path tools/windows-servicer/early-boot/Cargo.toml -- --check
+          cargo test --locked --manifest-path tools/windows-servicer/early-boot/Cargo.toml
+          cargo clippy --locked --manifest-path tools/windows-servicer/early-boot/Cargo.toml --all-targets -- -D warnings
 
       - name: Cargo check
         run: cargo check --manifest-path src-tauri/Cargo.toml
@@ -74,14 +77,21 @@ jobs:
           components: clippy
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./tools/windows-servicer -> target"
+          workspaces: |
+            ./tools/windows-servicer -> target
+            ./tools/windows-servicer/early-boot -> target
       - name: Test and lint Windows client
         run: |
           cargo test --locked --manifest-path tools/windows-servicer/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo clippy --locked --manifest-path tools/windows-servicer/Cargo.toml --all-targets --all-features -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --manifest-path tools/windows-servicer/early-boot/Cargo.toml -- -D warnings
       - name: Build Windows release binaries
-        run: cargo build --release --locked --manifest-path tools/windows-servicer/Cargo.toml
+        run: |
+          cargo build --release --locked --manifest-path tools/windows-servicer/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path tools/windows-servicer/early-boot/Cargo.toml
       - name: Package Windows client and servicing helper
         shell: pwsh
         run: ./tools/windows-servicer/package.ps1

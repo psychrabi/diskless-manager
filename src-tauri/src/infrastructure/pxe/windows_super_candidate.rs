@@ -1,9 +1,11 @@
-//! Read-only check that a detached Super-session candidate holds a cleanly
-//! shut-down Windows installation before it is saved.
+//! Private `ntfs-3g` mounts of a detached clone's Windows volume, and the
+//! read-only check that a Super-session candidate holds a cleanly shut-down
+//! installation before it is saved.
 //!
-//! The candidate's NTFS volumes are mounted read-only with `ntfs-3g`; nothing
-//! on them is written. A volume whose unmount fails is left mounted and its
-//! path is reported for manual recovery rather than cleaned up recursively.
+//! Only [`VolumeAccess::ReadWrite`] callers can write to a volume, and they must
+//! set the Windows permissions of files they create. A volume whose unmount
+//! fails is left mounted and its path is reported for manual recovery rather
+//! than cleaned up recursively.
 
 use crate::infrastructure::image::ImageBackend;
 use anyhow::{bail, Context, Result};
@@ -14,7 +16,7 @@ use std::process::Command;
 pub(crate) fn verify_super_candidate(backend: &dyn ImageBackend, clone: &str) -> Result<()> {
     backend.settle_device_changes()?;
     anyhow::ensure!(
-        inspect_windows_clone(backend, clone, verify_super_volume)?,
+        with_windows_volume(backend, clone, VolumeAccess::ReadOnly, verify_super_volume)?,
         "no Windows installation was found on the candidate"
     );
     Ok(())
@@ -30,9 +32,29 @@ fn verify_super_volume(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn inspect_windows_clone(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VolumeAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl VolumeAccess {
+    /// `norecover` refuses a volume Windows did not close cleanly instead of
+    /// discarding its journal.
+    fn mount_options(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "ro,norecover,noatime,nodev,nosuid,noexec",
+            Self::ReadWrite => "rw,norecover,noatime,nodev,nosuid,noexec",
+        }
+    }
+}
+
+/// Mount the clone's Windows volume privately and run `inspect` on it. Returns
+/// false when no volume holds Windows or `inspect` declined the one that does.
+pub(crate) fn with_windows_volume(
     backend: &dyn ImageBackend,
     clone: &str,
+    access: VolumeAccess,
     inspect: impl Fn(&Path) -> Result<bool>,
 ) -> Result<bool> {
     let probe = backend
@@ -60,9 +82,9 @@ fn inspect_windows_clone(
         } else {
             Path::new("/dev").join(&partition.name)
         };
-        if let Err(error) = mount_read_only(&device, mount.path()) {
+        if let Err(error) = mount_volume(&device, mount.path(), access) {
             log::debug!(
-                "could not mount Windows inspection partition '{}' read-only: {error:#}",
+                "could not mount Windows inspection partition '{}': {error:#}",
                 device.display()
             );
             mount_error.get_or_insert(error);
@@ -73,7 +95,7 @@ fn inspect_windows_clone(
         } else {
             Ok(false)
         };
-        let unmount = unmount_read_only(mount.path());
+        let unmount = unmount_volume(mount.path());
         let unmount = if let Err(error) = unmount {
             // Do not let TempDir recursively clean a still-mounted volume.
             // Retain the path alongside the clone for manual recovery.
@@ -98,15 +120,16 @@ fn inspect_windows_clone(
         }
     }
     match mount_error {
-        Some(error) => Err(error
-            .context("no NTFS volume of the selected Windows snapshot could be mounted read-only")),
+        Some(error) => {
+            Err(error.context("no NTFS volume of the selected Windows snapshot could be mounted"))
+        }
         None => Ok(false),
     }
 }
 
-fn mount_read_only(device: &Path, mountpoint: &Path) -> Result<()> {
+fn mount_volume(device: &Path, mountpoint: &Path, access: VolumeAccess) -> Result<()> {
     let output = Command::new("ntfs-3g")
-        .args(["-o", "ro,norecover,noatime,nodev,nosuid,noexec"])
+        .args(["-o", access.mount_options()])
         .arg(device)
         .arg(mountpoint)
         .output()
@@ -121,11 +144,23 @@ fn mount_read_only(device: &Path, mountpoint: &Path) -> Result<()> {
     Ok(())
 }
 
-fn unmount_read_only(mountpoint: &Path) -> Result<()> {
-    let output = Command::new("umount")
-        .arg(mountpoint)
-        .output()
-        .context("failed to execute umount")?;
+/// Unmount, waiting briefly for device probes that still hold a fresh mount.
+fn unmount_volume(mountpoint: &Path) -> Result<()> {
+    const ATTEMPTS: u32 = 5;
+    let unmount = || {
+        Command::new("umount")
+            .arg(mountpoint)
+            .output()
+            .context("failed to execute umount")
+    };
+    let mut output = unmount()?;
+    for _ in 1..ATTEMPTS {
+        if output.status.success() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        output = unmount()?;
+    }
     if output.status.success() {
         return Ok(());
     }

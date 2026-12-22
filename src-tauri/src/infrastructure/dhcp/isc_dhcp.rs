@@ -8,6 +8,8 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct BootReservation {
     pub client_name: String,
+    /// Windows computer name passed to the client through the iBFT.
+    pub computer_name: Option<String>,
     pub mac: String,
     pub ip: String,
     pub target_iqn: String,
@@ -65,6 +67,7 @@ pub(crate) fn render_client_ipxe(reservation: &BootReservation) -> String {
         Some(SuperBootReservation::WorkingClone) | None => {
             crate::infrastructure::pxe::render_client_script_for_boot(
                 &reservation.client_name,
+                reservation.computer_name.as_deref(),
                 &reservation.target_iqn,
                 80,
                 true,

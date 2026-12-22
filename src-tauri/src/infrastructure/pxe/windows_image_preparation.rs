@@ -811,8 +811,8 @@ fn installed_driver_binary(windows: &Path, path: &str) -> bool {
         .is_ok_and(|binary| binary.starts_with(windows) && binary.is_file())
 }
 
-const REPORTER_SERVICE: &str = "DisklessManagerReporter";
-const REPORTER_IMAGE_PATH: &str = r#""%ProgramFiles%\Diskless Manager\diskless-windows-servicer.exe" report-service "%ProgramData%\Diskless Manager\client-report.json""#;
+pub(crate) const REPORTER_SERVICE: &str = "DisklessManagerReporter";
+pub(crate) const REPORTER_IMAGE_PATH: &str = r#""%ProgramFiles%\Diskless Manager\diskless-windows-servicer.exe" report-service "%ProgramData%\Diskless Manager\client-report.json""#;
 
 fn install_reporter(
     image_root: &Path,

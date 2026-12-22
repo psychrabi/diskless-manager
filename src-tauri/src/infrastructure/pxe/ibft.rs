@@ -5,7 +5,8 @@
 //! 48. The control block is a 6-byte common block header, a 16-bit extensions
 //! count, and a list of 16-bit offsets from the table start. NIC block type 3 is
 //! 102 bytes long; its 6-byte MAC address sits at byte 90 after the IPv6
-//! address, gateway, DNS, DHCP and VLAN fields.
+//! address, gateway, DNS, DHCP and VLAN fields, and its host-name reference
+//! follows at byte 98.
 //!
 //! Firmware occasionally spells the signature `IBFT` (the ACPI name) instead
 //! of `iBFT` (the original specification and iPXE spelling), so both are
@@ -13,7 +14,7 @@
 //! ignored, while a damaged control block or conflicting boot selections are
 //! reported as errors.
 
-use std::fmt;
+use core::fmt;
 
 const ACPI_HEADER_LEN: usize = 36;
 const IBFT_RESERVED_LEN: usize = 12;
@@ -21,10 +22,18 @@ const CONTROL_OFFSET: usize = ACPI_HEADER_LEN + IBFT_RESERVED_LEN;
 const BLOCK_HEADER_LEN: usize = 6;
 const CONTROL_FIXED_LEN: usize = BLOCK_HEADER_LEN + 2;
 const NIC_BLOCK_LEN: usize = 102;
+const NIC_IP_OFFSET: usize = 6;
+const NIC_PREFIX_OFFSET: usize = 22;
+const NIC_GATEWAY_OFFSET: usize = 24;
+const NIC_DNS_OFFSETS: [usize; 2] = [40, 56];
 const NIC_MAC_OFFSET: usize = 90;
+const NIC_HOSTNAME_OFFSET: usize = 98;
+const TARGET_BLOCK_LEN: usize = 54;
+const TARGET_NAME_OFFSET: usize = 34;
 
 const BLOCK_TYPE_CONTROL: u8 = 1;
 const BLOCK_TYPE_NIC: u8 = 3;
+const BLOCK_TYPE_TARGET: u8 = 4;
 const BLOCK_FLAG_VALID: u8 = 0x01;
 const BLOCK_FLAG_BOOT_SELECTED: u8 = 0x02;
 
@@ -93,12 +102,21 @@ fn block_at(table: &[u8], offset: usize) -> Option<(BlockHeader, usize)> {
     ))
 }
 
-/// Parse an iBFT table and return its unique boot NIC MAC, if one is known.
-///
-/// A boot-selected NIC wins even when other valid NIC blocks are present. When
-/// no block carries the boot-selected flag, exactly one distinct valid non-zero
-/// MAC must be present. Duplicate entries for the same MAC count as one NIC.
-pub fn boot_mac(table: &[u8]) -> Result<Option<[u8; 6]>, IbftError> {
+/// The firmware's configuration of the boot NIC. Absent or non-IPv4 addresses
+/// are `None`; the host name is empty when firmware supplied none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootNic<'a> {
+    pub mac: [u8; 6],
+    pub ip: Option<[u8; 4]>,
+    pub prefix: u8,
+    pub gateway: Option<[u8; 4]>,
+    pub dns: [Option<[u8; 4]>; 2],
+    pub hostname: &'a [u8],
+}
+
+/// Validate the table header; return the declared table and its control
+/// block's list of 16-bit structure offsets.
+fn structure_offsets(table: &[u8]) -> Result<(&[u8], &[u8]), IbftError> {
     if table.len() < 4 {
         return Err(IbftError::TruncatedTable);
     }
@@ -117,72 +135,112 @@ pub fn boot_mac(table: &[u8]) -> Result<Option<[u8; 6]>, IbftError> {
         return Err(IbftError::TruncatedTable);
     }
     let table = &table[..declared_len];
-
-    let (control, control_start) =
-        block_at(table, CONTROL_OFFSET).ok_or(IbftError::InvalidControlBlock)?;
+    let (control, start) = block_at(table, CONTROL_OFFSET).ok_or(IbftError::InvalidControlBlock)?;
     if control.kind != BLOCK_TYPE_CONTROL || usize::from(control.length) < CONTROL_FIXED_LEN {
         return Err(IbftError::InvalidControlBlock);
     }
-    let control_end = control_start + usize::from(control.length);
-    let mut selected: Option<[u8; 6]> = None;
-    let mut valid: Vec<[u8; 6]> = Vec::new();
-    let mut position = control_start + CONTROL_FIXED_LEN;
-    while position + 2 <= control_end {
-        let offset = usize::from(u16::from_le_bytes([table[position], table[position + 1]]));
-        position += 2;
-        if offset == 0 {
-            continue;
-        }
-        let Some((header, start)) = block_at(table, offset) else {
-            continue;
-        };
-        if header.kind != BLOCK_TYPE_NIC
-            || usize::from(header.length) < NIC_BLOCK_LEN
-            || header.flags & BLOCK_FLAG_VALID == 0
-        {
-            continue;
-        }
-        let mac_start = start + NIC_MAC_OFFSET;
-        let mac: [u8; 6] = table[mac_start..mac_start + 6]
-            .try_into()
-            .map_err(|_| IbftError::TruncatedTable)?;
+    Ok((
+        table,
+        &table[start + CONTROL_FIXED_LEN..start + usize::from(control.length)],
+    ))
+}
+
+/// Valid structures of one kind that are at least `minimum` bytes long.
+fn blocks<'a>(
+    table: &'a [u8],
+    offsets: &'a [u8],
+    kind: u8,
+    minimum: usize,
+) -> impl Iterator<Item = (BlockHeader, usize)> + 'a {
+    (0..offsets.len() / 2)
+        .map(|index| u16::from_le_bytes([offsets[index * 2], offsets[index * 2 + 1]]))
+        .map(usize::from)
+        .filter(|offset| *offset != 0)
+        .filter_map(move |offset| block_at(table, offset))
+        .filter(move |(header, _)| {
+            header.kind == kind
+                && usize::from(header.length) >= minimum
+                && header.flags & BLOCK_FLAG_VALID != 0
+        })
+}
+
+/// An IPv4-mapped address field, or `None` when it is unset or IPv6.
+fn ipv4_at(table: &[u8], offset: usize) -> Option<[u8; 4]> {
+    let field = table.get(offset..offset + 16)?;
+    let address = [field[12], field[13], field[14], field[15]];
+    (field[..10] == [0; 10] && field[10..12] == [0xff; 2] && address != [0; 4]).then_some(address)
+}
+
+/// A length and offset string reference; damaged references read as empty.
+fn string_at(table: &[u8], position: usize) -> &[u8] {
+    let word = |at: usize| usize::from(u16::from_le_bytes([table[at], table[at + 1]]));
+    let (length, offset) = (word(position), word(position + 2));
+    table.get(offset..offset + length).unwrap_or_default()
+}
+
+/// Return the unique boot NIC and its firmware configuration, if one is known.
+///
+/// A boot-selected NIC wins even when other valid NIC blocks are present. When
+/// no block carries the boot-selected flag, exactly one distinct valid non-zero
+/// MAC must be present. Duplicate entries for the same MAC count as one NIC.
+pub fn boot_nic(table: &[u8]) -> Result<Option<BootNic<'_>>, IbftError> {
+    let (table, offsets) = structure_offsets(table)?;
+    let mut selected: Option<BootNic<'_>> = None;
+    let mut only: Option<BootNic<'_>> = None;
+    let mut ambiguous = false;
+    for (header, start) in blocks(table, offsets, BLOCK_TYPE_NIC, NIC_BLOCK_LEN) {
+        let mut mac = [0; 6];
+        mac.copy_from_slice(&table[start + NIC_MAC_OFFSET..start + NIC_MAC_OFFSET + 6]);
         if mac == [0; 6] {
             continue;
         }
+        let nic = BootNic {
+            mac,
+            ip: ipv4_at(table, start + NIC_IP_OFFSET),
+            prefix: table[start + NIC_PREFIX_OFFSET],
+            gateway: ipv4_at(table, start + NIC_GATEWAY_OFFSET),
+            dns: NIC_DNS_OFFSETS.map(|offset| ipv4_at(table, start + offset)),
+            hostname: string_at(table, start + NIC_HOSTNAME_OFFSET),
+        };
         if header.flags & BLOCK_FLAG_BOOT_SELECTED != 0 {
             match selected {
-                Some(existing) if existing != mac => {
+                Some(existing) if existing.mac != mac => {
                     return Err(IbftError::MultipleSelectedBootNics);
                 }
-                _ => selected = Some(mac),
+                _ => selected = Some(nic),
             }
         }
-        if !valid.contains(&mac) {
-            valid.push(mac);
+        match only {
+            Some(existing) => ambiguous |= existing.mac != mac,
+            None => only = Some(nic),
         }
     }
-
-    if let Some(mac) = selected {
-        return Ok(Some(mac));
-    }
-    match valid.as_slice() {
-        [] => Ok(None),
-        [mac] => Ok(Some(*mac)),
-        _ => Err(IbftError::AmbiguousBootNics),
+    match (selected, ambiguous) {
+        (Some(nic), _) => Ok(Some(nic)),
+        (None, true) => Err(IbftError::AmbiguousBootNics),
+        (None, false) => Ok(only),
     }
 }
 
-/// Format a MAC address as lowercase colon-separated hex.
-pub fn format_mac(mac: &[u8; 6]) -> String {
-    let mut text = String::with_capacity(17);
-    for (index, byte) in mac.iter().enumerate() {
-        if index > 0 {
-            text.push(':');
-        }
-        use std::fmt::Write as _;
-        let _ = write!(text, "{byte:02x}");
-    }
-    text
+/// The unique boot NIC's MAC address, if one is known.
+#[allow(dead_code)] // Used by the WinPE helper, not by every includer.
+pub fn boot_mac(table: &[u8]) -> Result<Option<[u8; 6]>, IbftError> {
+    Ok(boot_nic(table)?.map(|nic| nic.mac))
+}
+
+/// The iSCSI target name firmware booted from. `None` when no single target is
+/// boot-selected or the name is not text.
+#[allow(dead_code)] // Used by the Windows reporter, not by every includer.
+pub fn boot_target(table: &[u8]) -> Result<Option<&str>, IbftError> {
+    let (table, offsets) = structure_offsets(table)?;
+    let mut names = blocks(table, offsets, BLOCK_TYPE_TARGET, TARGET_BLOCK_LEN)
+        .filter(|(header, _)| header.flags & BLOCK_FLAG_BOOT_SELECTED != 0)
+        .filter_map(|(_, start)| {
+            core::str::from_utf8(string_at(table, start + TARGET_NAME_OFFSET)).ok()
+        })
+        .filter(|name| !name.is_empty());
+    let name = names.next();
+    Ok(name.filter(|name| names.all(|other| other == *name)))
 }
 
 #[cfg(test)]
@@ -232,6 +290,67 @@ mod tests {
         offset as u16
     }
 
+    fn append(table: &mut Vec<u8>, bytes: &[u8]) -> u16 {
+        let offset = table.len() as u16;
+        table.extend_from_slice(bytes);
+        let length = table.len() as u32;
+        table[4..8].copy_from_slice(&length.to_le_bytes());
+        offset
+    }
+
+    fn mapped(address: [u8; 4]) -> [u8; 16] {
+        let mut field = [0; 16];
+        field[10..12].fill(0xff);
+        field[12..].copy_from_slice(&address);
+        field
+    }
+
+    #[test]
+    fn firmware_network_settings_and_target_are_read() {
+        let mut fixture = table(b"iBFT");
+        let nic = usize::from(append_nic(&mut fixture, 0, 3, mac(1)));
+        set_offset(&mut fixture, 1, nic as u16);
+        let name = append(&mut fixture, b"PC001\0");
+        let ip = nic + NIC_IP_OFFSET;
+        fixture[ip..ip + 16].copy_from_slice(&mapped([192, 0, 2, 10]));
+        fixture[nic + NIC_PREFIX_OFFSET] = 24;
+        // An unset gateway is written as the mapped zero address.
+        let gateway = nic + NIC_GATEWAY_OFFSET;
+        fixture[gateway..gateway + 16].copy_from_slice(&mapped([0; 4]));
+        let dns = nic + NIC_DNS_OFFSETS[0];
+        fixture[dns..dns + 16].copy_from_slice(&mapped([192, 0, 2, 53]));
+        let host = nic + NIC_HOSTNAME_OFFSET;
+        fixture[host..host + 2].copy_from_slice(&5u16.to_le_bytes());
+        fixture[host + 2..host + 4].copy_from_slice(&name.to_le_bytes());
+
+        let iqn = b"iqn.2026-01.test:client.pc001";
+        let iqn_offset = append(&mut fixture, iqn);
+        let mut target = [0; TARGET_BLOCK_LEN];
+        target[0] = BLOCK_TYPE_TARGET;
+        target[2] = TARGET_BLOCK_LEN as u8;
+        target[5] = 3;
+        target[TARGET_NAME_OFFSET] = iqn.len() as u8;
+        target[TARGET_NAME_OFFSET + 2..TARGET_NAME_OFFSET + 4]
+            .copy_from_slice(&iqn_offset.to_le_bytes());
+        let target = append(&mut fixture, &target);
+        set_offset(&mut fixture, 2, target);
+
+        let parsed = boot_nic(&fixture).unwrap().unwrap();
+        assert_eq!(parsed.ip, Some([192, 0, 2, 10]));
+        assert_eq!(parsed.prefix, 24);
+        assert_eq!(parsed.gateway, None);
+        assert_eq!(parsed.dns, [Some([192, 0, 2, 53]), None]);
+        assert_eq!(parsed.hostname, b"PC001");
+        assert_eq!(
+            boot_target(&fixture),
+            Ok(Some("iqn.2026-01.test:client.pc001"))
+        );
+
+        // A string reference past the table is ignored, not read.
+        fixture[host + 2..host + 4].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(boot_nic(&fixture).unwrap().unwrap().hostname, b"");
+    }
+
     #[test]
     fn boot_selected_nic_wins_over_other_valid_nics() {
         let mut fixture = table(b"iBFT");
@@ -245,7 +364,6 @@ mod tests {
         set_offset(&mut fixture, 1, nic0);
         set_offset(&mut fixture, 3, nic1);
         assert_eq!(boot_mac(&fixture), Ok(Some(mac(2))));
-        assert_eq!(format_mac(&mac(0xab)), "02:00:00:00:00:ab");
     }
 
     #[test]

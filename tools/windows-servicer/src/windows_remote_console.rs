@@ -11,6 +11,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SERVICE_NAME: &str = "uvnc_service";
 const FIREWALL_RULE: &str = "Diskless Manager UltraVNC";
@@ -19,6 +20,10 @@ const PASSWORD_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs
 /// Classic VNC DES key `{23,82,107,6,35,78,88,7}` with each byte's bits
 /// reversed, as VNC's d3des applies it.
 const VNC_DES_KEY: [u8; 8] = [232, 74, 214, 96, 196, 114, 26, 224];
+
+/// Set once this process has started the console. Starting it again would
+/// change the password and drop an administrator who is already connected.
+static STARTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UltraVncFile {
@@ -129,7 +134,7 @@ fn http() -> Result<reqwest::blocking::Client> {
         .build()?)
 }
 
-/// Install, configure, register and start the client console.
+/// Install, configure, register and start the client console, once per process.
 ///
 /// `server_url` is the reporter's configured server; `target_iqn` is the
 /// client's own boot target, which the server uses to bind the registration.
@@ -139,6 +144,9 @@ pub fn ensure(
     target_iqn: &str,
     log: &dyn Fn(&str),
 ) -> Result<()> {
+    if STARTED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let base = server_url.trim().trim_end_matches('/');
     let client = http()?;
     let manifest: UltraVncManifest = serde_json::from_str(
@@ -223,13 +231,11 @@ pub fn ensure(
         .parse()
         .context("the server returned an invalid console address")?;
 
-    let ini = directory.join("ultravnc.ini");
-    std::fs::write(&ini, render_ini(&encode_password(&password)?, allowed_host))
-        .context("failed to write ultravnc.ini")?;
-    restrict_to_administrators(&ini)?;
+    write_config(&render_ini(&encode_password(&password)?, allowed_host))?;
     configure_firewall(&directory.join("winvnc.exe"), allowed_host)?;
     install_service(&directory.join("winvnc.exe"))?;
     run("sc.exe", &["start", SERVICE_NAME]).context("failed to start the UltraVNC service")?;
+    STARTED.store(true, Ordering::Relaxed);
     log(&format!(
         "console registered; accepting {allowed_host} only"
     ));
@@ -261,6 +267,8 @@ fn stop_service() -> Result<()> {
     bail!("the UltraVNC service did not stop")
 }
 
+/// Register the service for the reporter to start. Windows must not start it on
+/// its own: it would run with the previous boot's password.
 fn install_service(executable: &Path) -> Result<()> {
     let image_path = format!("\"{}\" -service", executable.display());
     if service_installed() {
@@ -272,7 +280,7 @@ fn install_service(executable: &Path) -> Result<()> {
                 "binPath=",
                 &image_path,
                 "start=",
-                "auto",
+                "demand",
             ],
         )
         .context("failed to update the UltraVNC service")?;
@@ -285,7 +293,7 @@ fn install_service(executable: &Path) -> Result<()> {
                 "binPath=",
                 &image_path,
                 "start=",
-                "auto",
+                "demand",
                 "DisplayName=",
                 "Diskless Manager UltraVNC",
             ],
@@ -295,21 +303,56 @@ fn install_service(executable: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Keep the obfuscated password readable by SYSTEM and Administrators only.
-fn restrict_to_administrators(path: &Path) -> Result<()> {
-    let path = path.display().to_string();
+/// Write the configuration UltraVNC runs with.
+///
+/// The service reads `%ProgramData%\UltraVNC\ultravnc.ini`. It copies the file
+/// beside `winvnc.exe` there only when none exists, so on a disk that survives
+/// a reboot that copy would keep the previous boot's password.
+fn write_config(ini: &str) -> Result<()> {
+    let program_data = std::env::var_os("ProgramData").context("ProgramData is not set")?;
+    let directory = PathBuf::from(program_data).join("UltraVNC");
+    std::fs::create_dir_all(&directory)
+        .context("failed to create the UltraVNC configuration directory")?;
+    // Any user can create folders here, so do not trust an existing one.
+    ensure!(
+        !std::fs::symlink_metadata(&directory)?
+            .file_type()
+            .is_symlink(),
+        "the UltraVNC configuration directory is a link"
+    );
+    restrict_to_administrators(&directory)?;
+    let path = directory.join("ultravnc.ini");
+    // Replace the file, which may still carry another owner's permissions.
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).context("failed to replace ultravnc.ini")
+        }
+        _ => {}
+    }
+    std::fs::write(&path, ini).context("failed to write ultravnc.ini")
+}
+
+/// Let only SYSTEM and administrators open a directory and its new files, so
+/// the obfuscated password stays private.
+fn restrict_to_administrators(directory: &Path) -> Result<()> {
+    let path = directory.display().to_string();
+    run("icacls.exe", &[&path, "/setowner", "*S-1-5-32-544"])
+        .context("failed to take ownership of the UltraVNC configuration directory")?;
+    // Drop permissions someone else may have set, then the inherited ones.
+    run("icacls.exe", &[&path, "/reset"])
+        .context("failed to reset the UltraVNC configuration directory")?;
     run(
         "icacls.exe",
         &[
             &path,
             "/inheritance:r",
             "/grant:r",
-            "*S-1-5-18:F",
+            "*S-1-5-18:(OI)(CI)F",
             "/grant:r",
-            "*S-1-5-32-544:F",
+            "*S-1-5-32-544:(OI)(CI)F",
         ],
     )
-    .context("failed to restrict ultravnc.ini")?;
+    .context("failed to restrict the UltraVNC configuration directory")?;
     Ok(())
 }
 

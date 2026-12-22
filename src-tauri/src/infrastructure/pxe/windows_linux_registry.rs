@@ -3,13 +3,14 @@
 //! Callers must serialize offline-hive mutations and run these methods on a blocking
 //! worker. No transaction logs are removed and dirty hives are never accepted.
 //!
-//! Only REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ and DWORD values are exposed.
-//! Other well-formed hex types are omitted, never exported back over the hive.
+//! Well-formed REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ and DWORD values are decoded.
+//! Everything else is exposed as raw bytes, never exported back over the hive.
 //! Paths are relative to SYSTEM, case-folded to lowercase, with no leading slash.
 //! This adapter checks REGF magic, minimum size and sequence equality, not the
 //! complete REGF cell graph. The trusted external tool validates hive internals.
 //! Callers own offline/ownership checks and must exclude concurrent writers.
-//! Atomic replacement preserves permission bits, not ownership, ACLs or xattrs.
+//! Atomic replacement preserves permission bits and, on NTFS, the Windows security
+//! descriptor; not Linux ownership or other xattrs.
 use super::windows_boot_arming::{RegistryArmChange, RegistryArmValue};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -188,6 +189,7 @@ impl LinuxRegistryHive {
             }
             let verified = checked_hive(stage.path())?;
             verified.set_permissions(metadata.permissions())?;
+            super::windows_acl::copy_permissions(hive, stage.path())?;
             verified.sync_all()?;
             let current = checked_hive(hive)?.metadata()?;
             if current.dev() != metadata.dev()
@@ -350,45 +352,41 @@ fn parse_value(input: &str) -> Result<Option<RegistryArmValue>> {
             bytes.push(u8::from_str_radix(byte, 16)?);
         }
     }
-    if !matches!(kind, 1 | 2 | 7) {
-        return Ok(Some(RegistryArmValue::Raw { kind, bytes }));
-    }
-    if bytes.len() % 2 != 0 {
-        bail!("odd UTF-16 registry byte count");
+    Ok(Some(
+        decode_text(kind, &bytes).unwrap_or(RegistryArmValue::Raw { kind, bytes }),
+    ))
+}
+
+/// Decode a well-formed string value. Windows and drivers store some strings
+/// without terminators or with stray data; those stay raw bytes, so one odd
+/// value elsewhere never makes a hive unreadable.
+fn decode_text(kind: u32, bytes: &[u8]) -> Option<RegistryArmValue> {
+    if !matches!(kind, 1 | 2 | 7) || bytes.len() % 2 != 0 {
+        return None;
     }
     let units: Vec<u16> = bytes
         .chunks_exact(2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
-    let mut text = String::from_utf16(&units).context("invalid registry UTF-16")?;
+    let text = String::from_utf16(&units).ok()?;
     if kind == 7 {
-        if !text.ends_with("\0\0") {
-            bail!("unterminated registry multi-string");
+        let text = text.strip_suffix("\0\0")?;
+        if text.is_empty() {
+            return Some(RegistryArmValue::MultiString(Vec::new()));
         }
-        text.truncate(text.len() - 2);
-        if !text.is_empty() && text.split('\0').any(str::is_empty) {
-            bail!("empty registry multi-string element");
-        }
-        let values = if text.is_empty() {
-            Vec::new()
-        } else {
-            text.split('\0').map(str::to_owned).collect()
-        };
-        Ok(Some(RegistryArmValue::MultiString(values)))
-    } else {
-        if !text.ends_with('\0') {
-            bail!("unterminated registry string");
-        }
-        text.pop();
-        if text.contains('\0') {
-            bail!("embedded NUL in registry string");
-        }
-        Ok(Some(if kind == 1 {
-            RegistryArmValue::String(text)
-        } else {
-            RegistryArmValue::ExpandString(text)
-        }))
+        let values: Vec<String> = text.split('\0').map(str::to_owned).collect();
+        return (!values.iter().any(String::is_empty))
+            .then_some(RegistryArmValue::MultiString(values));
     }
+    let text = text.strip_suffix('\0')?;
+    if text.contains('\0') {
+        return None;
+    }
+    Some(if kind == 1 {
+        RegistryArmValue::String(text.to_owned())
+    } else {
+        RegistryArmValue::ExpandString(text.to_owned())
+    })
 }
 
 fn parse_export(input: &str) -> Result<RegistryHiveSnapshot> {
@@ -609,7 +607,37 @@ mod tests {
             Some("a".into())
         );
         assert!(snapshot.key_exists("EMPTY"));
-        assert!(!snapshot.values["services\\example"].contains_key("binary"));
+        assert!(matches!(
+            &snapshot.values["services\\example"]["binary"],
+            RegistryArmValue::Raw { kind: 3, bytes } if bytes == &[0xff, 0]
+        ));
+    }
+
+    /// Windows hives hold strings like these; they must stay readable, and must
+    /// never pass for the well-formed text a change is verified against.
+    #[test]
+    fn keeps_badly_stored_strings_as_raw_bytes() {
+        for (stored, kind, expected) in [
+            ("hex(1):00", 1, vec![0u8]),
+            ("hex(1):61,00", 1, vec![0x61, 0]),
+            (
+                "hex(1):61,00,00,00,62,00,00,00",
+                1,
+                vec![0x61, 0, 0, 0, 0x62, 0, 0, 0],
+            ),
+            ("hex(2):00,d8,00,00", 2, vec![0, 0xd8, 0, 0]),
+            ("hex(7):61,00,00,00", 7, vec![0x61, 0, 0, 0]),
+        ] {
+            let snapshot = parse_export(&format!("[\\A]\n\"x\"={stored}\n")).unwrap();
+            assert!(
+                matches!(
+                    &snapshot.values["a"]["x"],
+                    RegistryArmValue::Raw { kind: k, bytes } if *k == kind && *bytes == expected
+                ),
+                "{stored}"
+            );
+            assert_eq!(snapshot.string("A", "x"), None);
+        }
     }
 
     #[test]
@@ -617,10 +645,6 @@ mod tests {
         for input in [
             "[\\A]\n\"x\"=dword:100000000",
             "[\\A]\n\"x\"=dword:no",
-            "[\\A]\n\"x\"=hex(1):00",
-            "[\\A]\n\"x\"=hex(1):61,00",
-            "[\\A]\n\"x\"=hex(2):00,d8,00,00",
-            "[\\A]\n\"x\"=hex(7):61,00,00,00",
             "[\\A]\n\"x\"=hex(1):zz,00",
             "[\\A]\n\"x\"=hex(1)00,00",
             "[\\A]\n\"x\"=\"unterminated",

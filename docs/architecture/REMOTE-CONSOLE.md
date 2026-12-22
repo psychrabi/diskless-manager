@@ -27,8 +27,12 @@ change the URL, digest, version and file list together.
 
 ## Windows client console
 
-The Diskless Manager reporter service, which managed servicing installs into
-committed images, sets up the console on every boot:
+The Diskless Manager reporter service sets up the console on every boot, before
+anyone signs in. Managed servicing installs the reporter into committed images;
+**Images > Add UltraVNC and client setup** adds it to any other Windows image
+(see [client setup](#add-the-console-and-client-setup-to-an-image)). The service
+starts the console first, using the iSCSI target named by the firmware table,
+and only then collects its driver report:
 
 1. Downloads any UltraVNC file that differs from the server manifest into
    `%ProgramFiles%\Diskless Manager\UltraVNC`, verifying each SHA-256.
@@ -36,13 +40,52 @@ committed images, sets up the console on every boot:
    `POST /api/pxe/remote-console/register`. The server accepts the
    registration only from an address that holds a live iSCSI session on the
    client's own target. It replies with the boot server address.
-3. Writes `ultravnc.ini` (readable by SYSTEM and Administrators only) and adds
+3. Writes `%ProgramData%\UltraVNC\ultravnc.ini`, the file the UltraVNC service
+   reads, in a directory only SYSTEM and Administrators can open. It also adds
    the firewall rule "Diskless Manager UltraVNC". Both admit only the boot
    server address.
-4. Installs and starts the `uvnc_service` service.
+4. Installs and starts the `uvnc_service` service. Its start type is manual, so
+   Windows never starts it with the previous boot's password.
 
 A console failure is logged in the reporter log and never blocks the driver
 report. Images without the reporter have no client console.
+
+## Add the console and client setup to an image
+
+An administrator chooses **Add UltraVNC and client setup** on a Windows image.
+The server clones the image's snapshot, writes to the clone's offline volume and
+publishes it as a new image; the source image is not changed. The new image
+contains the UltraVNC files, the reporter service, and `diskless-early-boot.exe`.
+
+`diskless-early-boot.exe` runs from `BootExecute`, before Windows starts its
+services or shows the sign-in screen. It reads the iSCSI Boot Firmware Table
+that iPXE leaves in memory and, for the options chosen, sets:
+
+- **Computer name**: the name in the client's Windows identity settings, or one
+  derived from the client's name. It applies to the same boot. Domain members
+  keep their name.
+- **Static address**: the address the client booted with, its subnet mask and
+  DNS servers, and the gateway from the server's DHCP settings. The boot script
+  hides the gateway from the firmware table, so the image stores it. If the
+  gateway changes, add the setup to the image again.
+
+Windows binds the network driver before `BootExecute`, so on an iSCSI boot the
+firmware's address is active at once, and the stored static address replaces
+the DHCP configuration from the next boot. For the same reason:
+
+- After a client's reservation changes, a client that keeps its disk also holds
+  its old address for one boot.
+- Do not make an image from a client whose address was pinned. Every client
+  would start its first boot with that address.
+- An adapter that Windows has not installed yet is pinned on the second boot.
+
+Requirements: `diskless-windows-servicer.exe` and `diskless-early-boot.exe` in
+`<boot root>/tools/windows-servicer/`, the downloaded UltraVNC release,
+`ntfs-3g` and `hivexregedit` on the server, and a snapshot of a Windows that was
+shut down fully. The reporter log
+(`%ProgramData%\Diskless Manager\logs\client.log`) records what the boot-stage
+program did. The decision is recorded in
+[ADR 0014](../adr/0014-boot-stage-client-identity.md).
 
 ## Remote page
 

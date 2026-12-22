@@ -11,6 +11,7 @@ pub mod client_identity_update;
 pub mod client_network_diagnostics;
 pub mod client_personalization;
 pub mod client_storage;
+pub mod client_tools;
 pub mod clients;
 pub mod clients_v2;
 pub mod config;

@@ -168,6 +168,7 @@ pub async fn render_client_menu(
     settings: &crate::core::config::Settings,
     super_boot: Option<crate::infrastructure::dhcp::SuperBootReservation>,
     assigned_windows: bool,
+    computer_name: Option<String>,
 ) -> Result<String> {
     if super_boot.is_none() {
         if let Some(contents) = clients.boot_menu_backup(client.id.as_str()).await? {
@@ -207,6 +208,7 @@ pub async fn render_client_menu(
     };
     let reservation = crate::infrastructure::dhcp::BootReservation {
         client_name: client.name.clone(),
+        computer_name,
         mac: client.mac.to_string(),
         ip: client.ip.to_string(),
         target_iqn: target_iqn.to_string(),
@@ -459,8 +461,21 @@ pub async fn ensure_client_boot_ready(
     // recipe's boot commands and its disk-identity gate. A session that fails
     // validation denies boot instead of silently falling back to the generic
     // installer menu, which is bound to neither the client's disk size nor session.
-    let script =
-        render_client_menu(&clients, &client, &settings, super_boot, assigned_windows).await?;
+    // A computer name chosen for this client wins over one made from its name.
+    let computer_name =
+        crate::application::client_personalization::load(&state.db_pool, id.as_str())
+            .await?
+            .and_then(|stored| stored.plan.computer_name)
+            .or_else(|| crate::infrastructure::pxe::derive_computer_name(&client.name));
+    let script = render_client_menu(
+        &clients,
+        &client,
+        &settings,
+        super_boot,
+        assigned_windows,
+        computer_name,
+    )
+    .await?;
     let fingerprint =
         crate::application::client_lifecycle::lifecycle_fingerprint(state, &client).await?;
     sqlx::query("INSERT INTO client_offline_resets(client_id, fingerprint, offline_since, completed, failures, retry_after, last_error) VALUES (?, ?, NULL, 0, 0, 0, NULL) ON CONFLICT(client_id) DO UPDATE SET fingerprint = excluded.fingerprint, offline_since = NULL, completed = 0, failures = 0, retry_after = 0, last_error = NULL")
@@ -635,9 +650,10 @@ mod tests {
             tokio::fs::write(&menu, "#!ipxe\necho custom boot menu\n")
                 .await
                 .unwrap();
-            let script = super::render_client_menu(&clients, &client, &settings, Some(boot), false)
-                .await
-                .unwrap();
+            let script =
+                super::render_client_menu(&clients, &client, &settings, Some(boot), false, None)
+                    .await
+                    .unwrap();
             let custom = tokio::fs::read_to_string(&menu).await.unwrap();
             assert!(script.contains(expected), "{script}");
             assert!(custom.contains("custom boot menu"), "{custom}");

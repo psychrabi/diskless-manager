@@ -27,6 +27,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// an iSCSI session or the network may not be settled immediately after boot.
 pub const REPORT_ATTEMPTS: usize = 6;
 pub const REPORT_RETRY_DELAY: Duration = Duration::from_secs(10);
+#[cfg(windows)]
+const EARLY_CONSOLE_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
 /// Identity and inventory posted to `/api/pxe/network-drivers/reports`.
@@ -374,6 +376,74 @@ pub fn run_report_client(config_path: &Path) -> Result<()> {
         Err(error) => log.write(&format!("client report failed: {error:#}")),
     }
     result
+}
+
+/// Start the console as early as the boot service can, so it is available at
+/// the logon screen. The target comes from firmware instead of the PowerShell
+/// inventory, which needs services that start later. The report flow starts
+/// the console itself when this attempt fails or firmware names no target.
+#[cfg(windows)]
+pub(crate) fn start_boot_console(config_path: &Path) {
+    let log = ClientLog::for_config(config_path);
+    log_early_boot_status(&log);
+    let config = match ReporterConfig::load(config_path) {
+        // A verification boot ends in a shutdown and needs no console.
+        Ok(config) if config.installation_verification => return,
+        Ok(config) => config,
+        Err(error) => return log.write(&format!("early console skipped: {error:#}")),
+    };
+    let target = match crate::winpe_boot_nic::read_ibft_boot_target() {
+        Ok(Some(target)) => target,
+        Ok(None) => return log.write("early console skipped: firmware names no iSCSI target"),
+        Err(error) => return log.write(&format!("early console skipped: {error:#}")),
+    };
+    let started = retry_report(REPORT_ATTEMPTS, EARLY_CONSOLE_RETRY_DELAY, || {
+        crate::windows_remote_console::ensure(
+            &config.server_url,
+            config.client_id.as_deref(),
+            &target,
+            &|message| log.write(message),
+        )
+    });
+    if let Err(error) = started {
+        log.write(&format!("early console unavailable: {error:#}"));
+    }
+}
+
+/// Record what the boot-stage program did; it has no log of its own.
+#[cfg(windows)]
+fn log_early_boot_status(log: &ClientLog) {
+    let query = run_bounded(
+        "reg.exe",
+        &[
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Diskless Manager",
+            "/v",
+            "EarlyBootStatus",
+        ],
+    );
+    // Images without the boot-stage program have no such value.
+    if let Some(status) = query.ok().as_deref().and_then(parse_early_boot_status) {
+        log.write(&describe_early_boot_status(status));
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_early_boot_status(output: &str) -> Option<u32> {
+    let value = output.split("REG_DWORD").nth(1)?.trim();
+    u32::from_str_radix(value.strip_prefix("0x")?, 16).ok()
+}
+
+/// Bits are defined by `STATUS_*` in `early-boot/src/native.rs`.
+#[cfg(any(windows, test))]
+fn describe_early_boot_status(status: u32) -> String {
+    let yes = |bit: u32| if status & bit != 0 { "yes" } else { "no" };
+    format!(
+        "early boot: firmware table {}, computer name set {}, address pinned {}",
+        yes(2),
+        yes(4),
+        yes(8)
+    )
 }
 
 /// Collect the live boot flag without exporting drivers or claiming a boot test.

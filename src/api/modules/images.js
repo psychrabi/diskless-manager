@@ -39,6 +39,14 @@ export async function copyImage(id, name) {
   });
 }
 
+/** Publish a copy of a Windows image with UltraVNC and boot-time setup added. */
+export async function addClientTools(id, request) {
+  return apiRequest(`/api/images/${encodeURIComponent(id)}/client-tools`, {
+    method: "POST",
+    body: JSON.stringify(request),
+  });
+}
+
 /** Running and recently finished image copies. */
 export async function listImageCopies() {
   return apiRequest("/api/images/copies");

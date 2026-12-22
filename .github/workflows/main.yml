@@ -150,10 +150,15 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./tools/windows-servicer -> target"
+          workspaces: |
+            ./tools/windows-servicer -> target
+            ./tools/windows-servicer/early-boot -> target
 
       - name: Build Windows servicing helper
-        run: cargo build --release --locked --manifest-path tools/windows-servicer/Cargo.toml
+        run: |
+          cargo build --release --locked --manifest-path tools/windows-servicer/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path tools/windows-servicer/early-boot/Cargo.toml
 
       - name: Package Windows client and servicing helper
         shell: pwsh
@@ -171,7 +176,7 @@ jobs:
         with:
           name: diskless-windows-servicer
           # A wildcard flattens the staging directory, so the downloaded
-          # artifact has both files at its root for hashing and publishing.
+          # artifact has every file at its root for hashing and publishing.
           path: tools/windows-servicer/target/servicer-artifact/*
           if-no-files-found: error
 
@@ -213,7 +218,7 @@ jobs:
           # downloaded release asset from a single directory.
           {
             (cd server-archive && sha256sum diskless-manager-linux-x86_64.tar.gz)
-            (cd windows-servicer && sha256sum diskless-windows-servicer.exe install.ps1)
+            (cd windows-servicer && sha256sum diskless-windows-servicer.exe diskless-early-boot.exe install.ps1)
             (cd windows-client && sha256sum diskless-windows-client.zip)
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -223,6 +228,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "${{ github.ref_name }}" windows-servicer/diskless-windows-servicer.exe --clobber
+          gh release upload "${{ github.ref_name }}" windows-servicer/diskless-early-boot.exe --clobber
           gh release upload "${{ github.ref_name }}" windows-servicer/install.ps1 --clobber
           gh release upload "${{ github.ref_name }}" SHA256SUMS.txt --clobber
 

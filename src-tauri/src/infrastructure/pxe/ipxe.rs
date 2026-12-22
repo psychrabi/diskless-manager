@@ -56,6 +56,32 @@ pub fn client_script_slug(client_name: &str) -> String {
     }
 }
 
+/// Windows computer name for a client, made from its display name.
+///
+/// Characters NetBIOS does not allow become hyphens. A name over 15 characters
+/// keeps its start and gains four hash digits, so long names that differ only
+/// at the end stay distinct. `None` when no valid name can be made.
+#[must_use]
+pub fn derive_computer_name(client_name: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mapped: String = client_name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut name = mapped.trim_matches('-').to_owned();
+    if name.len() > 15 {
+        let digest = Sha256::digest(client_name.as_bytes());
+        name = format!(
+            "{}-{:02x}{:02x}",
+            name[..10].trim_end_matches('-'),
+            digest[0],
+            digest[1]
+        );
+    }
+    super::windows_personalization::normalize_computer_name(&name).ok()
+}
+
 /// Initiator identity sent by this client's iPXE boot script.
 pub fn client_initiator_iqn(client_name: &str) -> String {
     format!(
@@ -338,12 +364,13 @@ pub fn render_client_script_with_mode(
     ready: bool,
     chap: Option<&crate::infrastructure::iscsi::ChapCredentials>,
 ) -> String {
-    render_client_script_for_boot(client_name, target_iqn, http_port, ready, chap, false)
+    render_client_script_for_boot(client_name, None, target_iqn, http_port, ready, chap, false)
 }
 
 #[must_use]
 pub fn render_client_script_for_boot(
     client_name: &str,
+    computer_name: Option<&str>,
     target_iqn: &str,
     http_port: u16,
     ready: bool,
@@ -361,6 +388,12 @@ pub fn render_client_script_for_boot(
     let chap_settings = chap_settings(chap);
     let auto_pnp = render_auto_pnp_block();
     let initiator_iqn = client_initiator_iqn(client_name);
+
+    // iPXE copies `hostname` into the iBFT, where the boot-stage program in a
+    // serviced image reads it. A failure must not stop the boot.
+    let hostname = computer_name
+        .map(|name| format!("set hostname {name} ||\n"))
+        .unwrap_or_default();
 
     if !ready {
         return format!(
@@ -451,7 +484,7 @@ reboot
 :boot_windows
 set keep-san 1
 set ${{boot-nic}}/keep-san 1
-echo Booting Windows from iSCSI via sanboot...
+{hostname}echo Booting Windows from iSCSI via sanboot...
 # Preserve classless routes. Only omit the iBFT gateway after a direct attach.
 isset ${{${{boot-nic}}/121:hex}} && goto windows_routed ||
 isset ${{${{boot-nic}}/gateway}} || goto windows_routed
@@ -578,14 +611,22 @@ mod tests {
     fn every_winpe_boot_path_loads_the_complete_winpe_file_set() {
         let installer = render_client_script_for_boot(
             "PC001",
+            None,
             "iqn.2026-01.test:pc001",
             80,
             false,
             None,
             false,
         );
-        let menu =
-            render_client_script_for_boot("PC001", "iqn.2026-01.test:pc001", 80, true, None, false);
+        let menu = render_client_script_for_boot(
+            "PC001",
+            None,
+            "iqn.2026-01.test:pc001",
+            80,
+            true,
+            None,
+            false,
+        );
         let diagnostic = render_autoexec_ipxe(80);
 
         for (path, script) in [
@@ -603,6 +644,35 @@ mod tests {
                 "{path} boot fetches WinPE files outside the shared loader"
             );
         }
+    }
+
+    #[test]
+    fn computer_names_are_valid_and_distinct() {
+        assert_eq!(derive_computer_name("pc001").as_deref(), Some("PC001"));
+        assert_eq!(
+            derive_computer_name(" Lab_PC 7 ").as_deref(),
+            Some("LAB-PC-7")
+        );
+        let long = derive_computer_name("client-d843aea78ea7").unwrap();
+        assert!(
+            long.starts_with("CLIENT-D84-") && long.len() == 15,
+            "{long}"
+        );
+        assert_ne!(derive_computer_name("client-d843aea78ea8").unwrap(), long);
+        assert_eq!(derive_computer_name("___"), None);
+        assert_eq!(derive_computer_name("12345"), None);
+    }
+
+    #[test]
+    fn the_windows_boot_passes_the_computer_name_to_firmware() {
+        let script = |name| {
+            render_client_script_for_boot("pc001", name, "iqn.test:pc001", 80, true, None, true)
+        };
+        let named = script(Some("PC001"));
+        let windows = named.split(":boot_windows\n").nth(1).unwrap();
+        let name = windows.find("set hostname PC001 ||\n").unwrap();
+        assert!(name < windows.find("sanhook").unwrap());
+        assert!(!script(None).contains("set hostname"));
     }
 
     #[test]
@@ -828,7 +898,7 @@ mod tests {
     #[test]
     fn assigned_windows_boot_skips_the_menu_and_its_timeout() {
         let script =
-            render_client_script_for_boot("PC001", "iqn.example:pc001", 80, true, None, true);
+            render_client_script_for_boot("PC001", None, "iqn.example:pc001", 80, true, None, true);
         assert!(script.contains(":start\ngoto boot_windows\n"), "{script}");
         assert!(!script.contains("menu Diskless Boot Menu"), "{script}");
         assert!(!script.contains("choose --timeout"), "{script}");
@@ -839,8 +909,15 @@ mod tests {
 
     #[test]
     fn unassigned_or_non_windows_boot_still_offers_the_menu() {
-        let script =
-            render_client_script_for_boot("PC001", "iqn.example:pc001", 80, true, None, false);
+        let script = render_client_script_for_boot(
+            "PC001",
+            None,
+            "iqn.example:pc001",
+            80,
+            true,
+            None,
+            false,
+        );
         assert!(script.contains("menu Diskless Boot Menu"), "{script}");
         assert!(
             script.contains("choose --timeout 5000 --default boot_windows"),
@@ -850,8 +927,15 @@ mod tests {
 
     #[test]
     fn boot_scripts_use_http_only() {
-        let script =
-            render_client_script_for_boot("PC001", "iqn.example:pc001", 80, true, None, false);
+        let script = render_client_script_for_boot(
+            "PC001",
+            None,
+            "iqn.example:pc001",
+            80,
+            true,
+            None,
+            false,
+        );
         assert!(script.contains("set boot-url http://${next-server}"));
         assert!(!script.contains("https://"));
     }

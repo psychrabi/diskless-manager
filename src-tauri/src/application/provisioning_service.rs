@@ -18,6 +18,7 @@ fn boot_reservation(
 ) -> BootReservation {
     BootReservation {
         client_name: client.name.clone(),
+        computer_name: crate::infrastructure::pxe::derive_computer_name(&client.name),
         mac: client.mac.to_string(),
         ip: client.ip.to_string(),
         target_iqn: client
@@ -274,6 +275,7 @@ impl ProvisioningService {
 
         let reservation = BootReservation {
             client_name: client.name.clone(),
+            computer_name: crate::infrastructure::pxe::derive_computer_name(&client.name),
             mac: client.mac.to_string(),
             ip: client.ip.to_string(),
             target_iqn: storage.target_iqn().to_string(),

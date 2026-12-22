@@ -1,0 +1,93 @@
+import { Field, FieldContent, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { DialogFooter } from "@/components/ui/dialog";
+import { Input as TextInput } from "@/components/ui/input";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { addClientTools } from "@/api/modules/images";
+import { MonitorPlay } from "lucide-react";
+import z from "zod";
+import { Button, Modal } from "@/components/ui";
+import { useImageForm } from "./useImageForm";
+
+const schema = z.object({
+  source_snapshot: z.string().min(1, "Choose a snapshot"),
+  new_name: z.string().trim().min(1, "Enter a name for the new image"),
+  set_computer_name: z.boolean(),
+  static_address: z.boolean(),
+});
+
+const OPTIONS = [
+  {
+    field: "set_computer_name",
+    label: "Set the computer name at boot",
+    description: "Uses the name in the client's Windows identity settings, or the client's own name. Domain members keep their name.",
+  },
+  {
+    field: "static_address",
+    label: "Use the DHCP address as a static address",
+    description: "Windows keeps the address the client booted with, and the gateway from the server's DHCP settings.",
+  },
+];
+
+/** Publish a new image from a Windows snapshot with the client tools added. */
+export default function ClientToolsModal({ image, onClose }) {
+  const snapshots = image.snapshots ?? [];
+  const { register, formState: { errors, isSubmitting }, submit, close } = useImageForm({
+    schema,
+    defaultValues: {
+      source_snapshot: snapshots.at(-1)?.name ?? "",
+      new_name: `${image.name.split("/").pop()}-vnc`,
+      set_computer_name: true,
+      static_address: false,
+    },
+    save: (request) => addClientTools(image.id, request),
+    successMessage: ({ new_name }) => `${new_name} is ready to assign`,
+    failurePrefix: "Could not add UltraVNC",
+    onClose,
+  });
+
+  return (
+    <Modal isOpen onClose={isSubmitting ? () => {} : close} title="Add UltraVNC and client setup" size="xl">
+      <form onSubmit={submit} className="space-y-4">
+        <FieldDescription>
+          Creates a new image from a snapshot of {image.name}, which is not changed. UltraVNC starts
+          with Windows, so you can open a client from the Remote page at its sign-in screen.
+        </FieldDescription>
+        <Field>
+          <FieldLabel htmlFor="client-tools-snapshot">Snapshot</FieldLabel>
+          <NativeSelect id="client-tools-snapshot" className="w-full" {...register("source_snapshot")}>
+            {snapshots.map((snapshot) => (
+              <NativeSelectOption key={snapshot.name} value={snapshot.name}>{snapshot.name}</NativeSelectOption>
+            ))}
+          </NativeSelect>
+          {errors.source_snapshot && <FieldError>{errors.source_snapshot.message}</FieldError>}
+        </Field>
+        <Field>
+          <FieldLabel htmlFor="client-tools-name">New image name</FieldLabel>
+          <TextInput id="client-tools-name" {...register("new_name")} />
+          {errors.new_name && <FieldError>{errors.new_name.message}</FieldError>}
+        </Field>
+        {OPTIONS.map(({ field, label, description }) => (
+          <Field key={field} orientation="horizontal">
+            <input
+              id={`client-tools-${field}`}
+              type="checkbox"
+              className="mt-0.5 size-4 accent-primary"
+              aria-describedby={`client-tools-${field}-hint`}
+              {...register(field)}
+            />
+            <FieldContent>
+              <FieldLabel htmlFor={`client-tools-${field}`}>{label}</FieldLabel>
+              <FieldDescription id={`client-tools-${field}-hint`}>{description}</FieldDescription>
+            </FieldContent>
+          </Field>
+        ))}
+        <DialogFooter className="mt-6">
+          <Button type="submit" variant="primary" icon={MonitorPlay} disabled={isSubmitting}>
+            {isSubmitting ? "Creating image…" : "Create image"}
+          </Button>
+          <Button type="button" variant="ghost" onClick={close} disabled={isSubmitting}>Cancel</Button>
+        </DialogFooter>
+      </form>
+    </Modal>
+  );
+}

@@ -33,6 +33,7 @@ import {
   Terminal,
   Trash2,
   Monitor,
+  MonitorPlay,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -50,6 +51,7 @@ import ResizeImageModal from "./ResizeImageModal";
 import { SnapshotsList } from "./SnapshotsList";
 import ImageVersionModal from "./ImageVersionModal";
 import CopyImageModal from "./CopyImageModal";
+import ClientToolsModal from "./ClientToolsModal";
 import { cn } from "@/lib/utils";
 
 const isWindowsImage = (master) =>
@@ -107,6 +109,8 @@ function ImageActionDialog({ action, masters, onClose }) {
       return <ResizeImageModal openResizeModal setOpenResizeModal={onOpenChange} selectedImage={image} />;
     case "copy":
       return <CopyImageModal openCopyModal setOpenCopyModal={onOpenChange} selectedImage={image} />;
+    case "clientTools":
+      return <ClientToolsModal onClose={onClose} image={image} />;
     case "versions":
       return <ImageVersionModal openVersionModal setOpenVersionModal={onOpenChange} selectedImage={image} />;
     case "health":
@@ -311,6 +315,15 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                               <Copy />
                               Copy image
                             </DropdownMenuItem>
+                            {windows && (
+                              <DropdownMenuItem
+                                onClick={() => openAction("clientTools", master)}
+                                disabled={master.status !== "ready" || !master.snapshots?.length}
+                              >
+                                <MonitorPlay />
+                                Add UltraVNC and client setup
+                              </DropdownMenuItem>
+                            )}
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               variant="destructive"

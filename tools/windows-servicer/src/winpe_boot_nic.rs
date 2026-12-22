@@ -1,4 +1,5 @@
-//! Firmware iBFT boot-NIC discovery for the WinPE installer.
+//! Firmware iBFT discovery: the boot NIC for the WinPE installer, and the boot
+//! target for the client console.
 
 use anyhow::{anyhow, Result};
 
@@ -25,9 +26,28 @@ fn read_boot_mac_from_signatures(
                 String::from_utf8_lossy(signature)
             )
         })?;
-        return Ok(mac.map(|mac| crate::ibft::format_mac(&mac)));
+        return Ok(mac.map(|mac| format_mac(&mac)));
     }
     Ok(None)
+}
+
+/// Format a MAC address as lowercase colon-separated hex.
+fn format_mac(mac: &[u8; 6]) -> String {
+    let mut text = String::with_capacity(17);
+    for (index, byte) in mac.iter().enumerate() {
+        if index > 0 {
+            text.push(':');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// The iSCSI target firmware booted this Windows from, if any.
+#[cfg(windows)]
+pub(crate) fn read_ibft_boot_target() -> Result<Option<String>> {
+    windows::read_ibft_boot_target()
 }
 
 #[cfg(windows)]
@@ -37,7 +57,7 @@ pub(crate) fn read_ibft_boot_mac() -> Result<Option<String>> {
 
 #[cfg(windows)]
 mod windows {
-    use super::{firmware_table_id, read_boot_mac_from_signatures};
+    use super::{firmware_table_id, read_boot_mac_from_signatures, IBFT_SIGNATURES};
     use anyhow::{anyhow, ensure, Context, Result};
     use std::{io, ptr::null_mut};
     use windows_sys::Win32::System::SystemInformation::{
@@ -74,6 +94,17 @@ mod windows {
         }
         buffer.truncate(written as usize);
         Ok(Some(buffer))
+    }
+
+    pub(super) fn read_ibft_boot_target() -> Result<Option<String>> {
+        for signature in IBFT_SIGNATURES {
+            if let Some(table) = firmware_table(signature)? {
+                return crate::ibft::boot_target(&table)
+                    .map(|target| target.map(str::to_owned))
+                    .map_err(|error| anyhow!("iSCSI boot firmware table: {error}"));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn read_ibft_boot_mac() -> Result<Option<String>> {
