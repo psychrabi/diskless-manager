@@ -21,7 +21,18 @@ $sessions = @($connections | Select-Object -ExpandProperty InitiatorAddress -Uni
 if ($sessions.Count -ne 1) { throw 'Expected one iSCSI boot source address' }
 $ips = @(Get-NetIPAddress -IPAddress $sessions[0] -ErrorAction Stop)
 if ($ips.Count -ne 1) { throw 'Could not uniquely resolve iSCSI boot interface' }
-$a = @(Get-NetAdapter -InterfaceIndex $ips[0].InterfaceIndex -Physical)
+$a = @(Get-NetAdapter -InterfaceIndex $ips[0].InterfaceIndex -Physical -ErrorAction SilentlyContinue)
+if ($a.Count -eq 0) {
+    # Get-NetAdapter omits a boot NIC that took over the interface GUID of the
+    # image's previous adapter while that adapter's class entry still exists.
+    $a = @(Get-CimInstance Win32_NetworkAdapter -Filter "InterfaceIndex = $($ips[0].InterfaceIndex)" |
+        Where-Object { $_.PNPDeviceID -like 'PCI\*' -and $_.MACAddress } |
+        Select-Object @{ n = 'Name'; e = { $_.NetConnectionID } },
+            @{ n = 'MacAddress'; e = { $_.MACAddress -replace ':', '-' } },
+            @{ n = 'InterfaceDescription'; e = { $_.Description } },
+            @{ n = 'Status'; e = { if ($_.NetConnectionStatus -eq 2) { 'Up' } else { 'Disconnected' } } },
+            ServiceName, PNPDeviceID)
+}
 if ($a.Count -ne 1) { throw 'Could not uniquely resolve iSCSI boot adapter' }
 $d = Get-PnpDevice -InstanceId $a[0].PnPDeviceID -ErrorAction Stop
 $ids = @((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction Stop).Data)

@@ -54,6 +54,33 @@ fn client_inventory_resolves_the_nic_from_its_selected_iscsi_session() {
     assert!(script.contains("Get-Partition -DriveLetter $env:SystemDrive"));
     assert!(script.contains("$_.Number -eq $systemDisk[0].Number"));
     assert!(!script.contains("Expected one connected iSCSI target IQN"));
+    // Get-NetAdapter omits a NIC that inherited the image's interface GUID, so
+    // the lookup falls back to WMI and still demands exactly one PCI adapter.
+    let fallback = script
+        .find("Get-CimInstance Win32_NetworkAdapter -Filter \"InterfaceIndex = $($ips[0].InterfaceIndex)\"")
+        .unwrap();
+    let unique = script.find("if ($a.Count -ne 1)").unwrap();
+    assert!(script.find("if ($a.Count -eq 0)").unwrap() < fallback && fallback < unique);
+}
+
+#[test]
+fn a_published_image_only_verifies_on_a_verification_target() {
+    let mut config: ReporterConfig = serde_json::from_str(
+        r#"{"server_url":"http://192.0.2.1:4237","installation_verification":true}"#,
+    )
+    .unwrap();
+    let verify = "iqn.2026-01.example:verify.24cbcb7739d4.2";
+    assert_eq!(verification_attempt(&config, verify), Some(2));
+    for normal in [
+        "iqn.2026-01.example:client.pc-01",
+        "iqn.2026-01.example:client.lab.2",
+        "iqn.2026-01.example:client.verify.lab.2",
+        "iqn.2026-01.example:verify.24cbcb7739d4",
+    ] {
+        assert_eq!(verification_attempt(&config, normal), None, "{normal}");
+    }
+    config.installation_verification = false;
+    assert_eq!(verification_attempt(&config, verify), None);
 }
 
 #[test]
