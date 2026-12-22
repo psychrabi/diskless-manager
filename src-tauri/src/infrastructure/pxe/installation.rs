@@ -845,6 +845,10 @@ mod tests {
         let route_fallback = identity.find("if ($Routed.Count -eq 1) {").unwrap();
         assert!(model_match < route_fallback);
         assert!(identity.contains("$MatchingInfs.Name -contains $_.Inf"));
+        // A renamed in-box INF is used only when nothing identical exists and
+        // exactly one equivalent does.
+        assert!(identity.contains("if ($MatchingInfs.Count -eq 0) {"));
+        assert!(identity.contains("if ($Equivalent.Count -eq 1) {"));
         assert!(identity.contains("$First = @($Candidates | Sort-Object Slot)[0]"));
         assert!(identity.contains("the first installed adapter slot"));
         assert!(identity.contains("if ($InheritedIndex -gt 0)"));

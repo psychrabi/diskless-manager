@@ -211,6 +211,23 @@ function Connect-Target([string]$Target, [string]$Portal) {
     }
     throw 'The installer iSCSI login did not produce exactly one target session'
 }
+# Offline INFs that install the same driver version and service for the adapter's
+# exact matching ID. The caller accepts only a single result.
+function Find-EquivalentNicInf([string]$InfFolder, $Driver, [string]$Service) {
+    if (-not $Driver.MatchingDeviceId -or -not $Driver.DriverVersion) { return }
+    $Model = '(?im)^[^;=\r\n]+=\s*([^\s,;]+)\s*,[^;\r\n]*?' + [regex]::Escape($Driver.MatchingDeviceId) + '\s*(?:[,;]|\r?$)'
+    $Version = '(?im)^\s*DriverVer\s*=[^,;\r\n]*,\s*' + [regex]::Escape($Driver.DriverVersion) + '\s*(?:;|\r?$)'
+    $AddService = '(?im)^\s*AddService\s*=\s*' + [regex]::Escape($Service) + '\s*,'
+    foreach ($File in @(Get-ChildItem -LiteralPath $InfFolder -Filter '*.inf' -File)) {
+        $Text = [IO.File]::ReadAllText($File.FullName)
+        if ($Text -notmatch $Version -or $Text -notmatch $AddService) { continue }
+        $Sections = @([regex]::Matches($Text, $Model) | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        if ($Sections.Count -ne 1) { continue }
+        $Header = '(?im)^\s*\[' + [regex]::Escape($Sections[0] + $Driver.InfSectionExt) + '\]'
+        if ($Text -notmatch $Header) { continue }
+        [pscustomobject]@{ File = $File; Section = $Sections[0] }
+    }
+}
 function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
     if ($InstanceId -notmatch '^PCI\\[A-Z0-9_&.-]+\\[A-Z0-9_&.-]+$') { return 'The WinPE adapter has no usable PCI instance ID' }
     $ClassGuid = '{4d36e972-e325-11ce-bfc1-08002be10318}'
@@ -233,6 +250,15 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         $Candidates = @(Get-Item -LiteralPath "$WindowsRoot\Windows\INF\$($Driver.InfPath)" -ErrorAction SilentlyContinue)
     }
     $MatchingInfs = @($Candidates | Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $Hash })
+    $InfSection = $null
+    if ($MatchingInfs.Count -eq 0) {
+        # Windows builds ship one in-box driver under different INF names.
+        $Equivalent = @(Find-EquivalentNicInf "$WindowsRoot\Windows\INF" $Driver $Adapter.Service)
+        if ($Equivalent.Count -eq 1) {
+            $MatchingInfs = @($Equivalent[0].File)
+            $InfSection = $Equivalent[0].Section
+        }
+    }
     if ($MatchingInfs.Count -ne 1) { return 'The offline image lacks a unique matching WinPE driver INF' }
 
     $Hive = 'DM_INSTALL_NIC'
@@ -370,6 +396,7 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         }
         $TargetClassPath = "Registry::HKEY_LOCAL_MACHINE\$Target\Control\Class\$TargetDriver"
         Set-ItemProperty $TargetClassPath InfPath $MatchingInfs[0].Name
+        if ($InfSection) { Set-ItemProperty $TargetClassPath InfSection $InfSection }
         Set-ItemProperty $TargetClassPath NetCfgInstanceId $NicGuid
         Set-ItemProperty $TargetClassPath NetLuidIndex $NetLuidIndex
         if ($CopyInterface) { Set-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface\Kernel" NetLuidIndex $NetLuidIndex }
