@@ -36,6 +36,7 @@ const DIAGNOSTICS: u16 = 102;
 const QUEUED: u16 = 103;
 const OUTPUT: u16 = 104;
 const SERVICE_IMAGE: u16 = 105;
+const COMMAND_PROMPT: u16 = 106;
 const CLOSE: u16 = IDCANCEL as u16;
 const WORK_TIMER: usize = 1;
 const SERVER_LIMIT: usize = 259;
@@ -109,7 +110,7 @@ unsafe extern "system" fn dialog_proc(
             if wparam >> 16 == 0
                 && matches!(
                     command,
-                    CLOSE | INVENTORY | DIAGNOSTICS | QUEUED | SERVICE_IMAGE
+                    CLOSE | INVENTORY | DIAGNOSTICS | QUEUED | SERVICE_IMAGE | COMMAND_PROMPT
                 ) => {}
         _ => return 0,
     }
@@ -125,6 +126,7 @@ unsafe extern "system" fn dialog_proc(
                 unsafe { EndDialog(window, 1) };
             }
         }
+        WM_COMMAND if command == COMMAND_PROMPT => crate::command_prompt::open(window),
         WM_COMMAND => start(window, dialog, command),
         WM_TIMER if wparam == WORK_TIMER => {
             let progress = dialog
@@ -396,6 +398,16 @@ fn template(servicing: bool) -> Vec<u32> {
                 | WS_VSCROLL
                 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
             "Run a test or report this machine's boot NIC to the server.",
+        ),
+        (
+            BUTTON,
+            10,
+            185 + row,
+            105,
+            16,
+            COMMAND_PROMPT,
+            WS_TABSTOP,
+            "Open Command &Prompt",
         ),
         (BUTTON, 275, 185 + row, 65, 16, CLOSE, WS_TABSTOP, "&Close"),
     ];

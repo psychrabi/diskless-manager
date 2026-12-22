@@ -1571,6 +1571,12 @@ impl Render for WorkerApp {
                     .flex_col()
                     .gap_2()
                     .child(header)
+                    .child(div().flex().child(action_button(
+                        "open-command-prompt",
+                        "Open Command Prompt",
+                        true,
+                        |_, _, _| crate::command_prompt::open(std::ptr::null_mut()),
+                    )))
                     .child(settings)
                     .child(client_operations)
                     .child(boot_preparation)

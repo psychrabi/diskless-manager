@@ -18,6 +18,9 @@ pub mod gui;
 #[path = "winpe_gui.rs"]
 pub mod gui;
 
+#[cfg(all(windows, any(feature = "gui", feature = "winpe")))]
+mod command_prompt;
+
 #[cfg(any(windows, test))]
 #[path = "../../../src-tauri/src/infrastructure/pxe/ibft.rs"]
 mod ibft;
