@@ -487,13 +487,19 @@ async fn fixture() -> Fixture {
         .unwrap()
         .insert("diskless/windows-b@rev-1".into());
     let iscsi = Arc::new(FakeIscsi::default());
-    let application = Arc::new(ApplicationServices::with_backends(
+    let mut application = ApplicationServices::with_backends(
         pool.clone(),
         crate::config::RuntimeConfig::default(),
         backend.clone(),
         iscsi.clone(),
         crate::core::config::IscsiBackend::Targetcli,
-    ));
+    );
+    // An explicit (empty) game list keeps discovery off the host's ZFS.
+    application.storage = Arc::new(
+        crate::application::StorageService::new(backend.clone(), iscsi.clone())
+            .with_test_game_masters(Vec::new()),
+    );
+    let application = Arc::new(application);
 
     // Installer media must be a real hashed file at the managed path.
     let media_bytes = b"synthetic installer media";
@@ -1300,6 +1306,8 @@ async fn draft_and_verifying_images_cannot_be_assigned_from_the_client_api() {
 #[tokio::test]
 async fn opt_in_assignment_gives_the_client_a_bootable_clone() {
     let fixture = fixture().await;
+    // The assignment refreshes DHCP, which would reach the host's service.
+    fixture.state.settings.write().await.dhcp.enabled = false;
     let client = fixture.client_id.clone();
     let checksum: String =
         sqlx::query_scalar("SELECT checksum FROM installer_media WHERE id = 'media-a'")
