@@ -1295,8 +1295,10 @@ async fn draft_and_verifying_images_cannot_be_assigned_from_the_client_api() {
     assert!(message.contains("image factory"), "{body}");
 }
 
+/// An automatically assigned image must be bootable: the client gets a private
+/// clone of a snapshot, never the image itself.
 #[tokio::test]
-async fn opt_in_assignment_moves_only_the_published_session_owner() {
+async fn opt_in_assignment_gives_the_client_a_bootable_clone() {
     let fixture = fixture().await;
     let client = fixture.client_id.clone();
     let checksum: String =
@@ -1305,7 +1307,7 @@ async fn opt_in_assignment_moves_only_the_published_session_owner() {
             .await
             .expect("catalog checksum");
     let now = Utc::now().to_rfc3339();
-    sqlx::query("INSERT INTO installation_sessions (id,client_id,kind,recipe,media_id,media_checksum,image_name,size_gb,published_image_id,assign_on_ready,assignment_state,state,progress,cleanup_state,token,config_json,source_ip,firmware,created_at,updated_at) VALUES ('assign-session',?,'factory','windows','media-a',?,'diskless/windows-b',20,'image-b',1,'pending','published',100,'pending','','{}',?,'uefi',?,?)")
+    sqlx::query("INSERT INTO installation_sessions (id,client_id,kind,recipe,media_id,media_checksum,image_name,size_gb,published_image_id,target_iqn,assign_on_ready,assignment_state,state,progress,cleanup_state,token,config_json,source_ip,firmware,created_at,updated_at) VALUES ('assign-session',?,'factory','windows','media-a',?,'diskless/windows-b',20,'image-b','iqn.2024-01.com.diskless:install.abcdef123456',1,'pending','published',100,'pending','','{}',?,'uefi',?,?)")
         .bind(&client)
         .bind(&checksum)
         .bind(CLIENT_IP)
@@ -1314,17 +1316,7 @@ async fn opt_in_assignment_moves_only_the_published_session_owner() {
         .execute(&fixture.state.db_pool)
         .await
         .expect("published session");
-    let repository = crate::persistence::repositories::installation::InstallationRepository::new(
-        fixture.state.db_pool.clone(),
-    );
-    let session = repository
-        .get("assign-session")
-        .await
-        .expect("read session")
-        .expect("published session exists");
-
-    // The reservation trigger still rejects any change other than the
-    // session-owned master assignment.
+    // The open session still reserves the client.
     assert!(
         sqlx::query("UPDATE clients SET snapshot='diskless/windows-b@rev-1' WHERE id=?")
             .bind(&client)
@@ -1333,40 +1325,65 @@ async fn opt_in_assignment_moves_only_the_published_session_owner() {
             .is_err()
     );
 
-    repository
-        .assign_published_image(&session.id, "diskless/windows-b")
-        .await
-        .expect("assign published image");
-    let (master, snapshot, writeback, block_device): (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = sqlx::query_as("SELECT master,snapshot,writeback,block_device FROM clients WHERE id=?")
-        .bind(&client)
+    InstallationService::new(fixture.state.clone())
+        .resume_published_cleanup("assign-session".into());
+    let mut assignment = (String::new(), None::<String>);
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assignment = sqlx::query_as(
+            "SELECT assignment_state,assignment_error FROM installation_sessions WHERE id='assign-session'",
+        )
         .fetch_one(&fixture.state.db_pool)
         .await
-        .expect("assigned client");
-    assert_eq!(master, "diskless/windows-b");
-    assert_eq!(snapshot, None);
-    assert_eq!(writeback, None);
-    assert_eq!(
-        block_device.as_deref(),
-        Some("/dev/zvol/diskless/windows-b")
-    );
+        .expect("session state");
+        if assignment.0 != "pending" {
+            break;
+        }
+    }
+    assert_eq!(assignment, ("applied".to_string(), None));
 
-    repository
-        .finish_published_cleanup(&session, None)
-        .await
-        .expect("finish cleanup");
-    let (assignment, closed): (String, Option<String>) =
-        sqlx::query_as("SELECT assignment_state,closed_at FROM installation_sessions WHERE id=?")
-            .bind(&session.id)
+    let (master, snapshot, writeback): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT master,snapshot,writeback FROM clients WHERE id=?")
+            .bind(&client)
             .fetch_one(&fixture.state.db_pool)
             .await
-            .expect("session state");
-    assert_eq!(assignment, "applied");
-    assert!(closed.is_some());
+            .expect("assigned client");
+    assert_eq!(master, "diskless/windows-b");
+    assert_eq!(snapshot.as_deref(), Some("diskless/windows-b@installed"));
+    let writeback = writeback.expect("private clone");
+    assert_eq!(
+        fixture.backend.clone_origin(&writeback).unwrap().as_deref(),
+        Some("diskless/windows-b@installed")
+    );
+}
+
+#[tokio::test]
+async fn an_assignment_interrupted_by_a_restart_is_reported() {
+    let fixture = fixture().await;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO installation_sessions (id,client_id,kind,recipe,image_name,size_gb,published_image_id,assign_on_ready,assignment_state,state,progress,cleanup_state,closed_at,token,config_json,source_ip,firmware,created_at,updated_at) VALUES ('stopped',?,'factory','windows','diskless/windows-b',20,'image-b',1,'pending','published',100,'complete',?,'','{}',?,'uefi',?,?)")
+        .bind(&fixture.client_id)
+        .bind(&now)
+        .bind(CLIENT_IP)
+        .bind(&now)
+        .bind(&now)
+        .execute(&fixture.state.db_pool)
+        .await
+        .expect("closed session");
+    crate::persistence::repositories::installation::InstallationRepository::new(
+        fixture.state.db_pool.clone(),
+    )
+    .fail_interrupted_assignments()
+    .await
+    .expect("report interrupted assignment");
+    let (state, error): (String, Option<String>) = sqlx::query_as(
+        "SELECT assignment_state,assignment_error FROM installation_sessions WHERE id='stopped'",
+    )
+    .fetch_one(&fixture.state.db_pool)
+    .await
+    .expect("session state");
+    assert_eq!(state, "failed");
+    assert!(error.is_some());
 }
 
 #[tokio::test]
@@ -1384,6 +1401,11 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
     let servicer = root.join("tools/windows-servicer/diskless-windows-servicer.exe");
     std::fs::create_dir_all(servicer.parent().expect("servicer directory")).expect("servicer dir");
     std::fs::write(&servicer, b"synthetic servicer").expect("servicer binary");
+    std::fs::write(
+        servicer.with_file_name("diskless-windows-servicer-gui.exe"),
+        b"synthetic window",
+    )
+    .expect("desktop window");
     let catalog = root.join("pxe/network-drivers");
     let package = catalog.join("drivers").join(package_id);
     std::fs::create_dir_all(&package).expect("package directory");
@@ -1500,6 +1522,24 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(executable, b"synthetic servicer");
+    let gui_url = manifest["servicer_gui_url"].as_str().expect("window URL");
+    assert!(gui_url.ends_with(&format!("{base}/servicer-gui.exe")));
+    assert_eq!(
+        manifest["servicer_gui_sha256"],
+        json!(format!("{:x}", Sha256::digest(b"synthetic window")))
+    );
+    let (status, window) = fixture
+        .scoped_get_bytes(&format!("{base}/servicer-gui.exe"), CLIENT_IP)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(window, b"synthetic window");
+    assert_eq!(
+        fixture
+            .scoped_get_bytes(&format!("{base}/servicer-gui.exe"), "192.0.2.99")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
 
     // The same scoped route rejects another client's address and a wrong token.
     assert_eq!(

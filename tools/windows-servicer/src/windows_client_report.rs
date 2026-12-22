@@ -412,6 +412,26 @@ pub(crate) fn start_boot_console(config_path: &Path) {
     }
 }
 
+/// Give the boot NIC its default gateway, which firmware does not pass on. A
+/// failure leaves the client on its own subnet and never blocks the report.
+#[cfg(windows)]
+pub(crate) fn ensure_boot_gateway(config_path: &Path) {
+    let log = ClientLog::for_config(config_path);
+    let result = ReporterConfig::load(config_path).and_then(|config| {
+        let Some(mac) = crate::winpe_boot_nic::read_ibft_boot_mac()? else {
+            return Ok(());
+        };
+        retry_report(REPORT_ATTEMPTS, EARLY_CONSOLE_RETRY_DELAY, || {
+            crate::windows_boot_gateway::ensure_route(&config.server_url, &mac, &|message| {
+                log.write(message)
+            })
+        })
+    });
+    if let Err(error) = result {
+        log.write(&format!("default gateway not set: {error:#}"));
+    }
+}
+
 /// Record what the boot-stage program did; it has no log of its own.
 #[cfg(windows)]
 fn log_early_boot_status(log: &ClientLog) {

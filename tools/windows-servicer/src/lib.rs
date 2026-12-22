@@ -26,6 +26,8 @@ mod ibft;
 mod network_diagnostics;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_boot_arming.rs"]
 mod windows_boot_arming;
+#[cfg(any(windows, test))]
+mod windows_boot_gateway;
 mod windows_client_report;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_driver_injection.rs"]
 mod windows_driver_injection;

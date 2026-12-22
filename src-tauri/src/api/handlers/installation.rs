@@ -413,8 +413,28 @@ pub async fn servicer_binary(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((id, token)): Path<(String, String)>,
 ) -> Result<Response<Body>, ApiError> {
+    use crate::infrastructure::pxe::windows_client_tools::SERVICER;
+    servicer_file(state, peer, &id, &token, SERVICER).await
+}
+
+pub async fn servicer_gui(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((id, token)): Path<(String, String)>,
+) -> Result<Response<Body>, ApiError> {
+    use crate::infrastructure::pxe::windows_client_tools::SERVICER_GUI;
+    servicer_file(state, peer, &id, &token, SERVICER_GUI).await
+}
+
+async fn servicer_file(
+    state: AppState,
+    peer: SocketAddr,
+    id: &str,
+    token: &str,
+    name: &'static str,
+) -> Result<Response<Body>, ApiError> {
     let body = InstallationService::new(state)
-        .servicer_binary(&id, &token, peer.ip())
+        .servicer_binary(id, token, peer.ip(), name)
         .await
         .map_err(|_| {
             error(

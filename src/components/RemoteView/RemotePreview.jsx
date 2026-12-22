@@ -27,6 +27,7 @@ function LiveScreen({ client, target }) {
 /**
  * Live view-only preview of one client. The stream runs only while the tile is
  * on screen and `paused` is false, so a long list does not stream every client.
+ * An online client without a console has no `target`; its tile says so.
  */
 export default function RemotePreview({ client, target, paused, onOpen }) {
   const tile = useRef(null);
@@ -42,7 +43,12 @@ export default function RemotePreview({ client, target, paused, onOpen }) {
   return (
     <li ref={tile} className="overflow-hidden rounded-lg border border-border bg-card">
       <div className="relative aspect-video bg-black">
-        {visible && !paused && <LiveScreen client={client} target={target} />}
+        {target && visible && !paused && <LiveScreen client={client} target={target} />}
+        {!target && (
+          <p className="absolute inset-0 flex items-center justify-center p-4 text-center text-xs text-white/80">
+            Online, but no console is registered. The image needs UltraVNC and client setup, or Windows is still starting.
+          </p>
+        )}
       </div>
       <div className="flex items-center justify-between gap-2 p-3">
         <div className="min-w-0">
@@ -50,8 +56,8 @@ export default function RemotePreview({ client, target, paused, onOpen }) {
           <p className="text-xs text-muted-foreground">{client.ip}</p>
         </div>
         <div className="flex items-center gap-2">
-          {target.kind === "winpe" && <Badge variant="secondary">WinPE</Badge>}
-          <Button size="sm" variant="outline" icon={Monitor} onClick={onOpen} aria-label={`Open console: ${client.name}`}>
+          {target?.kind === "winpe" && <Badge variant="secondary">WinPE</Badge>}
+          <Button size="sm" variant="outline" icon={Monitor} disabled={!target} onClick={onOpen} aria-label={`Open console: ${client.name}`}>
             Open
           </Button>
         </div>

@@ -969,6 +969,17 @@ try {
     }
     $AdaptResult = Get-Content -Raw 'X:\adapt-result.json' | ConvertFrom-Json
     if ($AdaptResult.ok -ne $true) { throw "Shared Windows adaptation did not commit: $($AdaptResult.error)" }
+    if ($Manifest.servicer_gui_url) {
+        # Installed Windows gets the desktop window beside the reporter.
+        $DesktopGui = Join-Path $WindowsRoot 'Program Files\Diskless Manager\diskless-windows-servicer-gui.exe'
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $Manifest.servicer_gui_url -OutFile $DesktopGui
+            if ((Get-FileHash -LiteralPath $DesktopGui -Algorithm SHA256).Hash -ne $Manifest.servicer_gui_sha256) { throw 'Windows client window checksum does not match the manifest' }
+        } catch {
+            Remove-Item -LiteralPath $DesktopGui -Force -ErrorAction SilentlyContinue
+            throw
+        }
+    }
     if ($OperatorGui) {
         if ($AdaptResult.result.drivers_added -gt 0) {
             Report 'adapting' 79 'Installed catalog drivers and configured the image for iSCSI boot'

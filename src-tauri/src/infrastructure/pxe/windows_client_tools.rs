@@ -20,7 +20,9 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-const SERVICER: &str = "diskless-windows-servicer.exe";
+pub const SERVICER: &str = "diskless-windows-servicer.exe";
+/// The desktop window for installed Windows; optional on the server.
+pub const SERVICER_GUI: &str = "diskless-windows-servicer-gui.exe";
 const EARLY_BOOT: &str = "diskless-early-boot";
 const SESSION_MANAGER: &str = "Control\\Session Manager";
 /// Windows' own entry, restored if the image has no `BootExecute` value.
@@ -40,6 +42,8 @@ pub struct ClientToolsOptions {
 #[derive(Debug, Clone)]
 pub struct ClientToolsSource {
     servicer: PathBuf,
+    /// The desktop window, copied when this server publishes it.
+    gui: Option<PathBuf>,
     early_boot: PathBuf,
     ultravnc: Vec<PathBuf>,
 }
@@ -62,6 +66,7 @@ impl ClientToolsSource {
             .context("UltraVNC has not been downloaded to this server yet")?;
         Ok(Self {
             servicer: published(SERVICER)?,
+            gui: published(SERVICER_GUI).ok(),
             early_boot: published(&format!("{EARLY_BOOT}.exe"))?,
             ultravnc: manifest
                 .files
@@ -115,6 +120,9 @@ fn install_into(
         protect(path)?;
     }
     copy(&source.servicer, &tools)?;
+    if let Some(gui) = &source.gui {
+        copy(gui, &tools)?;
+    }
     for file in &source.ultravnc {
         copy(file, &console)?;
     }

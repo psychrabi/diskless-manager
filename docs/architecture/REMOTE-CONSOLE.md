@@ -82,6 +82,15 @@ the DHCP configuration from the next boot. For the same reason:
   would start its first boot with that address.
 - An adapter that Windows has not installed yet is pinned on the second boot.
 
+The boot script hides the gateway from Windows, so a client whose address is not
+pinned yet starts without a default route. The reporter service asks the server
+for the gateway (`GET /boot/net-config/{mac}`) and adds the route for that boot
+only, if the boot NIC has none.
+
+The new image also gets the graphical tool, `diskless-windows-servicer-gui.exe`,
+if it is published next to the other tools. The shaders make it a Windows-only
+release build; see the servicer's README.
+
 Requirements: `diskless-windows-servicer.exe` and `diskless-early-boot.exe` in
 `<boot root>/tools/windows-servicer/`, the downloaded UltraVNC release,
 `ntfs-3g` and `hivexregedit` on the server, and a snapshot of a Windows that was
@@ -92,9 +101,9 @@ program did. The decision is recorded in
 
 ## Remote page
 
-The administrator-only Remote page (`/remote`) shows a live, view-only preview
-of every client whose console can be opened, and opens the full console on
-request. `GET /api/remote-consoles` lists those consoles without passwords. A
+The administrator-only Remote page (`/remote`) lists every online client with a
+live, view-only preview, and opens the full console on request. A client without
+a console is listed without a preview. `GET /api/remote-consoles` lists those consoles without passwords. A
 client in WinPE is listed with its installation session instead of the console
 its installed Windows registered. A preview connects only while its tile is on
 screen, sends no input, and retries every 15 seconds after losing its

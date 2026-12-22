@@ -3,12 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import RemoteView from "./index";
 
-const mocks = vi.hoisted(() => ({ apiRequest: vi.fn(), viewers: [], clients: [], fetchClients: vi.fn() }));
+const mocks = vi.hoisted(() => ({ apiRequest: vi.fn(), viewers: [], clients: [], metrics: null, fetchClients: vi.fn() }));
 
 vi.mock("@/api/client", () => ({ apiRequest: mocks.apiRequest }));
 vi.mock("@/store/useAppStore", () => ({
   useAppStore: (select) => select({ clients: mocks.clients, fetchClients: mocks.fetchClients }),
 }));
+vi.mock("@/hooks/useClientMetrics", () => ({ useClientMetrics: () => mocks.metrics }));
 vi.mock("@novnc/novnc", () => ({
   default: class extends EventTarget {
     constructor(_element, url) {
@@ -31,6 +32,7 @@ const setConsoles = (consoles) =>
 beforeEach(() => {
   vi.stubGlobal("IntersectionObserver", undefined);
   mocks.viewers.length = 0;
+  mocks.metrics = null;
   mocks.clients = [
     { id: "a", name: "PC001", ip: "192.0.2.1", status: "online" },
     { id: "b", name: "PC002", ip: "192.0.2.2", status: "offline" },
@@ -55,7 +57,25 @@ it("previews online clients and WinPE sessions without sending input", async () 
   expect(mocks.viewers.every((viewer) => viewer.viewOnly)).toBe(true);
   const list = within(screen.getByRole("list", { name: "Client previews" }));
   expect(list.queryByText("PC003")).not.toBeInTheDocument();
-  expect(screen.getByText("Online without a console: PC004")).toBeInTheDocument();
+  // Online without a console: listed, but there is nothing to open.
+  expect(list.getByText("PC004")).toBeInTheDocument();
+  expect(list.getByRole("button", { name: "Open console: PC004" })).toBeDisabled();
+});
+
+it("trusts the live status over the one stored with the client", async () => {
+  mocks.clients = [
+    { id: "a", name: "PC001", ip: "192.0.2.1", status: "ready" },
+    { id: "b", name: "PC002", ip: "192.0.2.2", status: "online" },
+  ];
+  mocks.metrics = {
+    "192.0.2.1": { ip: "192.0.2.1", status: "Online" },
+    "192.0.2.2": { ip: "192.0.2.2", status: "Offline" },
+  };
+  setConsoles([{ client_id: "a", kind: "client", session_id: null }]);
+  render(<RemoteView />);
+  await waitFor(() => expect(mocks.viewers).toHaveLength(1));
+  expect(mocks.viewers[0].path).toBe("/ws/client-console/a");
+  expect(screen.queryByText("PC002")).not.toBeInTheDocument();
 });
 
 it("replaces the preview with a controllable console and resumes it afterwards", async () => {
@@ -74,7 +94,8 @@ it("replaces the preview with a controllable console and resumes it afterwards",
 });
 
 it("explains an empty page", async () => {
+  mocks.clients = [];
   setConsoles([]);
   render(<RemoteView />);
-  expect(await screen.findByText(/No client has a console right now/)).toBeInTheDocument();
+  expect(await screen.findByText(/No client is online/)).toBeInTheDocument();
 });

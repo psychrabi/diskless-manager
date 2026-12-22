@@ -366,6 +366,10 @@ pub fn run() -> i32 {
         None if cfg!(all(windows, any(feature = "gui", feature = "winpe"))) => {
             #[cfg(all(windows, any(feature = "gui", feature = "winpe")))]
             {
+                #[cfg(feature = "winpe")]
+                if open_desktop_window() {
+                    return 0;
+                }
                 crate::gui::run().map(|_| 0).unwrap_or_else(|error| {
                     eprintln!("GUI failed: {error:#}");
                     1
@@ -379,6 +383,20 @@ pub fn run() -> i32 {
             2
         }
     }
+}
+
+/// The WinPE build only has the WinPE dialog. In installed Windows, open the
+/// desktop window installed beside this executable instead.
+#[cfg(all(windows, feature = "winpe"))]
+fn open_desktop_window() -> bool {
+    // WinPE always runs from drive X.
+    if std::env::var("SystemDrive").is_ok_and(|drive| drive.eq_ignore_ascii_case("X:")) {
+        return false;
+    }
+    std::env::current_exe().is_ok_and(|executable| {
+        let gui = executable.with_file_name("diskless-windows-servicer-gui.exe");
+        gui.is_file() && std::process::Command::new(gui).spawn().is_ok()
+    })
 }
 
 fn run_service_command(args: &[String]) -> anyhow::Result<()> {

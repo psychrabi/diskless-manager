@@ -88,6 +88,10 @@ pub fn enroll_router(state: AppState) -> Router {
             get(crate::api::handlers::installation::servicer_binary),
         )
         .route(
+            "/api/installer/{id}/{token}/servicer-gui.exe",
+            get(crate::api::handlers::installation::servicer_gui),
+        )
+        .route(
             "/api/installer/{id}/{token}/{*asset}",
             get(crate::api::handlers::installation::payload),
         )

@@ -132,45 +132,54 @@ impl InstallationRepository {
         Ok(sqlx::query_as(&format!("{SESSION_SELECT} WHERE closed_at IS NULL AND legacy=0 AND phase_deadline IS NOT NULL AND phase_deadline<=? AND state IN ('preparing','waiting','installing','adapting','saving','verifying','manual')"))
             .bind(Utc::now().to_rfc3339()).fetch_all(&self.pool).await?)
     }
-    pub async fn finish_published_cleanup(
-        &self,
-        s: &InstallationSession,
-        assignment_error: Option<&str>,
-    ) -> Result<()> {
+    pub async fn finish_published_cleanup(&self, s: &InstallationSession) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let assignment_state = if !s.assign_on_ready {
-            "not_requested"
-        } else if assignment_error.is_some() {
-            "failed"
-        } else {
-            "applied"
-        };
-        let error = assignment_error.map(|message| message.chars().take(512).collect::<String>());
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query("UPDATE installation_sessions SET cleanup_state='complete',closed_at=?,assignment_state=?,assignment_error=?,updated_at=? WHERE id=? AND state='published' AND closed_at IS NULL AND updated_at=?")
-            .bind(&now).bind(assignment_state).bind(error).bind(&now).bind(&s.id).bind(&s.updated_at).execute(&mut *tx).await?.rows_affected();
+        let changed = sqlx::query("UPDATE installation_sessions SET cleanup_state='complete',closed_at=?,updated_at=? WHERE id=? AND state='published' AND closed_at IS NULL AND updated_at=?")
+            .bind(&now).bind(&now).bind(&s.id).bind(&s.updated_at).execute(&mut *tx).await?.rows_affected();
         if changed != 1 {
             bail!("published cleanup changed; refresh before releasing session ownership");
         }
-        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,?,'server',?)")
-            .bind(&s.id).bind(if assignment_error.is_some() { "Published image cleanup completed; requested assignment failed and requires administrator action" } else { "Published image cleanup completed" }).bind(now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,'Published image cleanup completed','server',?)")
+            .bind(&s.id).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
-    /// Opt-in assignment after publication. Only the owning published session may
-    /// move the client's boot assignment while it still reserves the client.
-    pub async fn assign_published_image(&self, session_id: &str, image_name: &str) -> Result<()> {
+    /// Record the outcome of the opt-in assignment, which runs after the closed
+    /// session has released the client.
+    pub async fn record_assignment(&self, id: &str, error: Option<&str>) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let block_device = format!("/dev/zvol/{image_name}");
+        let error = error.map(|message| message.chars().take(512).collect::<String>());
+        let (state, message) = match error {
+            None => ("applied", "Published image assigned to the client"),
+            Some(_) => (
+                "failed",
+                "Requested assignment failed and requires administrator action",
+            ),
+        };
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query("UPDATE clients SET master=?,snapshot=NULL,writeback=NULL,block_device=?,updated_at=? WHERE id=(SELECT client_id FROM installation_sessions WHERE id=? AND state='published' AND closed_at IS NULL AND assign_on_ready=1 AND assignment_state='pending')")
-            .bind(image_name).bind(&block_device).bind(&now).bind(session_id).execute(&mut *tx).await?.rows_affected();
+        let changed = sqlx::query("UPDATE installation_sessions SET assignment_state=?,assignment_error=?,updated_at=? WHERE id=? AND closed_at IS NOT NULL AND assignment_state='pending'")
+            .bind(state).bind(error).bind(&now).bind(id).execute(&mut *tx).await?.rows_affected();
         if changed != 1 {
-            bail!("published image assignment changed; refresh before assigning");
+            bail!("published image assignment is not pending");
         }
-        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,'Published image assigned to the client','server',?)")
-            .bind(session_id).bind(now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,?,'server',?)")
+            .bind(id).bind(message).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
+        Ok(())
+    }
+    /// Assignments a stopped server left unfinished. They are reported instead
+    /// of retried: the client may have been changed or booted since.
+    pub async fn fail_interrupted_assignments(&self) -> Result<()> {
+        let sessions: Vec<String> = sqlx::query_scalar("SELECT id FROM installation_sessions WHERE closed_at IS NOT NULL AND assignment_state='pending'")
+            .fetch_all(&self.pool).await?;
+        for id in sessions {
+            self.record_assignment(
+                &id,
+                Some("The server stopped during the assignment; assign the published image to the client"),
+            )
+            .await?;
+        }
         Ok(())
     }
     pub async fn record_published_cleanup_error(&self, id: &str) -> Result<()> {
