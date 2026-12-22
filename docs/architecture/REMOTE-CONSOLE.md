@@ -47,6 +47,9 @@ and only then collects its driver report:
 4. Installs and starts the `uvnc_service` service. Its start type is manual, so
    Windows never starts it with the previous boot's password.
 
+Clients use the enrollment listener (port 4237 by default) for these requests,
+because the management port may not be reachable from their network.
+
 A console failure is logged in the reporter log and never blocks the driver
 report. Images without the reporter have no client console.
 

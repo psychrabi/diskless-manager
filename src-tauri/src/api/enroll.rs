@@ -91,6 +91,7 @@ pub fn enroll_router(state: AppState) -> Router {
             "/api/installer/{id}/{token}/{*asset}",
             get(crate::api::handlers::installation::payload),
         )
+        .merge(crate::api::routes::reporter_routes())
         .merge(verification_router)
         .with_state(state)
         // Applied to the body, so slow provisioning and downloads are unaffected.
@@ -1328,6 +1329,25 @@ mod tests {
         .expect("a silent body must not hold the request open")
         .unwrap();
         assert!(!response.status().is_success());
+    }
+
+    /// Images point their reporter at this listener; a missing route leaves
+    /// booted clients without a console or driver report.
+    #[tokio::test]
+    async fn booted_clients_reach_every_reporter_route() {
+        let state = test_state().await;
+        for uri in [
+            "/api/pxe/remote-console/ultravnc",
+            "/api/pxe/remote-console/ultravnc/winvnc.exe",
+            "/api/pxe/remote-console/register",
+            "/api/pxe/network-drivers/reports",
+        ] {
+            // An unsupported method tells a missing route (404) from a handler
+            // that does not know the client.
+            let request = Request::delete(uri).body(Body::empty()).unwrap();
+            let response = enroll_router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+        }
     }
 
     #[tokio::test]

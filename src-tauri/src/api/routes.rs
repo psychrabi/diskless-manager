@@ -186,6 +186,36 @@ async fn apply_request_timeout(request: Request<Body>, next: Next) -> Response {
     await_request(timeout, task).await
 }
 
+/// Routes a booted Windows client's reporter uses. They are served by the
+/// management listener and by the client-facing enrollment listener, because
+/// the management port is not reachable from clients by default.
+///
+/// Client driver reports carry no bearer token (no shared credential
+/// lives in the common image); trust comes from the active iSCSI
+/// session peer binding verified in the handler.
+pub(crate) fn reporter_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/pxe/network-drivers/reports",
+            post(submit_network_driver_report),
+        )
+        // Console registration is bound to the client's live iSCSI session in
+        // the handler, like driver reports. The UltraVNC files hold no secret.
+        .route(
+            "/api/pxe/remote-console/register",
+            post(crate::api::handlers::remote_console::register),
+        )
+        .route(
+            "/api/pxe/remote-console/ultravnc",
+            get(crate::api::handlers::remote_console::ultravnc_manifest),
+        )
+        .route(
+            "/api/pxe/remote-console/ultravnc/{name}",
+            get(crate::api::handlers::remote_console::ultravnc_file),
+        )
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+}
+
 pub fn create_app(state: AppState) -> Router {
     let cors = cors_layer();
     let rate_limiter = AuthRateLimiter::new();
@@ -231,27 +261,7 @@ pub fn create_app(state: AppState) -> Router {
         .route("/api/auth/validate", post(validate_auth_token))
         .route("/api/auth/bootstrap", post(bootstrap_first_admin))
         .route("/api/auth/admin/exists", get(check_admin_exists))
-        // Client driver reports carry no bearer token (no shared credential
-        // lives in the common image); trust comes from the active iSCSI
-        // session peer binding verified in the handler.
-        .route(
-            "/api/pxe/network-drivers/reports",
-            post(submit_network_driver_report),
-        )
-        // Console registration is bound to the client's live iSCSI session in
-        // the handler, like driver reports. The UltraVNC files hold no secret.
-        .route(
-            "/api/pxe/remote-console/register",
-            post(crate::api::handlers::remote_console::register),
-        )
-        .route(
-            "/api/pxe/remote-console/ultravnc",
-            get(crate::api::handlers::remote_console::ultravnc_manifest),
-        )
-        .route(
-            "/api/pxe/remote-console/ultravnc/{name}",
-            get(crate::api::handlers::remote_console::ultravnc_file),
-        )
+        .merge(reporter_routes())
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state.clone());
 
