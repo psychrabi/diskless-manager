@@ -143,7 +143,11 @@ fn iscsi_peers(output: &str) -> HashSet<String> {
             let (ip, port) = endpoint.rsplit_once(':')?;
             port.parse::<u16>().ok()?;
             let ip = ip.trim_matches(['[', ']']);
-            ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+            // A dual-stack portal reports IPv4 initiators as `::ffff:a.b.c.d`;
+            // clients are recorded by their plain IPv4 address.
+            ip.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical().to_string())
         })
         .collect()
 }
@@ -256,6 +260,15 @@ mod tests {
         assert!(peers.contains("::1"));
         assert!(!peers.contains("192.168.1.101"));
         assert_eq!(peers.len(), 2);
+    }
+
+    #[test]
+    fn a_dual_stack_portal_reports_ipv4_clients_by_their_ipv4_address() {
+        let peers = super::iscsi_peers(
+            "0      0      [::ffff:192.168.1.250]:3260 [::ffff:192.168.1.121]:48792\n",
+        );
+        assert!(peers.contains("192.168.1.121"), "{peers:?}");
+        assert_eq!(peers.len(), 1);
     }
 
     #[tokio::test]
