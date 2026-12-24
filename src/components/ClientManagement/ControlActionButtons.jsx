@@ -58,7 +58,7 @@ const ControlActionButtons = ({ client, onActionComplete }) => {
                 title={isAdmin ? undefined : "Administrator access required"}
                 onClick={() => setConsoleOpen(true)}
               >
-                <Monitor /> Console (UltraVNC){!isAdmin && <span className="sr-only"> (administrator access required)</span>}
+                <Monitor /> Console{!isAdmin && <span className="sr-only"> (administrator access required)</span>}
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => setRemoteModalOpen(true)}><ScreenShare /> Remote control</DropdownMenuItem>
               <DropdownMenuItem onClick={() => setPowerAction("reboot")}><RefreshCw /> Reboot</DropdownMenuItem>

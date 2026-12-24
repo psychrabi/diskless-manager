@@ -906,7 +906,7 @@ it("groups the fields into tabs and keeps edits when switching", async () => {
   updateClient.mockResolvedValue({});
   render(<ClientFormModal client={deletableClient} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
   expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-    "General", "Boot", "Storage", "Advanced", "Hardware", "Diagnostics",
+    "General", "Boot", "Storage", "Advanced", "System", "Hardware", "Diagnostics",
   ]);
   fireEvent.change(screen.getByRole("textbox", { name: "Client Name" }), { target: { value: "PC099" } });
 

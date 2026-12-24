@@ -106,7 +106,7 @@ if (Test-Path -LiteralPath $eventMessageFile) {
     Set-ItemProperty -LiteralPath $agentEventSourceKey -Name TypesSupported -Value 7
 }
 
-Write-Host "Installed Diskless Manager Windows client application:"
+Write-Host "Installed Diskless Client:"
 Write-Host "  $destination"
 Write-Host "Client configuration:"
 Write-Host "  $configPath"

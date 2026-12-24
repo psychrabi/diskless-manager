@@ -104,6 +104,19 @@ export function getClientHardware(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/hardware`);
 }
 
+/** Resolves to `{ status, server_url }`; `status` is null before the first report. */
+export function getDisklessClient(id) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/diskless-client`);
+}
+
+/** `settings` may hold `ssh` and `remote_access`; absent ones do not change. */
+export function configureDisklessClient(id, settings) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/diskless-client`, {
+    method: "PUT",
+    body: JSON.stringify(settings),
+  });
+}
+
 export function queueClientNetworkDiagnostics(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/network-diagnostics-boot`, { method: "POST" });
 }

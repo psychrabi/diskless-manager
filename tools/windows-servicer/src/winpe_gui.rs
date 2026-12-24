@@ -440,7 +440,7 @@ fn template(servicing: bool) -> Vec<u32> {
         0,
         0,
     ];
-    words.extend("Diskless Manager - WinPE".encode_utf16().chain([0, 9]));
+    words.extend("Diskless Client - WinPE".encode_utf16().chain([0, 9]));
     words.extend("Segoe UI".encode_utf16().chain([0]));
     for (class, x, y, width, height, id, style, caption) in items {
         // DLGTEMPLATE uses UTF-16 words, with each DLGITEMTEMPLATE aligned to a DWORD.

@@ -78,4 +78,14 @@ ExecStart=/usr/local/sbin/diskless-verify-boot
 WantedBy=multi-user.target
 UNIT
 chroot "$TARGET" systemctl enable diskless-verify-boot.service
+# Diskless Client is a convenience: without it the installation is still good.
+mkdir -p "$TARGET/usr/local/bin"
+if curl --fail --silent --show-error --max-time 60 -o "$TARGET/usr/local/bin/diskless-client" '@@API@@/api/pxe/diskless-client/download' \
+    && chmod 755 "$TARGET/usr/local/bin/diskless-client" \
+    && chroot "$TARGET" /usr/local/bin/diskless-client install --server '@@API@@' --no-start; then
+    :
+else
+    echo 'Diskless Client was not installed' >&2
+    rm -f "$TARGET/usr/local/bin/diskless-client"
+fi
 curl --fail --silent --show-error --max-time 15 -H 'Content-Type: application/json' -d '{"state":"installed","progress":88,"message":"Installation and adaptation complete"}' "$REPORT"

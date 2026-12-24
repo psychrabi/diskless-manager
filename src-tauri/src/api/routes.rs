@@ -188,7 +188,7 @@ async fn apply_request_timeout(request: Request<Body>, next: Next) -> Response {
     await_request(timeout, task).await
 }
 
-/// Routes a booted Windows client's reporter uses. They are served by the
+/// Routes a booted client's own software uses. They are served by the
 /// management listener and by the client-facing enrollment listener, because
 /// the management port is not reachable from clients by default.
 ///
@@ -214,6 +214,15 @@ pub(crate) fn reporter_routes() -> Router<AppState> {
         .route(
             "/api/pxe/remote-console/ultravnc/{name}",
             get(crate::api::handlers::remote_console::ultravnc_file),
+        )
+        .route(
+            "/api/pxe/diskless-client/check-in",
+            post(crate::api::handlers::diskless_client::check_in)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/pxe/diskless-client/download",
+            get(crate::api::handlers::diskless_client::download),
         )
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
 }
@@ -437,6 +446,11 @@ fn client_routes() -> Router<AppState> {
             get(get_boot_diagnostics),
         )
         .route("/api/clients/{id}/hardware", get(get_client_hardware))
+        .route(
+            "/api/clients/{id}/diskless-client",
+            get(crate::api::handlers::diskless_client::get)
+                .put(crate::api::handlers::diskless_client::configure),
+        )
         .route(
             "/api/clients/{id}/network-diagnostics-boot",
             post(client_network_diagnostics::queue),

@@ -1,6 +1,7 @@
-//! UltraVNC consoles registered by booted Windows clients.
+//! Screen consoles registered by booted clients: UltraVNC on Windows and
+//! Diskless Client's own server on Linux.
 //!
-//! The client reporter generates a fresh console password at each boot and
+//! The client generates a fresh console password at each boot and
 //! registers it here; the server never sends a console password to a client.
 //! Registration is accepted only over the client's own live iSCSI session (see
 //! the API handler), and the stored password is used solely by the admin relay.

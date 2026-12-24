@@ -5,6 +5,7 @@ pub mod driver_selection;
 pub mod ibft;
 pub mod installation;
 mod ipxe;
+pub mod linux_client_tools;
 pub mod live_boot;
 pub mod nic_inventory;
 pub mod nvmeof;

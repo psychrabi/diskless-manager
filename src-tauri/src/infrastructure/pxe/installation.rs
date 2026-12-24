@@ -308,6 +308,7 @@ impl RenderContext<'_> {
         let verify_url = format!("{}/api/pxe/installation-verifications", self.api);
         for (key, value) in [
             ("@@VERIFY_URL@@", verify_url.as_str()),
+            ("@@API@@", self.api),
             ("@@IQN@@", self.session.target_iqn.as_str()),
             ("@@PORTAL@@", self.server),
             (

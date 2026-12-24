@@ -127,6 +127,34 @@ pub struct RegisterConsole {
     password: String,
 }
 
+/// The client a request from inside a booted system belongs to. Trusted only
+/// from the address holding the live iSCSI session on the client's own target.
+pub(super) async fn booted_client(
+    state: &AppState,
+    client_id: Option<&str>,
+    target_iqn: Option<&str>,
+    peer: IpAddr,
+) -> Result<Client, ApiError> {
+    let client = resolve_report_client(state, client_id, target_iqn)
+        .await
+        .map_err(|(status, body)| error(status, "client_not_resolved", &body.0.error))?;
+    let target_iqn = client.target_iqn.clone().ok_or_else(|| {
+        error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "client has no active iSCSI target",
+        )
+    })?;
+    if !verify_report_session(&target_iqn, &client.name, peer).await {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "no active iSCSI session for this client from the requesting address",
+        ));
+    }
+    Ok(client)
+}
+
 /// `POST /api/pxe/remote-console/register`: a booted client records the
 /// password it wrote into its own UltraVNC configuration.
 ///
@@ -144,27 +172,13 @@ pub async fn register(
             &validation.to_string(),
         )
     })?;
-    let client = resolve_report_client(
+    let client = booted_client(
         &state,
         request.client_id.as_deref(),
         request.target_iqn.as_deref(),
+        peer.ip(),
     )
-    .await
-    .map_err(|(status, body)| error(status, "client_not_resolved", &body.0.error))?;
-    let target_iqn = client.target_iqn.clone().ok_or_else(|| {
-        error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "client has no active iSCSI target",
-        )
-    })?;
-    if !verify_report_session(&target_iqn, &client.name, peer.ip()).await {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "no active iSCSI session for this client from the registering address",
-        ));
-    }
+    .await?;
     let allowed_host = boot_server(&state).await?;
     remote_console::register(
         &state.db_pool,
@@ -181,7 +195,7 @@ pub async fn register(
     })))
 }
 
-fn normalize(address: IpAddr) -> IpAddr {
+pub(super) fn normalize(address: IpAddr) -> IpAddr {
     match address {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(address),
         other => other,
@@ -205,7 +219,7 @@ async fn console_target(state: &AppState, id: &str) -> Result<(Client, String), 
             error(
                 StatusCode::CONFLICT,
                 "state_conflict",
-                "This client has not registered a console. Boot it into a Windows image serviced with the Diskless Manager reporter.",
+                "This client has not registered a console. Boot it into an image that has Diskless Client.",
             )
         })?;
     if registered_ip != client.ip.to_string() {
@@ -291,7 +305,7 @@ pub async fn socket(
         error(
             StatusCode::BAD_GATEWAY,
             "upstream_unavailable",
-            "The client did not accept the UltraVNC connection; check that it is online",
+            "The client did not accept the console connection; check that it is online",
         )
     })?;
     Ok(ws

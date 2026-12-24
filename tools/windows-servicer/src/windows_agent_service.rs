@@ -47,7 +47,7 @@ mod supported {
     use crate::windows_event_log::write_event;
 
     pub const SERVICE_NAME: &str = "DisklessManagerAgent";
-    const DISPLAY_NAME: &str = "Diskless Manager Windows Agent";
+    const DISPLAY_NAME: &str = "Diskless Client Agent";
     const DESCRIPTION: &str = "Uploads this client's boot-NIC driver report to Diskless Manager.";
     /// `WaitForSingleObject` sentinels, named here so this module does not
     /// depend on where the SDK surface re-exports them.

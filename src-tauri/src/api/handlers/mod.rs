@@ -20,6 +20,7 @@ pub mod config;
 pub mod control;
 pub mod dashboard;
 pub mod dhcp_reconciliation;
+pub mod diskless_client;
 pub mod disks;
 pub mod game_disks;
 pub mod hardware_identity;

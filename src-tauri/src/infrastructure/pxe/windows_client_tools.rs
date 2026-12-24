@@ -157,14 +157,14 @@ fn write_reporter_config(path: &Path, server_url: &str) -> Result<()> {
 }
 
 /// Create a directory and refuse one that leaves the volume through a link.
-fn directory(root: &Path, relative: &str) -> Result<PathBuf> {
+pub(super) fn directory(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = root.join(relative);
     fs::create_dir_all(&path)
         .with_context(|| format!("failed to create '{relative}' in the image"))?;
     let path = path.canonicalize()?;
     ensure!(
         path.starts_with(root),
-        "'{relative}' points outside the Windows volume"
+        "'{relative}' points outside the volume"
     );
     Ok(path)
 }
@@ -174,7 +174,7 @@ fn copy(source: &Path, directory: &Path) -> Result<()> {
     protect(&replace(source, directory)?)
 }
 
-fn replace(source: &Path, directory: &Path) -> Result<PathBuf> {
+pub(super) fn replace(source: &Path, directory: &Path) -> Result<PathBuf> {
     let name = source.file_name().context("tool file has no name")?;
     let target = directory.join(name);
     // Replace the entry itself: writing through a link could leave the volume.

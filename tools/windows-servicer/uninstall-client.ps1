@@ -71,5 +71,5 @@ if ((Test-Path -LiteralPath $InstallDirectory) -and -not (Get-ChildItem -Literal
     Remove-Item -LiteralPath $InstallDirectory -Force
 }
 
-Write-Host "Diskless Manager client application removed."
+Write-Host "Diskless Client removed."
 Write-Host "Files locked by a running report are removed after the next reboot."

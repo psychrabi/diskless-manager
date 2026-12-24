@@ -1,4 +1,4 @@
-//! Graphical entry point for the Diskless Manager Windows client.
+//! Graphical entry point for Diskless Client on Windows.
 //!
 //! This binary exists so the worker window can be launched, pinned, and
 //! packaged independently of the console/service executable.
@@ -38,7 +38,7 @@ fn show_error(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
 
     let text = message.encode_utf16().chain([0]).collect::<Vec<_>>();
-    let title = windows_sys::core::w!("Diskless Manager Windows Client");
+    let title = windows_sys::core::w!("Diskless Client");
     // Win32 reads both terminated strings synchronously.
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), title, MB_ICONERROR) };
 }

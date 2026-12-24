@@ -2,8 +2,10 @@
 # Universal installer for diskless-manager (x86_64).
 # Run from the bundle built by packaging/package-linux.sh: diskless-manager,
 # dist/, diskless-manager.service, diskless-proxy-dhcp.service and
-# diskless-manager.logrotate next to this script.
+# diskless-manager.logrotate next to this script, and diskless-client, which
+# the server hands to Linux clients.
 # Usage: sudo ./install.sh
+# Set BOOT_ROOT if the server's boot files are not in /srv/tftp.
 set -e
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -41,6 +43,9 @@ if [ -d /usr/lib/systemd/system ]; then UNIT_DIR=/usr/lib/systemd/system; else U
 install -m 0644 diskless-manager.service "$UNIT_DIR/diskless-manager.service"
 if [ -f diskless-proxy-dhcp.service ]; then
   install -m 0644 diskless-proxy-dhcp.service "$UNIT_DIR/diskless-proxy-dhcp.service"
+fi
+if [ -f diskless-client ]; then
+  install -D -m 0755 diskless-client "${BOOT_ROOT:-/srv/tftp}/tools/diskless-client/diskless-client"
 fi
 if [ -d /etc/logrotate.d ] && [ -f diskless-manager.logrotate ]; then
   install -m 0644 diskless-manager.logrotate /etc/logrotate.d/diskless-manager

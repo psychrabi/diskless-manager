@@ -58,6 +58,12 @@ jobs:
           cargo test --locked --manifest-path tools/windows-servicer/early-boot/Cargo.toml
           cargo clippy --locked --manifest-path tools/windows-servicer/early-boot/Cargo.toml --all-targets -- -D warnings
 
+      - name: Linux client format, tests and lint
+        run: |
+          cargo fmt --manifest-path tools/diskless-client/Cargo.toml -- --check
+          cargo test --locked --manifest-path tools/diskless-client/Cargo.toml
+          cargo clippy --locked --manifest-path tools/diskless-client/Cargo.toml --all-targets -- -D warnings
+
       - name: Cargo check
         run: cargo check --manifest-path src-tauri/Cargo.toml
 
@@ -177,6 +183,7 @@ jobs:
         run: |
           bun run build
           cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+          cargo build --release --locked --manifest-path tools/diskless-client/Cargo.toml
           sh packaging/package-linux.sh
 
       - name: Upload server archive

@@ -417,6 +417,22 @@ async fn resolve_power_credentials(
     })
 }
 
+/// Ask Diskless Client on the client for a power action, which needs no
+/// credentials. Returns false when the caller must use SSH instead.
+async fn power_through_diskless_client(
+    pool: &SqlitePool,
+    client_id: &str,
+    operation: &str,
+    force: bool,
+) -> bool {
+    crate::application::diskless_client::request_power(pool, client_id, operation, force)
+        .await
+        .unwrap_or_else(|error| {
+            error!(client_id, "Diskless Client power request failed: {error:#}");
+            false
+        })
+}
+
 async fn run_immediate_power(
     operation: &str,
     ip: &str,
@@ -567,23 +583,35 @@ async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_se
         "Reboot"
     };
 
-    let (success, message) = match crate::api::util::run_command(&mut build_power_command(
-        &op.operation_type,
-        &op.client_ip,
-        &op.master_os,
-        op.force,
-        &op.ssh_username,
-    ))
-    .await
-    {
-        Ok(output) if output.status.success() => (
+    let handed_over =
+        power_through_diskless_client(&pool, &op.client_id, &op.operation_type, op.force).await;
+    let result = if handed_over {
+        None
+    } else {
+        Some(
+            crate::api::util::run_command(&mut build_power_command(
+                &op.operation_type,
+                &op.client_ip,
+                &op.master_os,
+                op.force,
+                &op.ssh_username,
+            ))
+            .await,
+        )
+    };
+    let (success, message) = match result {
+        None => (
+            true,
+            format!("{} started on {} ({})", verb, op.client_name, op.client_ip),
+        ),
+        Some(Ok(output)) if output.status.success() => (
             true,
             format!(
                 "{} command sent to {} ({})",
                 verb, op.client_name, op.client_ip
             ),
         ),
-        Ok(output) => {
+        Some(Ok(output)) => {
             let msg = format!(
                 "Failed to {} {} client ({}): {}",
                 op.operation_type,
@@ -594,7 +622,7 @@ async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_se
             error!("{}", msg);
             (false, msg)
         }
-        Err(e) => {
+        Some(Err(e)) => {
             let msg = format!("Failed to execute SSH: {}", e);
             error!("{}", msg);
             (false, msg)
@@ -929,41 +957,47 @@ async fn run_power_request(
         }
     }
 
-    let (success, message) =
-        match run_immediate_power(action.as_str(), ip, &master_os, force, credentials).await {
-            Ok((true, _)) => {
-                let msg = format!(
-                    "{} command sent to {} ({})",
-                    action.label(),
-                    client.name,
-                    ip
-                );
-                info!("{}", msg);
-                (true, msg)
-            }
-            Ok((false, stderr)) => {
-                let msg = format!(
-                    "Failed to {} {} client ({}): {}",
-                    action.as_str(),
-                    if master_os.contains("linux") {
-                        "Linux"
-                    } else {
-                        "Windows"
-                    },
-                    ip,
-                    stderr
-                );
-                error!("{}", msg);
-                (false, msg)
-            }
-            Err(e) => {
-                error!("Failed to execute SSH: {}", e);
-                return Err(ErrorResponse::reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to execute SSH: {}", e),
-                ));
-            }
-        };
+    let handed_over =
+        power_through_diskless_client(&state.db_pool, &client.id, action.as_str(), force).await;
+    let result = if handed_over {
+        Ok((true, String::new()))
+    } else {
+        run_immediate_power(action.as_str(), ip, &master_os, force, credentials).await
+    };
+    let (success, message) = match result {
+        Ok((true, _)) => {
+            let msg = format!(
+                "{} command sent to {} ({})",
+                action.label(),
+                client.name,
+                ip
+            );
+            info!("{}", msg);
+            (true, msg)
+        }
+        Ok((false, stderr)) => {
+            let msg = format!(
+                "Failed to {} {} client ({}): {}",
+                action.as_str(),
+                if master_os.contains("linux") {
+                    "Linux"
+                } else {
+                    "Windows"
+                },
+                ip,
+                stderr
+            );
+            error!("{}", msg);
+            (false, msg)
+        }
+        Err(e) => {
+            error!("Failed to execute SSH: {}", e);
+            return Err(ErrorResponse::reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to execute SSH: {}", e),
+            ));
+        }
+    };
 
     // Log the operation
     let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));

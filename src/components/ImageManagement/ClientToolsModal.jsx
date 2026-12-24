@@ -28,29 +28,32 @@ const OPTIONS = [
   },
 ];
 
-/** Publish a new image from a Windows snapshot with the client tools added. */
+/** Publish a new image from a snapshot with Diskless Client added. */
 export default function ClientToolsModal({ image, onClose }) {
+  const windows = image.os_type === "windows";
   const snapshots = image.snapshots ?? [];
   const { register, formState: { errors, isSubmitting }, submit, close } = useImageForm({
     schema,
     defaultValues: {
       source_snapshot: snapshots.at(-1)?.name ?? "",
-      new_name: `${image.name.split("/").pop()}-vnc`,
-      set_computer_name: true,
+      new_name: `${image.name.split("/").pop()}-client`,
+      set_computer_name: windows,
       static_address: false,
     },
     save: (request) => addClientTools(image.id, request),
     successMessage: ({ new_name }) => `${new_name} is ready to assign`,
-    failurePrefix: "Could not add UltraVNC",
+    failurePrefix: "Could not add Diskless Client",
     onClose,
   });
 
   return (
-    <Modal isOpen onClose={isSubmitting ? () => {} : close} title="Add UltraVNC and client setup" size="xl">
+    <Modal isOpen onClose={isSubmitting ? () => {} : close} title="Add Diskless Client" size="xl">
       <form onSubmit={submit} className="space-y-4">
         <FieldDescription>
-          Creates a new image from a snapshot of {image.name}, which is not changed. UltraVNC starts
-          with Windows, so you can open a client from the Remote page at its sign-in screen.
+          Creates a new image from a snapshot of {image.name}, which is not changed.{" "}
+          {windows
+            ? "UltraVNC starts with Windows, so you can open a client from the Remote page at its sign-in screen."
+            : "Clients then report their details, and you can open their screen, restart them and switch SSH on or off from here."}
         </FieldDescription>
         <Field>
           <FieldLabel htmlFor="client-tools-snapshot">Snapshot</FieldLabel>
@@ -66,7 +69,7 @@ export default function ClientToolsModal({ image, onClose }) {
           <TextInput id="client-tools-name" {...register("new_name")} />
           {errors.new_name && <FieldError>{errors.new_name.message}</FieldError>}
         </Field>
-        {OPTIONS.map(({ field, label, description }) => (
+        {windows && OPTIONS.map(({ field, label, description }) => (
           <Field key={field} orientation="horizontal">
             <input
               id={`client-tools-${field}`}
