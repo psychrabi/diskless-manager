@@ -82,7 +82,8 @@ export default function ClientProvisioning() {
       recipe: adapting ? "windows" : recipe,
       media_id: mediaId,
       ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}),
-      ...(recipe !== "interactive" ? { image_name: imageName } : {}),
+      // An adaptation names the snapshot it adds; a fresh install names an image.
+      ...(recipe !== "interactive" ? { [adapting ? "publish_snapshot" : "image_name"]: imageName } : {}),
       ...(!adapting && sizeGb ? { size_gb: Number(sizeGb) } : {}),
       assign_on_ready: recipe !== "interactive" && assignOnReady,
       confirm_erase: true,
@@ -142,7 +143,7 @@ export default function ClientProvisioning() {
     setPasswordHash("");
   }, "Installation prepared. Boot the selected client to continue.", {
     title: "Prepare client installation", destructive: true,
-    description: adapting ? `${client?.name} will adapt only a private clone of the selected Windows source snapshot. The source image and current assignment remain untouched. The new image is published only after verification, and assigned only if you explicitly opt in.` : `${client?.name} will install to a new private draft image. Its current assignment and storage remain untouched. The draft is published only after a successful normal boot verification.`,
+    description: adapting ? `${client?.name} will adapt a private copy of the selected snapshot. After a verified boot, the result is added to the source image as a new snapshot; earlier snapshots stay unchanged. It is assigned only if you explicitly opt in.` : `${client?.name} will install to a new private draft image. Its current assignment and storage remain untouched. The draft is published only after a successful normal boot verification.`,
   });
 
   const loadPreview = async () => {
@@ -274,13 +275,13 @@ export default function ClientProvisioning() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="grid gap-1.5">
                     <label htmlFor="factory-source-image" className="text-xs font-medium text-muted-foreground">Source Windows image</label>
-                    <NativeSelect id="factory-source-image" value={sourceImageId} onChange={(event) => { setSourceImageId(event.target.value); setSourceSnapshot(""); }} disabled={busy}>
+                    <NativeSelect id="factory-source-image" value={sourceImageId} onChange={(event) => { setSourceImageId(event.target.value); setSourceSnapshot(images.find((image) => image.id === event.target.value)?.snapshots?.at(-1)?.name ?? ""); }} disabled={busy}>
                       <NativeSelectOption value="">Select ready Windows image</NativeSelectOption>
                       {images.map((image) => <NativeSelectOption key={image.id} value={image.id}>{image.name}</NativeSelectOption>)}
                     </NativeSelect>
                   </div>
                   <div className="grid gap-1.5">
-                    <label htmlFor="factory-source-snapshot" className="text-xs font-medium text-muted-foreground">Source snapshot</label>
+                    <label htmlFor="factory-source-snapshot" className="text-xs font-medium text-muted-foreground">Source snapshot (newest only)</label>
                     <NativeSelect id="factory-source-snapshot" value={sourceSnapshot} onChange={(event) => setSourceSnapshot(event.target.value)} disabled={busy || !sourceImage}>
                       <NativeSelectOption value="">Select source snapshot</NativeSelectOption>
                       {sourceImage?.snapshots?.map((snapshot) => <NativeSelectOption key={snapshot.name} value={snapshot.name}>{snapshot.name}</NativeSelectOption>)}
@@ -293,8 +294,8 @@ export default function ClientProvisioning() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   {recipe !== "interactive" && (
                     <div className="grid gap-1.5">
-                      <label htmlFor="factory-image-name" className="text-xs font-medium text-muted-foreground">Published image name</label>
-                      <Input id="factory-image-name" value={imageName} onChange={(event) => setImageName(event.target.value)} placeholder="ubuntu-workstations" className="h-10" />
+                      <label htmlFor="factory-image-name" className="text-xs font-medium text-muted-foreground">{adapting ? "New snapshot name" : "Published image name"}</label>
+                      <Input id="factory-image-name" value={imageName} onChange={(event) => setImageName(event.target.value)} placeholder={adapting ? "driver-update-2" : "ubuntu-workstations"} className="h-10" />
                     </div>
                   )}
                   <div className="grid gap-1.5">

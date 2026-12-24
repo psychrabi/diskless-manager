@@ -1,8 +1,8 @@
 //! Authenticated management and separately scoped preboot installation endpoints.
 use crate::{
     application::installation_service::{
-        winpe_console_active, AdaptationInventory, CreateInstallation, InstallationReport,
-        InstallationService,
+        publication_target, winpe_console_active, AdaptationInventory, CreateInstallation,
+        InstallationReport, InstallationService,
     },
     state::AppState,
     types::Claims,
@@ -354,10 +354,18 @@ pub async fn verify_normal_boot(
     let Some(draft) = session.draft_image_id.as_deref() else {
         return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
     };
+    let into = publication_target(&session.config_json).map_err(service_error)?;
+    let published = into.as_ref().map_or(draft, |into| into.source_id.as_str());
     state
         .application
         .images
-        .publish_verified_draft(&session.id, draft, &report.target_iqn, report.attempt)
+        .publish_verified_draft(
+            &session.id,
+            draft,
+            published,
+            &report.target_iqn,
+            report.attempt,
+        )
         .await
         .map_err(service_error)?;
     InstallationService::new(state.clone()).resume_published_cleanup(session.id.clone());

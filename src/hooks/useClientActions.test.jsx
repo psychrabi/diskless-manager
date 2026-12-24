@@ -25,10 +25,10 @@ it("saves an active managed Super session through the lifecycle API", async () =
 
   await act(() => result.current.saveSuper(
     { id: "client-1", name: "PC001", status: "Offline" },
-    { session: { state: "active", verification_only: false } },
+    { session: { state: "active", verification_only: false, isolated: true } },
   ));
 
-  expect(mocks.saveSuper).toHaveBeenCalledWith("client-1");
+  expect(mocks.saveSuper).toHaveBeenCalledWith("client-1", "save-now");
   expect(fetchData).toHaveBeenCalledOnce();
 });
 

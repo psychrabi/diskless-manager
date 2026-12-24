@@ -125,9 +125,9 @@ describe("Client provisioning page", () => {
     expect(within(source).queryByText("pool/draft")).not.toBeInTheDocument();
     expect(within(source).queryByText("pool/linux")).not.toBeInTheDocument();
     await user.selectOptions(source, "source-other");
-    await user.selectOptions(screen.getByLabelText("Source snapshot"), "gold");
+    expect(screen.getByLabelText("Source snapshot (newest only)")).toHaveValue("gold");
     expect(prepare).toBeDisabled();
-    await user.type(screen.getByLabelText("Published image name"), "windows-adapted");
+    await user.type(screen.getByLabelText("New snapshot name"), "windows-adapted");
     expect(prepare).toBeEnabled();
     confirm.mockResolvedValueOnce(false);
     await user.click(prepare);
@@ -135,14 +135,14 @@ describe("Client provisioning page", () => {
     await user.click(prepare);
     await waitFor(() => expect(api.start).toHaveBeenCalledWith("client-1", {
       recipe: "windows", media_id: "media-1", source_image_id: "source-other", source_snapshot: "gold",
-      image_name: "windows-adapted", assign_on_ready: false, confirm_erase: true,
+      publish_snapshot: "windows-adapted", assign_on_ready: false, confirm_erase: true,
     }));
-    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringMatching(/only a private clone.*source image and current assignment remain untouched.*only after verification.*explicitly opt in/) }));
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringMatching(/private copy.*After a verified boot.*added to the source image.*explicitly opt in/) }));
     await user.click(screen.getByLabelText("Assign to this client after verification"));
     await user.click(prepare);
     await waitFor(() => expect(api.start).toHaveBeenLastCalledWith("client-1", expect.objectContaining({ assign_on_ready: true })));
     await user.selectOptions(source, "");
-    expect(screen.getByLabelText("Source snapshot")).toHaveValue("");
+    expect(screen.getByLabelText("Source snapshot (newest only)")).toHaveValue("");
     expect(prepare).toBeDisabled();
   });
 

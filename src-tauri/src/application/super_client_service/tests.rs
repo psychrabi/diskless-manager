@@ -82,19 +82,6 @@ impl ImageBackend for FakeImages {
             .insert(destination.into(), source.into());
         Ok(())
     }
-    fn promote_clone(&self, name: &str) -> Result<()> {
-        let mut origins = self.origins.lock().unwrap();
-        if let Some(origin) = origins.remove(name) {
-            let (source, snapshot) = origin.rsplit_once('@').unwrap();
-            let moved = format!("{name}@{snapshot}");
-            let mut snapshots = self.snapshots.lock().unwrap();
-            if snapshots.remove(&origin) {
-                snapshots.insert(moved.clone());
-                origins.insert(source.to_owned(), moved);
-            }
-        }
-        Ok(())
-    }
     fn create_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
         if self.fail_create_snapshot.swap(false, Ordering::SeqCst) {
             anyhow::bail!("injected snapshot creation failure");
@@ -1894,97 +1881,170 @@ async fn super_refuses_identity_and_unfinished_installation_owners() {
         .is_err());
 }
 
+fn volume_guard(fail: bool) -> Arc<FakeVolumeSafety> {
+    Arc::new(FakeVolumeSafety {
+        fail,
+        calls: Mutex::new(Vec::new()),
+    })
+}
+
 #[tokio::test]
-async fn windows_save_without_worker_retries_offline_verification_before_publication() {
-    let (mut service, clients, sessions, backend, _, client, _root) = fixture().await;
-    sqlx::query("UPDATE images SET os_type = 'windows' WHERE name = 'pool/super-working-session1'")
+async fn unsafe_windows_disk_is_not_published_and_the_session_stays_open() {
+    let (mut service, clients, sessions, backend, iscsi, client, _root) = fixture().await;
+    sqlx::query("UPDATE images SET os_type = 'windows' WHERE id = 'master-id'")
         .execute(sessions.pool())
         .await
         .unwrap();
+    let session = service
+        .enter(client.id.as_str(), false, false)
+        .await
+        .unwrap();
+    let state = || async {
+        sessions
+            .get_for_client(client.id.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    service.volume_safety = Some(volume_guard(true));
+
+    let error = service
+        .save(client.id.as_str(), Some("release-2".into()))
+        .await
+        .unwrap_err();
+
+    assert!(format!("{error:#}").contains("injected offline verification failure"));
+    assert_eq!(state().await, SuperSessionState::Active);
+    assert!(!backend.exists("pool/master@release-2").unwrap());
+    assert!(backend.exists(&session.working_clone).unwrap());
+    // The client can boot the working disk again to shut Windows down.
+    assert_eq!(
+        iscsi.target.lock().unwrap().as_ref().unwrap().luns[0].block_device,
+        PathBuf::from(format!("/dev/zvol/{}", session.working_clone))
+    );
+    let unchanged = clients.find_by_id(&client.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.snapshot, client.snapshot);
+
+    // Once checked, a failed publication is retried without checking again.
+    let passing = volume_guard(false);
+    service.volume_safety = Some(passing.clone());
+    backend.fail_receive.store(true, Ordering::SeqCst);
+    assert!(service
+        .save(client.id.as_str(), Some("release-2".into()))
+        .await
+        .is_err());
+    assert_eq!(
+        passing.calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&session.working_clone)
+    );
+    service.volume_safety = Some(volume_guard(true));
+    service.save(client.id.as_str(), None).await.unwrap();
+    assert!(backend.exists("pool/master@release-2").unwrap());
+}
+
+#[tokio::test]
+async fn refused_windows_save_can_still_be_discarded() {
+    let (mut service, _, sessions, _, _, client, _root) = fixture().await;
+    sqlx::query("UPDATE images SET os_type = 'windows' WHERE id = 'master-id'")
+        .execute(sessions.pool())
+        .await
+        .unwrap();
+    service
+        .enter(client.id.as_str(), false, false)
+        .await
+        .unwrap();
+    service.volume_safety = Some(volume_guard(true));
+    assert!(service
+        .save(client.id.as_str(), Some("release-2".into()))
+        .await
+        .is_err());
+    service.discard(client.id.as_str()).await.unwrap();
+    assert!(sessions.list_incomplete().await.unwrap().is_empty());
+}
+
+async fn save_non_persistent_client(origin: Option<&str>) -> (Client, Arc<FakeImages>) {
+    let (service, clients, _, backend, _, mut client, _root) = fixture().await;
+    client.keep_writeback = false;
+    clients.update(&client).await.unwrap();
+    service
+        .enter(client.id.as_str(), false, false)
+        .await
+        .unwrap();
+    match origin {
+        Some(origin) => backend
+            .origins
+            .lock()
+            .unwrap()
+            .insert("pool/client-writeback".into(), origin.into()),
+        None => backend
+            .origins
+            .lock()
+            .unwrap()
+            .remove("pool/client-writeback"),
+    };
+    service
+        .save(client.id.as_str(), Some("release-2".into()))
+        .await
+        .unwrap();
+    let saved = clients.find_by_id(&client.id).await.unwrap().unwrap();
+    assert_ne!(saved.writeback.as_deref(), Some("pool/client-writeback"));
+    (saved, backend)
+}
+
+#[tokio::test]
+async fn save_removes_the_disk_a_non_persistent_client_no_longer_uses() {
+    let (saved, backend) = save_non_persistent_client(Some("pool/master@v1")).await;
+    assert!(!backend.exists("pool/client-writeback").unwrap());
+    assert!(backend.exists(saved.writeback.as_deref().unwrap()).unwrap());
+}
+
+#[tokio::test]
+async fn save_keeps_a_disk_that_is_not_a_clone_of_the_saved_image() {
+    for origin in [None, Some("pool/other@v1")] {
+        let (_, backend) = save_non_persistent_client(origin).await;
+        assert!(backend.exists("pool/client-writeback").unwrap());
+    }
+}
+
+#[tokio::test]
+async fn session_from_an_older_version_can_only_be_discarded() {
+    let (service, _, sessions, backend, _, client, _root) = fixture().await;
     backend
         .datasets
         .lock()
         .unwrap()
         .insert("pool/super-working-session1".into());
-    let mut session = active_session(&client, SuperSessionState::Active);
-    session.id = "12345678-1234-1234-1234-123456789abc".into();
-    sessions.insert(&session).await.unwrap();
-    let guard = Arc::new(FakeVolumeSafety {
-        fail: true,
-        calls: Mutex::new(Vec::new()),
-    });
-    service.volume_safety = Some(guard.clone());
-    let error = service.save(client.id.as_str(), None).await.unwrap_err();
-    assert!(format!("{error:#}").contains("injected offline verification failure"));
-    assert_eq!(guard.calls.lock().unwrap().len(), 1);
-    let candidate = service
-        .images
-        .get(&format!(
-            "pool/super-revision-{}",
-            session.id.replace('-', "")
-        ))
+    sessions
+        .insert(&active_session(&client, SuperSessionState::Active))
         .await
         .unwrap();
-    assert_eq!(candidate.status, "preparing");
-    assert!(service
-        .images
-        .snapshots(&candidate.id)
+
+    let error = service
+        .save(client.id.as_str(), Some("release-2".into()))
         .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        clients
-            .find_by_id(&client.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .master,
-        client.master
-    );
-    let retry = Arc::new(FakeVolumeSafety {
-        fail: false,
-        calls: Mutex::new(Vec::new()),
-    });
-    service.volume_safety = Some(retry.clone());
-    assert!(service.discard(client.id.as_str()).await.is_err());
-    service.save(client.id.as_str(), None).await.unwrap();
-    assert_eq!(
-        retry.calls.lock().unwrap().as_slice(),
-        guard.calls.lock().unwrap().as_slice()
-    );
-    assert_eq!(
-        clients
-            .find_by_id(&client.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .master,
-        candidate.name
-    );
+        .unwrap_err();
+
+    assert!(format!("{error:#}").contains("older version"));
+    service.discard(client.id.as_str()).await.unwrap();
     assert!(sessions.list_incomplete().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn save_publishes_independent_revision_and_only_reassigns_its_client() {
-    let (service, clients, sessions, backend, iscsi, client, media_root) = fixture().await;
+async fn save_keeps_the_image_and_only_reassigns_its_client() {
+    let (service, clients, sessions, _, iscsi, client, media_root) = fixture().await;
     let mut other = client.clone();
     other.id = ClientId::new();
     other.name = "client-b".into();
     other.mac = MacAddress::parse("02:00:00:00:00:02").unwrap();
     other.ip = "192.0.2.2".parse().unwrap();
     other.target_iqn = Some("iqn.test:client-b".into());
+    other.block_store = Some("block_client_b".into());
+    other.block_device = Some("/dev/zvol/pool/client-b".into());
+    other.writeback = Some("pool/client-b".into());
     clients.insert(&other).await.unwrap();
-    backend
-        .datasets
-        .lock()
-        .unwrap()
-        .insert("pool/super-working-session1".into());
-    backend.origins.lock().unwrap().insert(
-        "pool/super-working-session1".into(),
-        "pool/master@v1".into(),
-    );
-    sessions
-        .insert(&active_session(&client, SuperSessionState::Active))
+    service
+        .enter(client.id.as_str(), false, false)
         .await
         .unwrap();
     let menu = media_root
@@ -2001,74 +2061,103 @@ async fn save_publishes_independent_revision_and_only_reassigns_its_client() {
     )
     .await
     .unwrap();
-    service.save(client.id.as_str(), None).await.unwrap();
+
+    service
+        .save(client.id.as_str(), Some("release-2".into()))
+        .await
+        .unwrap();
+
     let retained = tokio::fs::read_to_string(menu).await.unwrap();
     assert!(retained.contains("Super-session boot denied"));
     let updated = clients.find_by_id(&client.id).await.unwrap().unwrap();
     let unchanged = clients.find_by_id(&other.id).await.unwrap().unwrap();
-    assert!(updated.master.contains("super-revision-session1"));
-    assert!(!backend
-        .exists(&format!("{}@super-save-session1", updated.master))
-        .unwrap());
-
-    assert_ne!(updated.writeback, client.writeback);
+    assert_eq!(updated.master, client.master);
+    assert_eq!(updated.snapshot.as_deref(), Some("pool/master@release-2"));
     let expected_device = format!("/dev/zvol/{}", updated.writeback.as_deref().unwrap());
-    assert_eq!(
-        updated.block_device.as_deref(),
-        Some(expected_device.as_str())
-    );
-    sqlx::query("UPDATE clients SET block_device = '/dev/zvol/stale' WHERE id IN (?, ?)")
-        .bind(client.id.as_str())
-        .bind(other.id.as_str())
+    assert_eq!(updated.block_device, Some(expected_device));
+    assert_eq!(unchanged.snapshot, other.snapshot);
+    assert_eq!(unchanged.writeback, other.writeback);
+    assert!(sessions.list_incomplete().await.unwrap().is_empty());
+    assert_eq!(iscsi.seen_lun_counts.lock().unwrap().last(), Some(&1));
+}
+
+#[tokio::test]
+async fn migration_repairs_block_devices_left_by_older_super_saves() {
+    let (_, clients, sessions, _, _, client, _root) = fixture().await;
+    let mut stale = client.clone();
+    stale.master = "pool/super-revision-session1".into();
+    stale.snapshot = Some("pool/super-revision-session1@published-session1".into());
+    stale.writeback = Some("pool/super-session1".into());
+    stale.block_store = Some("super_saved_session1".into());
+    stale.block_device = Some("/dev/zvol/stale".into());
+    clients.update(&stale).await.unwrap();
+    sessions
+        .insert(&active_session(&client, SuperSessionState::Active))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE super_sessions SET state = 'completed'")
         .execute(sessions.pool())
         .await
         .unwrap();
+
     sqlx::raw_sql(include_str!(
         "../../../migrations/0038_repair_super_save_block_device.sql"
     ))
     .execute(sessions.pool())
     .await
     .unwrap();
+
     let repaired = clients.find_by_id(&client.id).await.unwrap().unwrap();
     assert_eq!(
         repaired.block_device.as_deref(),
-        Some(expected_device.as_str())
+        Some("/dev/zvol/pool/super-session1")
     );
-    let unrelated = clients.find_by_id(&other.id).await.unwrap().unwrap();
-    assert_eq!(unrelated.block_device.as_deref(), Some("/dev/zvol/stale"));
-    assert_eq!(unchanged.master, other.master);
-    assert_eq!(unchanged.writeback, other.writeback);
-    assert_eq!(backend.origins.lock().unwrap().get(&updated.master), None);
-    assert!(sessions.list_incomplete().await.unwrap().is_empty());
-    assert_eq!(iscsi.seen_lun_counts.lock().unwrap().last(), Some(&1));
 }
 
 #[tokio::test]
 async fn deleting_an_old_super_revision_removes_only_its_internal_save_snapshot() {
     let (service, clients, sessions, backend, _, client, _root) = fixture().await;
+    let name = "pool/super-revision-session1";
+    let now = Utc::now();
+    let revision = Image {
+        id: "revision-id".into(),
+        name: name.into(),
+        kind: ImageKind::Master,
+        os_type: OsType::Linux,
+        size_gb: 50,
+        path: PathBuf::from(format!("/dev/zvol/{name}")),
+        format: ImageFormat::Raw,
+        status: "ready".into(),
+        description: None,
+        parent_id: None,
+        source_snapshot: None,
+        checksum: None,
+        is_default: false,
+        created_at: now,
+        updated_at: now,
+    };
+    ImageRepository::new(sessions.pool().clone())
+        .insert(&revision)
+        .await
+        .unwrap();
+    backend.datasets.lock().unwrap().insert(name.into());
+    backend.destroy("pool/super-working-session1").unwrap();
     backend
-        .datasets
-        .lock()
-        .unwrap()
-        .insert("pool/super-working-session1".into());
+        .create_snapshot(name, "super-save-session1")
+        .unwrap();
+    let internal = format!("{name}@super-save-session1");
+    // The completed session that left the snapshot behind proves it is internal.
     sessions
         .insert(&active_session(&client, SuperSessionState::Active))
         .await
         .unwrap();
-    service.save(client.id.as_str(), None).await.unwrap();
-
-    let revision = service
-        .images
-        .get("pool/super-revision-session1")
+    sqlx::query("UPDATE super_sessions SET state = 'completed'")
+        .execute(sessions.pool())
         .await
         .unwrap();
-    let published = service.images.snapshots(&revision.id).await.unwrap();
-    assert_eq!(published.len(), 1);
-    service.images.delete(&published[0].id).await.unwrap();
-    backend
-        .create_snapshot(&revision.name, "super-save-session1")
-        .unwrap();
-    let internal = format!("{}@super-save-session1", revision.name);
+    let mut assigned = client.clone();
+    assigned.master = name.into();
+    clients.update(&assigned).await.unwrap();
 
     let error = service.images.delete(&revision.id).await.unwrap_err();
     assert!(format!("{error:#}").contains("while clients are assigned"));
@@ -2077,7 +2166,7 @@ async fn deleting_an_old_super_revision_removes_only_its_internal_save_snapshot(
     clients.update(&client).await.unwrap();
     service.images.delete(&revision.id).await.unwrap();
     assert!(!backend.exists(&internal).unwrap());
-    assert!(!backend.exists(&revision.name).unwrap());
+    assert!(!backend.exists(name).unwrap());
 }
 
 #[tokio::test]
@@ -2184,23 +2273,17 @@ async fn discard_restores_selected_game_lun_when_game_disk_is_enabled() {
 
 #[tokio::test]
 async fn save_target_failure_is_retried_from_durable_saving_state() {
-    let (service, clients, sessions, backend, iscsi, client, _media_root) = fixture().await;
-    backend
-        .datasets
-        .lock()
-        .unwrap()
-        .insert("pool/super-working-session1".into());
-    backend.origins.lock().unwrap().insert(
-        "pool/super-working-session1".into(),
-        "pool/master@v1".into(),
-    );
-    sessions
-        .insert(&active_session(&client, SuperSessionState::Active))
+    let (service, clients, sessions, _, iscsi, client, _media_root) = fixture().await;
+    service
+        .enter(client.id.as_str(), false, false)
         .await
         .unwrap();
     iscsi.fail_create_once.store(true, Ordering::SeqCst);
 
-    assert!(service.save(client.id.as_str(), None).await.is_err());
+    assert!(service
+        .save(client.id.as_str(), Some("release-2".into()))
+        .await
+        .is_err());
     let recovery = sessions
         .get_for_client(client.id.as_str())
         .await
@@ -2213,13 +2296,16 @@ async fn save_target_failure_is_retried_from_durable_saving_state() {
         .await
         .unwrap();
     assert!(sessions.list_incomplete().await.unwrap().is_empty());
-    assert!(clients
-        .find_by_id(&client.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .master
-        .contains("super-revision-session1"));
+    assert_eq!(
+        clients
+            .find_by_id(&client.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .as_deref(),
+        Some("pool/master@release-2")
+    );
 }
 
 #[tokio::test]
@@ -2256,18 +2342,9 @@ async fn target_failure_retains_recovery_record_and_retry_completes_discard() {
 
 #[tokio::test]
 async fn reports_when_failure_cannot_be_marked_for_recovery() {
-    let (service, _clients, sessions, backend, iscsi, client, _media_root) = fixture().await;
-    backend
-        .datasets
-        .lock()
-        .unwrap()
-        .insert("pool/super-working-session1".into());
-    backend.origins.lock().unwrap().insert(
-        "pool/super-working-session1".into(),
-        "pool/master@v1".into(),
-    );
-    sessions
-        .insert(&active_session(&client, SuperSessionState::Active))
+    let (service, _clients, sessions, _, iscsi, client, _media_root) = fixture().await;
+    service
+        .enter(client.id.as_str(), false, false)
         .await
         .unwrap();
     sqlx::query("CREATE TRIGGER reject_super_recovery BEFORE UPDATE OF state ON super_sessions WHEN NEW.state = 'recovery_required' BEGIN SELECT RAISE(ABORT, 'forced recovery journal failure'); END")
@@ -2276,7 +2353,10 @@ async fn reports_when_failure_cannot_be_marked_for_recovery() {
         .unwrap();
     iscsi.fail_create_once.store(true, Ordering::SeqCst);
 
-    let error = service.save(client.id.as_str(), None).await.unwrap_err();
+    let error = service
+        .save(client.id.as_str(), Some("release-2".into()))
+        .await
+        .unwrap_err();
     let detail = format!("{error:#}");
     assert!(
         detail.contains("could not persist recovery state"),

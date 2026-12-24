@@ -351,10 +351,28 @@ impl ImageBackend for ZfsImageBackend {
         })
     }
 
-    fn promote_clone(&self, name: &str) -> Result<()> {
-        self.command
-            .execute(["zfs", "promote", name])
-            .with_context(|| format!("failed to promote ZFS clone '{name}'"))
+    fn is_latest_snapshot(&self, snapshot: &str) -> Result<bool> {
+        let (dataset, _) = snapshot
+            .split_once('@')
+            .context("snapshot name has no dataset")?;
+        let snapshots = self.command.execute_output([
+            "zfs",
+            "list",
+            "-H",
+            "-t",
+            "snapshot",
+            "-o",
+            "name",
+            "-s",
+            "createtxg",
+            dataset,
+        ])?;
+        Ok(snapshots.lines().last().map(str::trim) == Some(snapshot))
+    }
+
+    fn is_same_snapshot(&self, first: &str, second: &str) -> Result<bool> {
+        let guid = self.command.get_property("guid", first)?;
+        Ok(guid.is_some() && guid == self.command.get_property("guid", second)?)
     }
 
     fn create_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {

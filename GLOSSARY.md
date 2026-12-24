@@ -49,7 +49,7 @@ The session-owned iSCSI target that exposes only the verification candidate, usi
 _Avoid_: install target, which exposes the draft and installer media.
 
 **Published image**:
-A draft image that a verification boot has proven; its status becomes `ready` and it becomes assignable.
+What a verification boot has proven and made assignable: a fresh installation's draft, which becomes `ready`, or the source image of an adaptation, which gains a snapshot.
 _Avoid_: final image, when publication is the specific verified step.
 
 **Manual boot**:

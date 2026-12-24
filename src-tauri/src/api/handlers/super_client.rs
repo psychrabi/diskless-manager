@@ -101,7 +101,7 @@ fn safe_error(error: &anyhow::Error) -> (StatusCode, Json<Value>) {
         StatusCode::NOT_FOUND => "Requested media or client was not found",
         StatusCode::UNPROCESSABLE_ENTITY => "The media or requested values are invalid",
         StatusCode::CONFLICT if safety_failure => {
-            "Windows safety verification failed. Check that Windows was fully shut down and see server logs before retrying."
+            "Windows safety verification failed, so nothing was saved. Boot the client, shut Windows down fully (no hibernation) and save again, or discard the session. See server logs for details."
         }
         StatusCode::CONFLICT => "The operation conflicts with current client or media state",
         _ => "The operation could not be completed",

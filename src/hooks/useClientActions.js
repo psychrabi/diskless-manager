@@ -10,11 +10,13 @@ const TITLE = "Client Management";
 const describeError = (error) => error?.message || String(error);
 
 function saveDescription(client, session) {
-  const description = session.isolated
-    ? "Publish the working disk as a new snapshot and assign it to this client. Other clients keep their current assignments."
-    : session.direct_master
-      ? "Create a new snapshot of the updated master image and boot this client from it. The pre-session checkpoint is removed."
-      : `Publish ${client.name}'s installer changes as a new image revision and return the client to normal mode?`;
+  const publication = session.direct_master
+    ? "Create a new snapshot of the updated master image and boot this client from it. The pre-session checkpoint is removed."
+    : "Publish the working disk as a new snapshot and assign it to this client. Other clients keep their current assignments.";
+  const previousDisk = client.keep_writeback === false
+    ? "The client's previous disk is deleted."
+    : "The client starts on a fresh disk; its previous one, with its own changes, is kept.";
+  const description = `${publication} ${previousDisk}`;
   const check = session.boot_nic_check;
   if (check === null) {
     return `${description} This session has no boot NIC check. After driver changes, run diskless-windows-servicer.exe check-boot-nic before shutting down the Super Client.`;
@@ -178,8 +180,7 @@ export function useClientActions({ refresh, openEdit, openPower } = {}) {
             : "Save is available only for an offline client with an active Super session or a matching pending operation.");
           return;
         }
-        const savesSnapshot = Boolean(session.isolated || session.direct_master);
-        const snapshotRequired = savesSnapshot && !retrySave;
+        const snapshotRequired = !retrySave;
         return runConfirmed({
           prompt: {
             title: retrySave ? "Retry Super Save" : "Save Super Changes",
@@ -189,9 +190,7 @@ export function useClientActions({ refresh, openEdit, openPower } = {}) {
           },
           snapshotRequired,
           execute: (input) => snapshotRequired ? saveSuperSession(client.id, input) : saveSuperSession(client.id),
-          successMessage: savesSnapshot
-            ? "Super changes saved. The client now boots from the new snapshot."
-            : "Super changes saved as a new image revision.",
+          successMessage: "Super changes saved. The client now boots from the new snapshot.",
           failureMessage: "Failed to save Super changes",
         });
       },

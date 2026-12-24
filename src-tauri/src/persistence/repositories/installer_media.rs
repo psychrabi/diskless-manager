@@ -304,8 +304,10 @@ impl SuperSessionState {
             ) | (
                 Self::Active,
                 Self::Saving | Self::Discarding | Self::RecoveryRequired
-            ) | (Self::Saving, Self::RecoveryRequired | Self::Completed)
-                | (Self::Discarding, Self::RecoveryRequired | Self::Completed)
+            ) | (
+                Self::Saving,
+                Self::Active | Self::RecoveryRequired | Self::Completed
+            ) | (Self::Discarding, Self::RecoveryRequired | Self::Completed)
                 | (
                     Self::RecoveryRequired,
                     Self::Preparing

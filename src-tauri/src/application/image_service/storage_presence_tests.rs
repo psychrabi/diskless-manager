@@ -10,7 +10,6 @@ struct FakeStorage {
     fail_rollback: bool,
     snapshots: Vec<String>,
     boot_probe: BootProbe,
-    promoted: Arc<std::sync::atomic::AtomicBool>,
     imports: Arc<std::sync::Mutex<Vec<String>>>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
     allow_destroy: bool,
@@ -21,13 +20,7 @@ impl ImageBackend for FakeStorage {
     }
 
     fn clone_origin(&self, _: &str) -> Result<Option<String>> {
-        Ok((!self.promoted.load(std::sync::atomic::Ordering::SeqCst))
-            .then(|| "pool/origin@snapshot".to_owned()))
-    }
-    fn promote_clone(&self, _: &str) -> Result<()> {
-        self.promoted
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
+        Ok(Some("pool/origin@snapshot".to_owned()))
     }
     fn owns_pending_import(&self, _: &str, image_id: &str) -> Result<bool> {
         Ok(image_id == "owned-test-import")
@@ -135,7 +128,6 @@ async fn service_with_virtual_size(
             fail_rollback: false,
             boot_probe: BootProbe::default(),
             snapshots: Vec::new(),
-            promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             imports: Arc::new(std::sync::Mutex::new(Vec::new())),
             allow_destroy: false,
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -156,7 +148,6 @@ async fn service_with_log(
             fail_rollback: false,
             boot_probe: BootProbe::default(),
             snapshots: Vec::new(),
-            promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             imports: Arc::new(std::sync::Mutex::new(Vec::new())),
             log,
             allow_destroy: true,
@@ -514,7 +505,6 @@ async fn health_accepts_a_windows_image_with_ntfs_and_an_efi_partition() {
             ],
         },
         snapshots: Vec::new(),
-        promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         imports: Arc::new(std::sync::Mutex::new(Vec::new())),
         allow_destroy: false,
         log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -546,7 +536,6 @@ fn imports_raw_files_directly_and_converts_other_formats_at_the_destination() {
         fail_rollback: false,
         boot_probe: BootProbe::default(),
         snapshots: Vec::new(),
-        promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         imports: Arc::clone(&imports),
         allow_destroy: false,
         log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -710,7 +699,6 @@ async fn rollback_failure_keeps_newer_snapshot_metadata() {
         fail_rollback: true,
         boot_probe: BootProbe::default(),
         snapshots: Vec::new(),
-        promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         imports: Arc::new(std::sync::Mutex::new(Vec::new())),
         allow_destroy: false,
         log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -795,7 +783,6 @@ async fn rollback_refuses_untracked_zfs_snapshots() {
         fail_rollback: false,
         boot_probe: BootProbe::default(),
         snapshots: vec!["manual-backup".into()],
-        promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         imports: Arc::new(std::sync::Mutex::new(Vec::new())),
         allow_destroy: false,
         log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -833,13 +820,6 @@ async fn missing_snapshot_then_missing_default_can_be_removed() {
     assert!(service.repository.list().await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn promoting_serviced_clone_severs_its_origin_and_is_retry_safe() {
-    let service = service(&["pool/clone"], false).await;
-    service.promote_clone("pool/clone").await.unwrap();
-    service.promote_clone("pool/clone").await.unwrap();
-    assert_eq!(service.backend.clone_origin("pool/clone").unwrap(), None);
-}
 #[tokio::test]
 async fn failed_query_never_allows_metadata_deletion() {
     let service = service(&[], true).await;
@@ -921,7 +901,6 @@ async fn revision_can_be_default_without_a_matching_test_for_every_recorded_nic(
             fail_rollback: false,
             boot_probe: BootProbe::default(),
             snapshots: Vec::new(),
-            promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             imports: Arc::new(std::sync::Mutex::new(Vec::new())),
             allow_destroy: false,
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -999,7 +978,6 @@ async fn deleting_boot_test_candidate_preserves_history() {
         fail_rollback: false,
         boot_probe: BootProbe::default(),
         snapshots: Vec::new(),
-        promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         imports: Arc::new(std::sync::Mutex::new(Vec::new())),
         allow_destroy: false,
         log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1025,7 +1003,6 @@ async fn deleting_boot_test_candidate_preserves_history() {
         fail_rollback: false,
         boot_probe: BootProbe::default(),
         snapshots: Vec::new(),
-        promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         imports: Arc::new(std::sync::Mutex::new(Vec::new())),
         allow_destroy: false,
         log: Arc::new(std::sync::Mutex::new(Vec::new())),

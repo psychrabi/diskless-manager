@@ -675,10 +675,6 @@ mod operation_tests {
                 .insert(destination.into(), source.into());
             Ok(())
         }
-        fn promote_clone(&self, name: &str) -> Result<()> {
-            self.origins.lock().unwrap().remove(name);
-            Ok(())
-        }
         fn create_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
             self.snapshots
                 .lock()

@@ -1,5 +1,5 @@
-//! `POST /api/images/{id}/client-tools`: publish a copy of a Windows image
-//! with Diskless Client and the boot-time client setup added.
+//! `POST /api/images/{id}/client-tools`: add Diskless Client and the boot-time
+//! client setup to an image as a new snapshot.
 
 use axum::{
     extract::{Path, State},
@@ -49,7 +49,7 @@ mod tests {
         };
         let request = serde_json::from_value(serde_json::json!({
             "source_snapshot": "installed",
-            "new_name": "win11-tools",
+            "snapshot_name": "with-tools",
         }))
         .unwrap();
         let (status, _) = add_client_tools(

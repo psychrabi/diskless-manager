@@ -1,5 +1,6 @@
 //! Client-bound installation sessions. Partitioning is performed only by scoped, identity-gated boot payloads.
 use crate::{
+    application::image_service::Publication,
     core::image::CreateImageRequest,
     domain::{Client, InstallerProfile},
     infrastructure::iscsi::{ChapCredentials, IscsiLunSpec, IscsiTargetSpec},
@@ -30,6 +31,9 @@ pub struct CreateInstallation {
     pub size_gb: Option<u64>,
     pub source_image_id: Option<String>,
     pub source_snapshot: Option<String>,
+    /// Adaptation only: the snapshot the result adds to the source image.
+    #[serde(default)]
+    pub publish_snapshot: Option<String>,
     #[serde(default)]
     pub assign_on_ready: bool,
     pub confirm_erase: bool,
@@ -159,6 +163,28 @@ fn serviced_snapshot_name(revision_id: &str) -> Result<String> {
     Ok(format!("serviced-{compact_id}"))
 }
 
+/// An adaptation adds what it built to its source image: the snapshot it
+/// started from and the one it adds.
+pub(crate) struct IntoSource {
+    pub(crate) source_id: String,
+    pub(crate) origin: String,
+    pub(crate) release: String,
+}
+
+/// `None` for sessions that publish their draft as an image of its own.
+pub(crate) fn publication_target(config_json: &str) -> Result<Option<IntoSource>> {
+    let config: serde_json::Value =
+        serde_json::from_str(config_json).context("installation configuration is invalid")?;
+    let text = |key: &str| config[key].as_str().map(str::to_owned);
+    Ok(text("publish_snapshot").and_then(|release| {
+        Some(IntoSource {
+            source_id: text("source_image_id")?,
+            origin: text("source_snapshot")?,
+            release,
+        })
+    }))
+}
+
 /// The WinPE image may bake an old servicer; the server is the source of truth.
 /// Return `(bytes, lowercase sha256)` for the current helper under the boot root.
 fn servicer_metadata(root: &std::path::Path, name: &str) -> Option<(u64, String)> {
@@ -245,7 +271,7 @@ impl InstallationService {
             .client_mutations
             .lock_client_and_resource(&initial.client_id, "verified-image-factory")
             .await;
-        let session = self
+        let mut session = self
             .repository
             .get(id)
             .await?
@@ -290,30 +316,6 @@ impl InstallationService {
         tokio::task::spawn_blocking(move || storage.remove_owned_session_target(&session_target))
             .await?
             .context("failed to remove published installer target")?;
-        if let Some(revision_id) = shared_driver_revision_id(&session.config_json)? {
-            let image_id = session
-                .published_image_id
-                .as_deref()
-                .context("published shared Windows revision has no image")?;
-            let snapshot_name = serviced_snapshot_name(&revision_id)?;
-            let snapshots = self.state.application.images.snapshots(image_id).await?;
-            if !snapshots
-                .iter()
-                .any(|snapshot| snapshot.name == snapshot_name && snapshot.status == "ready")
-            {
-                self.state
-                    .application
-                    .images
-                    .create_snapshot(image_id, &snapshot_name)
-                    .await?;
-            }
-            crate::application::windows_servicing::publish_managed_revision(
-                &self.state.db_pool,
-                &revision_id,
-                image_id,
-            )
-            .await?;
-        }
         if let Some(target_to_remove) = target {
             let storage = self.state.application.storage.clone();
             tokio::task::spawn_blocking(move || {
@@ -353,6 +355,31 @@ impl InstallationService {
                     format!("failed to delete verification snapshot {snapshot} for draft {draft}")
                 })?;
         }
+        self.publish_into_source(&mut session).await?;
+        if let Some(revision_id) = shared_driver_revision_id(&session.config_json)? {
+            let image_id = session
+                .published_image_id
+                .as_deref()
+                .context("published shared Windows revision has no image")?;
+            let snapshot_name = serviced_snapshot_name(&revision_id)?;
+            let snapshots = self.state.application.images.snapshots(image_id).await?;
+            if !snapshots
+                .iter()
+                .any(|snapshot| snapshot.name == snapshot_name && snapshot.status == "ready")
+            {
+                self.state
+                    .application
+                    .images
+                    .create_snapshot(image_id, &snapshot_name)
+                    .await?;
+            }
+            crate::application::windows_servicing::publish_managed_revision(
+                &self.state.db_pool,
+                &revision_id,
+                image_id,
+            )
+            .await?;
+        }
         self.remove_adaptation_bundle(&session.id).await;
         self.repository
             .finish_published_cleanup(&session)
@@ -372,6 +399,69 @@ impl InstallationService {
             .await
             .context("failed to record the published image assignment")
     }
+    /// Add a verified adaptation to its source image and drop the draft. When
+    /// the source can no longer take it, the draft is published as an image
+    /// instead, so verified work is never lost. Safe to retry.
+    async fn publish_into_source(&self, session: &mut InstallationSession) -> Result<()> {
+        let Some(into) = publication_target(&session.config_json)? else {
+            return Ok(());
+        };
+        let (Some(published), Some(draft_id)) = (
+            session.published_image_id.clone(),
+            session.draft_image_id.clone(),
+        ) else {
+            return Ok(());
+        };
+        if published == draft_id {
+            return Ok(());
+        }
+        let images = &self.state.application.images;
+        let draft = images.get(&draft_id).await?;
+        match images
+            .publish_into_source(&into.source_id, &into.origin, &draft.name, &into.release)
+            .await?
+        {
+            Publication::Added => {
+                // Forgetting the draft first records that publication is done.
+                self.repository
+                    .forget_published_draft(&session.id, &draft_id)
+                    .await?;
+                session.draft_image_id = None;
+                let removed = async {
+                    images
+                        .remove_staged_snapshot(&draft.name, &into.release)
+                        .await?;
+                    images.delete_session_image(&draft_id, "draft").await
+                }
+                .await;
+                if let Err(error) = removed {
+                    tracing::warn!(session_id = %session.id, draft = %draft.name, "could not remove the adaptation draft: {error:#}");
+                    // A draft no session owns is hidden and cannot be deleted;
+                    // make the leftover an ordinary image.
+                    images
+                        .publish_draft(
+                            &draft_id,
+                            "Leftover adaptation draft; safe to delete".into(),
+                        )
+                        .await?;
+                }
+            }
+            Publication::Refused(reason) => {
+                tracing::warn!(session_id = %session.id, "the source image cannot take the adaptation, publishing '{}' instead: {reason}", draft.name);
+                if draft.status == "draft" {
+                    images
+                        .publish_draft(&draft_id, "Published after verified normal boot".into())
+                        .await?;
+                }
+                self.repository
+                    .publish_draft_instead(&session.id, &draft_id, &draft.name)
+                    .await?;
+                session.published_image_id = Some(draft_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Bundles live outside the Apache-served boot root so they stay token-scoped.
     fn driver_bundle_root(&self) -> std::path::PathBuf {
         if self.state.data_dir.as_os_str().is_empty() {
@@ -428,9 +518,13 @@ impl InstallationService {
         let client = self.client(&session.client_id).await?;
         self.ensure_offline(&client).await?;
         self.ensure_assigned_volume_unmounted(&client).await?;
-        let snapshot = match shared_driver_revision_id(&session.config_json)? {
-            Some(revision) => serviced_snapshot_name(&revision)?,
-            None => PUBLISHED_SNAPSHOT.to_owned(),
+        let snapshot = match (
+            shared_driver_revision_id(&session.config_json)?,
+            publication_target(&session.config_json)?,
+        ) {
+            (Some(revision), _) => serviced_snapshot_name(&revision)?,
+            (None, Some(into)) => into.release,
+            (None, None) => PUBLISHED_SNAPSHOT.to_owned(),
         };
         if !images
             .snapshots(image_id)
@@ -563,13 +657,49 @@ impl InstallationService {
             .or_else(|| assigned.as_ref().map(|image| image.size_gb))
             .context("size_gb is required when the client has no assigned image")?;
         ensure!(size_gb >= 8, "draft image must be at least 8 GiB");
-        let image_name = if request.recipe == "interactive" {
-            format!("manual-{}", Uuid::new_v4().simple())
-        } else {
-            request
+        let release = match &source {
+            Some(source) => {
+                let release = match request.shared_driver_revision_id.as_deref() {
+                    Some(revision) => serviced_snapshot_name(revision)?,
+                    None => request
+                        .publish_snapshot
+                        .clone()
+                        .context("adaptation needs a name for the new snapshot")?,
+                };
+                self.state
+                    .application
+                    .images
+                    .ensure_publishable(
+                        &source.id,
+                        request
+                            .source_snapshot
+                            .as_deref()
+                            .context("adaptation snapshot is missing")?,
+                        &release,
+                    )
+                    .await?;
+                Some(release)
+            }
+            None => None,
+        };
+        // An adaptation works on a private draft named after what it adds, which
+        // stays as an image only if the source can no longer take the result.
+        let image_name = match (&source, &release) {
+            (Some(source), Some(release)) => {
+                let leaf = source.name.rsplit('/').next().unwrap_or(&source.name);
+                format!("{leaf}-{release}")
+            }
+            _ if request.recipe == "interactive" => {
+                format!("manual-{}", Uuid::new_v4().simple())
+            }
+            _ => request
                 .image_name
                 .clone()
-                .unwrap_or_else(|| format!("factory-{}", Uuid::new_v4().simple()))
+                .unwrap_or_else(|| format!("factory-{}", Uuid::new_v4().simple())),
+        };
+        let shown_name = match (&source, &release) {
+            (Some(source), Some(release)) => format!("{}@{release}", source.name),
+            _ => image_name.clone(),
         };
         let os_type = if request.recipe == "windows" {
             "windows".to_owned()
@@ -616,7 +746,7 @@ impl InstallationService {
             recipe: request.recipe.clone(),
             media_id: media.id,
             media_checksum: media.checksum,
-            image_name: Some(image_name.clone()),
+            image_name: Some(shown_name),
             size_gb: Some(i64::try_from(size_gb)?),
             prior_master: Some(client.master.clone()),
             prior_snapshot: client.snapshot.clone(),
@@ -629,6 +759,7 @@ impl InstallationService {
                 "profile":request.profile.as_ref(),
                 "adapt_existing":source.is_some(), "source_image_id":source.as_ref().map(|image| &image.id),
                 "source_image_name":source.as_ref().map(|image| &image.name), "source_snapshot":request.source_snapshot,
+                "publish_snapshot":release,
                 "shared_boot_nic_groups":request.shared_boot_nic_groups,
                 "expected_boot_nic_instance":request.expected_boot_nic_instance,
                 "shared_boot_driver_ids":request.shared_boot_driver_ids,
@@ -1950,9 +2081,26 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
                 r.size_gb.is_none(),
                 "adaptation does not accept a size override"
             );
+            ensure!(
+                r.image_name.is_none(),
+                "adaptation adds a snapshot to its source image and takes no image name"
+            );
+            // A driver revision names its own snapshot.
+            if r.shared_driver_revision_id.is_none() {
+                ensure!(
+                    r.publish_snapshot.as_deref().is_some_and(|name| {
+                        crate::validation::validate_snapshot_name(name).is_ok()
+                    }),
+                    "adaptation requires a valid name for the new snapshot"
+                );
+            }
         }
         _ => anyhow::bail!("adaptation requires both source_image_id and source_snapshot"),
     }
+    ensure!(
+        r.publish_snapshot.is_none() || r.source_image_id.is_some(),
+        "only an adaptation adds a snapshot to an existing image"
+    );
     ensure!(
         r.confirm_erase,
         "explicit disk erase confirmation is required"
@@ -1997,9 +2145,10 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
         (None, _) => {}
     }
     ensure!(
-        r.image_name
-            .as_deref()
-            .is_some_and(|name| !name.trim().is_empty()),
+        r.source_image_id.is_some()
+            || r.image_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty()),
         "factory recipe requires an image name"
     );
     if matches!(r.recipe.as_str(), "ubuntu" | "rhel" | "fedora" | "debian") {
@@ -2189,6 +2338,7 @@ mod tests {
             image_name: Some("factory-image".into()),
             size_gb: Some(20),
             source_image_id: None,
+            publish_snapshot: None,
             source_snapshot: None,
             assign_on_ready: false,
             confirm_erase: true,
@@ -2300,7 +2450,7 @@ mod tests {
 
     #[test]
     fn adaptation_requests_need_both_sources_windows_and_no_size_override() {
-        let base = json!({"recipe":"windows", "image_name":"adapted", "confirm_erase":true,
+        let base = json!({"recipe":"windows", "publish_snapshot":"adapted", "confirm_erase":true,
             "source_image_id":"master", "source_snapshot":"stable"});
         let request: CreateInstallation = serde_json::from_value(base.clone()).unwrap();
         assert!(validate_request(&request).is_ok());
@@ -2312,6 +2462,9 @@ mod tests {
             ("recipe", json!("interactive")),
             ("recipe", json!("ubuntu")),
             ("size_gb", json!(50)),
+            ("image_name", json!("separate-image")),
+            ("publish_snapshot", serde_json::Value::Null),
+            ("publish_snapshot", json!("../escape")),
         ] {
             let mut invalid = base.clone();
             invalid[field] = value;
@@ -2387,5 +2540,66 @@ mod tests {
             .prerequisites("windows", &client, &media, true)
             .await
             .is_err());
+    }
+
+    /// A published adaptation whose draft still has to reach its source image.
+    async fn published_adaptation() -> (InstallationService, InstallationSession) {
+        let mut state = test_state().await;
+        let mut application = crate::application::ApplicationServices::new(state.db_pool.clone());
+        application.images =
+            crate::application::image_service::publication_tests::fixture(state.db_pool.clone())
+                .await
+                .0;
+        state.application = std::sync::Arc::new(application);
+        session_row(&state, "verifying", "2999-01-01T00:00:00Z").await;
+        // Listing the catalog parses every image, so the shared row needs real times.
+        sqlx::query("UPDATE images SET created_at = '2026-01-01T00:00:00Z', updated_at = '2026-01-01T00:00:00Z' WHERE id = 'image-a'")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE installation_sessions SET state = 'published', draft_image_id = 'draft', published_image_id = 'source', image_name = 'pool/windows@update', config_json = ?")
+            .bind(r#"{"source_image_id":"source","source_snapshot":"installed","publish_snapshot":"update"}"#)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let service = InstallationService::new(state);
+        let session = service.repository.get("session-a").await.unwrap().unwrap();
+        (service, session)
+    }
+
+    #[tokio::test]
+    async fn a_verified_adaptation_becomes_a_snapshot_of_its_source() {
+        let (service, mut session) = published_adaptation().await;
+
+        service.publish_into_source(&mut session).await.unwrap();
+
+        let images = &service.state.application.images;
+        assert!(images.get("draft").await.is_err(), "the draft is removed");
+        assert!(images
+            .snapshots("source")
+            .await
+            .unwrap()
+            .iter()
+            .any(|snapshot| snapshot.name == "update"));
+        let stored = service.repository.get("session-a").await.unwrap().unwrap();
+        assert_eq!(stored.published_image_id.as_deref(), Some("source"));
+        assert_eq!(stored.draft_image_id, None);
+    }
+
+    #[tokio::test]
+    async fn an_adaptation_the_source_cannot_take_is_published_as_an_image() {
+        let (service, mut session) = published_adaptation().await;
+        let images = service.state.application.images.clone();
+        images.create_snapshot("source", "meanwhile").await.unwrap();
+
+        service.publish_into_source(&mut session).await.unwrap();
+        // Cleanup that runs again leaves the published image alone.
+        service.publish_into_source(&mut session).await.unwrap();
+
+        assert_eq!(images.get("draft").await.unwrap().status, "ready");
+        let stored = service.repository.get("session-a").await.unwrap().unwrap();
+        assert_eq!(stored.published_image_id.as_deref(), Some("draft"));
+        assert_eq!(stored.image_name.as_deref(), Some("pool/draft"));
+        assert_eq!(session.published_image_id.as_deref(), Some("draft"));
     }
 }

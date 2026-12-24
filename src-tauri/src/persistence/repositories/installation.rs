@@ -12,6 +12,8 @@ pub struct InstallationSession {
     pub recipe: String,
     pub media_id: String,
     pub media_checksum: String,
+    /// What the session publishes: an image name, or `image@snapshot` for an
+    /// adaptation that adds to its source image.
     pub image_name: Option<String>,
     pub draft_image_id: Option<String>,
     pub size_gb: Option<i64>,
@@ -147,6 +149,28 @@ impl InstallationRepository {
     }
     /// Record the outcome of the opt-in assignment, which runs after the closed
     /// session has released the client.
+    /// The draft's changes are now in the published source image.
+    pub async fn forget_published_draft(&self, id: &str, draft_id: &str) -> Result<()> {
+        let updated = sqlx::query("UPDATE installation_sessions SET draft_image_id = NULL WHERE id = ? AND draft_image_id = ? AND state = 'published' AND closed_at IS NULL")
+            .bind(id).bind(draft_id).execute(&self.pool).await?.rows_affected();
+        anyhow::ensure!(
+            updated == 1,
+            "installation session changed during publication"
+        );
+        Ok(())
+    }
+
+    /// The source image could not take the draft, which is published as `name`.
+    pub async fn publish_draft_instead(&self, id: &str, draft_id: &str, name: &str) -> Result<()> {
+        let updated = sqlx::query("UPDATE installation_sessions SET published_image_id = ?1, image_name = ?2 WHERE id = ?3 AND draft_image_id = ?1 AND state = 'published' AND closed_at IS NULL")
+            .bind(draft_id).bind(name).bind(id).execute(&self.pool).await?.rows_affected();
+        anyhow::ensure!(
+            updated == 1,
+            "installation session changed during publication"
+        );
+        Ok(())
+    }
+
     pub async fn record_assignment(&self, id: &str, error: Option<&str>) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let error = error.map(|message| message.chars().take(512).collect::<String>());

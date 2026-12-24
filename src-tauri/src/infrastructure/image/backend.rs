@@ -68,9 +68,13 @@ pub trait ImageBackend: Send + Sync {
     /// `source` must identify an immutable snapshot.
     /// `destination` must identify the new writable image.
     fn clone_image(&self, source: &str, destination: &str) -> Result<()>;
-    /// Promote a clone so its data no longer depends on its original dataset.
-    fn promote_clone(&self, _name: &str) -> Result<()> {
-        anyhow::bail!("clone promotion is unavailable")
+    /// Whether `snapshot` is the newest one of its dataset.
+    fn is_latest_snapshot(&self, _snapshot: &str) -> Result<bool> {
+        anyhow::bail!("snapshot order inspection is unavailable")
+    }
+    /// Whether two names hold the same snapshot, as send and receive keep it.
+    fn is_same_snapshot(&self, _first: &str, _second: &str) -> Result<bool> {
+        anyhow::bail!("snapshot identity inspection is unavailable")
     }
     fn create_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()>;
 

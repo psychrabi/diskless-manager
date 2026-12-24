@@ -26,19 +26,19 @@ const image = {
 
 beforeEach(() => vi.clearAllMocks());
 
-it("creates a new image from the newest snapshot with the chosen setup", async () => {
+it("adds a snapshot built on the newest one with the chosen setup", async () => {
   mocks.addClientTools.mockResolvedValue({ id: "image-2" });
   const onClose = vi.fn();
   render(<ClientToolsModal image={image} onClose={onClose} />);
 
-  expect(screen.getByLabelText("New image name")).toHaveValue("win11-client");
+  expect(screen.getByLabelText("New snapshot name")).toHaveValue("client-tools");
   fireEvent.click(screen.getByLabelText("Use the DHCP address as a static address"));
-  fireEvent.click(screen.getByRole("button", { name: "Create image" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add snapshot" }));
 
   await waitFor(() => expect(onClose).toHaveBeenCalled());
   expect(mocks.addClientTools).toHaveBeenCalledWith("image-1", {
     source_snapshot: "updated",
-    new_name: "win11-client",
+    snapshot_name: "client-tools",
     set_computer_name: true,
     static_address: true,
   });
@@ -49,7 +49,7 @@ it("keeps the dialog open and shows why the server refused", async () => {
   mocks.addClientTools.mockRejectedValue(new Error("Windows was not shut down cleanly"));
   const onClose = vi.fn();
   render(<ClientToolsModal image={image} onClose={onClose} />);
-  fireEvent.click(screen.getByRole("button", { name: "Create image" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add snapshot" }));
   await waitFor(() =>
     expect(mocks.error).toHaveBeenCalledWith(
       "Image Management",
@@ -64,11 +64,11 @@ it("offers no Windows options for a Linux image", async () => {
   const onClose = vi.fn();
   render(<ClientToolsModal image={{ ...image, name: "pool/images/kubuntu", os_type: "linux" }} onClose={onClose} />);
   expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Create image" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add snapshot" }));
   await waitFor(() => expect(onClose).toHaveBeenCalled());
   expect(mocks.addClientTools).toHaveBeenCalledWith("image-1", {
     source_snapshot: "updated",
-    new_name: "kubuntu-client",
+    snapshot_name: "client-tools",
     set_computer_name: false,
     static_address: false,
   });

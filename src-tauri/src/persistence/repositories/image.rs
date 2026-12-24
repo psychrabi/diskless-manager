@@ -264,22 +264,30 @@ impl ImageRepository {
         Ok(())
     }
 
+    /// Record a verified boot. `published_id` is the draft itself, which becomes
+    /// ready, or the source image an adaptation adds the draft to during cleanup.
     pub async fn publish_verified_draft(
         &self,
         session_id: &str,
-        image_id: &str,
+        draft_id: &str,
+        published_id: &str,
         target_iqn: &str,
         attempt: i64,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let now = Utc::now().to_rfc3339();
-        let image = sqlx::query("UPDATE images SET status='ready',description='Published after verified normal boot',updated_at=? WHERE id=? AND status='draft'")
-            .bind(&now).bind(image_id).execute(&mut *tx).await?.rows_affected();
-        if image != 1 {
+        let publishable = if published_id == draft_id {
+            sqlx::query("UPDATE images SET status='ready',description='Published after verified normal boot',updated_at=? WHERE id=? AND status='draft'")
+                .bind(&now).bind(draft_id).execute(&mut *tx).await?.rows_affected() == 1
+        } else {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM images WHERE id=? AND status='draft') AND EXISTS(SELECT 1 FROM images WHERE id=? AND status='ready')")
+                .bind(draft_id).bind(published_id).fetch_one(&mut *tx).await?
+        };
+        if !publishable {
             anyhow::bail!("verified draft is no longer publishable");
         }
         let session = sqlx::query("UPDATE installation_sessions SET state='published',published_image_id=?,progress=100,phase_deadline=NULL,updated_at=? WHERE id=? AND kind='factory' AND legacy=0 AND closed_at IS NULL AND state='verifying' AND verification_target_iqn=? AND attempt=? AND draft_image_id=?")
-            .bind(image_id).bind(&now).bind(session_id).bind(target_iqn).bind(attempt).bind(image_id).execute(&mut *tx).await?.rows_affected();
+            .bind(published_id).bind(&now).bind(session_id).bind(target_iqn).bind(attempt).bind(draft_id).execute(&mut *tx).await?.rows_affected();
         if session != 1 {
             anyhow::bail!("verification attempt is no longer current");
         }
@@ -380,6 +388,18 @@ impl ImageRepository {
                 .bind(id)
                 .execute(&mut *transaction)
                 .await?;
+            // A prepared driver revision is this one snapshot of its image, so
+            // removing it lets a later assignment build the revision again.
+            sqlx::query(
+                "UPDATE windows_image_driver_revisions SET status = 'failed', revision_image_id = NULL, updated_at = ?1
+                 WHERE EXISTS (SELECT 1 FROM images AS snapshot WHERE snapshot.id = ?2
+                     AND snapshot.parent_id = windows_image_driver_revisions.revision_image_id
+                     AND snapshot.name = 'serviced-' || replace(windows_image_driver_revisions.id, '-', ''))",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
             sqlx::query("DELETE FROM images WHERE id = ?")
                 .bind(id)
                 .execute(&mut *transaction)
@@ -804,28 +824,49 @@ pub(crate) async fn stored_image_status(
         .await
 }
 
+/// A revision's own servicing snapshot is named after it. An image published for
+/// one revision may instead hold a single snapshot named after its build job; an
+/// image that revisions add to holds one per revision, so only the name counts.
+macro_rules! revision_snapshots {
+    ($status:literal) => {
+        concat!(
+            "SELECT image.name, snapshot.name FROM windows_image_driver_revisions AS revision
+             JOIN images AS image ON image.id = revision.revision_image_id
+             JOIN images AS snapshot ON snapshot.parent_id = image.id AND snapshot.kind = 'snapshot'
+                 AND snapshot.status = 'ready' AND snapshot.name LIKE 'serviced-%'
+             WHERE revision.id = ? AND image.status = 'ready' AND ",
+            $status,
+            " AND (snapshot.name = 'serviced-' || replace(revision.id, '-', '')
+                 OR (image.id != revision.source_image_id AND NOT EXISTS (
+                     SELECT 1 FROM windows_image_driver_revisions AS other
+                     WHERE snapshot.name = 'serviced-' || replace(other.id, '-', ''))))
+             LIMIT 2"
+        )
+    };
+}
+
+/// Snapshots of a prepared revision that a later assignment can reuse.
 pub(crate) async fn prepared_windows_snapshots(
     pool: &SqlitePool,
-    image_id: &str,
+    revision_id: &str,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT image.name, snapshot.name FROM images AS image JOIN images AS snapshot ON snapshot.parent_id = image.id AND snapshot.kind = 'snapshot' AND snapshot.status = 'ready' AND snapshot.name LIKE 'serviced-%' WHERE image.id = ? AND image.status = 'ready' ORDER BY snapshot.created_at DESC LIMIT 2",
-    )
-    .bind(image_id)
+    sqlx::query_as(revision_snapshots!(
+        "revision.status IN ('awaiting-test', 'ready')"
+    ))
+    .bind(revision_id)
     .fetch_all(pool)
     .await
 }
 
+/// Snapshots of a revision that is waiting for its boot test.
 pub(crate) async fn candidate_windows_snapshots(
     pool: &SqlitePool,
     revision_id: &str,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT image.name, snapshot.name FROM windows_image_driver_revisions AS revision JOIN images AS image ON image.id = revision.revision_image_id JOIN images AS snapshot ON snapshot.parent_id = image.id AND snapshot.kind = 'snapshot' AND snapshot.name LIKE 'serviced-%' AND snapshot.status = 'ready' WHERE revision.id = ? AND revision.status = 'awaiting-test' AND image.status = 'ready' LIMIT 2",
-    )
-    .bind(revision_id)
-    .fetch_all(pool)
-    .await
+    sqlx::query_as(revision_snapshots!("revision.status = 'awaiting-test'"))
+        .bind(revision_id)
+        .fetch_all(pool)
+        .await
 }
 
 pub(crate) async fn revision_package_ids(
@@ -1126,5 +1167,42 @@ mod delete_missing_storage_tests {
             .transition_driver_revision("rev", DriverRevisionStatus::AwaitingTest, None)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn an_image_holds_one_prepared_snapshot_per_revision() {
+        let pool = pool().await;
+        let repo = ImageRepository::new(pool.clone());
+        insert_image(&repo, "base", "pool/base").await;
+        for id in ["rev-a", "rev-b"] {
+            sqlx::query("INSERT INTO windows_image_driver_revisions (id, source_image_id, source_snapshot, revision_image_id, driver_set_hash, status, created_at, updated_at) VALUES (?1, 'base', 'snap', 'base', ?1, 'awaiting-test', '2026-10-12T00:00:00Z', '2026-10-12T00:00:00Z')")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, parent_id, created_at, updated_at) VALUES (?1, 'serviced-' || replace(?1, '-', ''), 'snapshot', 'windows', 50, '', 'raw', 'ready', 'base', '2026-10-12T00:00:00Z', '2026-10-12T00:00:00Z')")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let own = vec![("pool/base".to_owned(), "serviced-reva".to_owned())];
+        assert_eq!(
+            prepared_windows_snapshots(&pool, "rev-a").await.unwrap(),
+            own
+        );
+
+        // Removing one snapshot retires its revision and no other.
+        repo.begin_delete_snapshots(&["rev-a".into()])
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+
+        let revisions = repo.list_driver_revisions("base").await.unwrap();
+        let status = |id: &str| revisions.iter().find(|r| r.id == id).unwrap().status;
+        assert_eq!(status("rev-a"), DriverRevisionStatus::Failed);
+        assert_eq!(status("rev-b"), DriverRevisionStatus::AwaitingTest);
     }
 }

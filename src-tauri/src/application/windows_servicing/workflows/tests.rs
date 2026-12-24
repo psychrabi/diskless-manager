@@ -850,7 +850,7 @@ async fn two_clients_on_one_image_keep_separate_revisions(strategy: WindowsDrive
     assert_eq!(reprepared_a.id, revision_a.id);
     assert_eq!(reprepared_a.status, DriverRevisionStatus::AwaitingTest);
     assert_eq!(
-        reusable_revision_snapshot(&pool, reprepared_a.revision_image_id.as_deref().unwrap())
+        reusable_revision_snapshot(&pool, &reprepared_a.id)
             .await
             .unwrap(),
         ("tank/image/published".into(), "serviced-adaptation".into())

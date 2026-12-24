@@ -14,7 +14,7 @@ use crate::{
             WindowsImagePreparationResult,
         },
     },
-    persistence::repositories::image::ImageRepository,
+    persistence::repositories::image::{self, ImageRepository},
     validation::validate_zfs_name,
 };
 use anyhow::{bail, Context, Result};
@@ -615,23 +615,19 @@ pub async fn start_boot_test(
     }
     let candidate_image_id =
         candidate_image_id.context("candidate revision has no published image")?;
-    let candidate: Option<(String, String)> = sqlx::query_as(
-        "SELECT images.name, snapshots.name FROM images JOIN images AS snapshots ON snapshots.parent_id = images.id AND snapshots.kind = 'snapshot' AND snapshots.name LIKE 'serviced-%' AND snapshots.status = 'ready' WHERE images.id = ? AND images.status = 'ready'",
-    ).bind(&candidate_image_id).fetch_optional(pool).await.context("failed to inspect candidate image snapshot")?;
-    let Some((candidate_image_name, snapshot_name)) = candidate else {
-        bail!("candidate revision must have one ready servicing snapshot");
+    let candidates = image::candidate_windows_snapshots(pool, revision_id)
+        .await
+        .context("failed to inspect candidate image snapshot")?;
+    let (candidate_image_name, snapshot_name) = match candidates.as_slice() {
+        [candidate] => candidate,
+        [] => bail!("candidate revision must have one ready servicing snapshot"),
+        _ => bail!("candidate revision has ambiguous servicing snapshots"),
     };
-    let duplicate_snapshot: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM images WHERE parent_id = ? AND kind = 'snapshot' AND name LIKE 'serviced-%' AND status = 'ready' LIMIT 1 OFFSET 1",
-    ).bind(&candidate_image_id).fetch_optional(pool).await.context("failed to verify candidate snapshot uniqueness")?;
-    if duplicate_snapshot.is_some() {
-        bail!("candidate revision has ambiguous servicing snapshots");
-    }
     let candidate_snapshot = format!("{candidate_image_name}@{snapshot_name}");
     let assigned: Option<(String,)> =
         sqlx::query_as("SELECT id FROM clients WHERE id = ? AND master = ? AND snapshot = ?")
             .bind(test_client_id)
-            .bind(&candidate_image_name)
+            .bind(candidate_image_name)
             .bind(&candidate_snapshot)
             .fetch_optional(pool)
             .await

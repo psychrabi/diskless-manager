@@ -368,11 +368,8 @@ pub(crate) async fn assignment_workflow(
     {
         match existing.status {
             DriverRevisionStatus::AwaitingTest | DriverRevisionStatus::Ready => {
-                let candidate_id = existing
-                    .revision_image_id
-                    .context("prepared Windows revision has no image")?;
                 let (master, snapshot_name) =
-                    reusable_revision_snapshot(&state.db_pool, &candidate_id).await?;
+                    reusable_revision_snapshot(&state.db_pool, &existing.id).await?;
                 return Ok(WindowsAssignmentPreparation {
                     snapshot: Some(format!("{master}@{snapshot_name}")),
                     master,
@@ -446,7 +443,10 @@ pub(crate) async fn assignment_workflow(
                     profile: None,
                     recipe: "windows".into(),
                     media_id,
-                    image_name: Some(format!("adapt-{}", uuid::Uuid::new_v4().simple())),
+                    // The result is added to the source image, under the
+                    // revision's own snapshot name.
+                    image_name: None,
+                    publish_snapshot: None,
                     size_gb: None,
                     source_image_id: Some(source.id.clone()),
                     source_snapshot: Some(snapshot_name.to_string()),
@@ -552,9 +552,9 @@ pub(crate) async fn assignment_workflow(
 
 async fn reusable_revision_snapshot(
     pool: &sqlx::SqlitePool,
-    revision_image_id: &str,
+    revision_id: &str,
 ) -> anyhow::Result<(String, String)> {
-    let rows: Vec<(String, String)> = image::prepared_windows_snapshots(pool, revision_image_id)
+    let rows: Vec<(String, String)> = image::prepared_windows_snapshots(pool, revision_id)
         .await
         .context("failed to read prepared Windows revision snapshot")?;
     anyhow::ensure!(

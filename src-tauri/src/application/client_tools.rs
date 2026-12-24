@@ -1,10 +1,11 @@
-//! Publish an image with Diskless Client added.
+//! Add Diskless Client to an image as a new snapshot.
 //!
-//! The source image is never edited: a chosen snapshot is cloned, the tools
-//! are written to the clone while it is offline, and the clone is snapshotted
-//! and published as a new image. A failed run publishes nothing.
+//! The image is not edited in place: its newest snapshot is cloned, the tools
+//! are written to the clone while it is offline, and only those changes are
+//! added to the image as a snapshot. A failed run changes nothing.
 
 use crate::{
+    application::image_service::Publication,
     application::installation_service::InstallationService,
     core::image::{Image, ImageKind, OsType, UpdateImageRequest},
     infrastructure::{
@@ -16,17 +17,15 @@ use crate::{
     },
     state::AppState,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::{net::Ipv4Addr, path::PathBuf};
-
-pub const SNAPSHOT: &str = "client-tools";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientToolsRequest {
     pub source_snapshot: String,
-    pub new_name: String,
+    pub snapshot_name: String,
     #[serde(default)]
     pub set_computer_name: bool,
     #[serde(default)]
@@ -86,8 +85,17 @@ pub async fn add(state: &AppState, image_id: &str, request: ClientToolsRequest) 
     .await
     .context("client tools lookup task failed")??;
 
+    let release = request.snapshot_name.as_str();
+    images
+        .ensure_publishable(&source.id, &request.source_snapshot, release)
+        .await?;
+    let leaf = source.name.rsplit('/').next().unwrap_or(&source.name);
     let clone = images
-        .clone_image(&source.id, &request.source_snapshot, &request.new_name)
+        .clone_image(
+            &source.id,
+            &request.source_snapshot,
+            &format!("{leaf}-{release}"),
+        )
         .await?;
     let result = async {
         set_status(state, &clone.id, "preparing").await?;
@@ -96,33 +104,45 @@ pub async fn add(state: &AppState, image_id: &str, request: ClientToolsRequest) 
         tokio::task::spawn_blocking(move || tools.install(backend.as_ref(), &name, &server_url))
             .await
             .context("client tools task failed")??;
-        images.create_snapshot(&clone.id, SNAPSHOT).await?;
-        images.publish_serviced_clone(&clone.id).await
+        match images
+            .publish_into_source(&source.id, &request.source_snapshot, &clone.name, release)
+            .await?
+        {
+            Publication::Added => Ok(()),
+            Publication::Refused(reason) => {
+                bail!("{} could not take the new snapshot: {reason}", source.name)
+            }
+        }
     }
     .await;
-    let Err(error) = result else { return result };
-    // A volume that could not be unmounted is busy, so ZFS refuses to destroy
-    // it; the clone is then kept and marked for manual recovery.
-    Err(match discard(state, &clone).await {
-        Ok(()) => error,
-        Err(cleanup) => {
+    // The working copy goes either way; after a success it is only wasted space.
+    let cleanup = discard(state, &clone, release).await;
+    match (result, cleanup) {
+        (Ok(()), cleanup) => {
+            if let Err(cleanup) = cleanup {
+                tracing::warn!(image = %clone.name, "could not remove the working copy: {cleanup:#}");
+            }
+            images.get(&source.id).await
+        }
+        (Err(error), Ok(())) => Err(error),
+        // A volume that could not be unmounted is busy, so ZFS refuses to destroy
+        // it; the clone is then kept and marked for manual recovery.
+        (Err(error), Err(cleanup)) => {
             if let Err(status) = set_status(state, &clone.id, "servicing-failed").await {
                 tracing::warn!(image = %clone.name, "could not mark the failed clone: {status:#}");
             }
-            error.context(format!(
+            Err(error.context(format!(
                 "retained unfinished clone '{}', which could not be removed: {cleanup:#}",
                 clone.name
-            ))
+            )))
         }
-    })
+    }
 }
 
-/// Remove an unpublished clone, including the snapshot a late failure left.
-async fn discard(state: &AppState, clone: &Image) -> Result<()> {
+/// Remove the working copy, including the snapshot publication left on it.
+async fn discard(state: &AppState, clone: &Image, release: &str) -> Result<()> {
     let images = &state.application.images;
-    for snapshot in images.snapshots(&clone.id).await? {
-        images.delete(&snapshot.id).await?;
-    }
+    images.remove_staged_snapshot(&clone.name, release).await?;
     images.delete(&clone.id).await
 }
 

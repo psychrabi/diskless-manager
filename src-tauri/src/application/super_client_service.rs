@@ -37,7 +37,14 @@ pub(crate) enum SuperSessionConflict {
     InvalidSnapshotName,
     #[error("A snapshot with this name already exists on the image")]
     SnapshotNameTaken,
+    #[error("This Super session was started by an older version and cannot be saved. Discard it and start a new one")]
+    CannotSave,
 }
+
+/// Marks a save that was refused before anything changed on the image.
+#[derive(Debug, thiserror::Error)]
+#[error("Windows candidate safety verification failed")]
+struct UnsafeWindowsDisk;
 
 fn can_change_super_storage(status: &ClientStatus) -> bool {
     // Ready and Provisioning are saved provisioning states. Callers must
@@ -513,8 +520,15 @@ impl SuperClientService {
             }
             SuperSessionState::Saving | SuperSessionState::Discarding => {
                 let save = session.state == SuperSessionState::Saving;
-                self.finish_storage(&session.client_id, &session, save)
+                match self
+                    .finish_storage(&session.client_id, &session, save)
                     .await
+                {
+                    Err(error) if error.downcast_ref::<UnsafeWindowsDisk>().is_some() => {
+                        return Err(self.reopen_after_refused_save(&session, error).await);
+                    }
+                    finished => finished,
+                }
             }
             SuperSessionState::RecoveryRequired | SuperSessionState::Completed => Ok(()),
         };
@@ -1030,6 +1044,10 @@ impl SuperClientService {
             !save || !session.verification_only,
             "verification-only sessions cannot be saved"
         );
+        anyhow::ensure!(
+            !save || session.publication_base().is_some(),
+            SuperSessionConflict::CannotSave
+        );
         let expected = if save {
             SuperSessionState::Saving
         } else {
@@ -1093,6 +1111,9 @@ impl SuperClientService {
                 );
                 Ok(())
             }
+            Err(error) if error.downcast_ref::<UnsafeWindowsDisk>().is_some() => {
+                Err(self.reopen_after_refused_save(&session, error).await)
+            }
             Err(error) => {
                 match self
                     .sessions
@@ -1112,44 +1133,64 @@ impl SuperClientService {
         }
     }
 
-    fn check_windows_candidate(
-        &self,
-        session: &SuperSession,
-        revision: &crate::core::image::Image,
-    ) -> Result<()> {
-        use crate::infrastructure::{
-            iscsi::IscsiTargetSpec, pxe::windows_iscsi_servicing::SERVICING_IQN_PREFIX,
-        };
-        self.storage.validate_unmounted(&revision.name)?;
-        if let Ok(job) = Uuid::parse_str(&session.id) {
-            let target = format!("{SERVICING_IQN_PREFIX}{job}");
-            let backstore = format!("super_check_{}", job.simple());
-            let spec = IscsiTargetSpec::new(&target, &backstore, &revision.path, 0);
-            // Older saves can leave a servicing target behind. Only
-            // matching candidate resources may be removed, never another target's LUNs.
-            if self.iscsi.target_exists(&target)? {
-                let state = self.iscsi.inspect_target(&spec)?;
-                let actual = self.iscsi.list_target_luns(&target)?;
-                anyhow::ensure!(
-                    actual.len() == 1
-                        && actual[0].backstore == backstore
-                        && state.luns.len() == 1
-                        && state.luns[0].backstore == backstore
-                        && state.luns[0].block_device_matches,
-                    "Windows safety target ownership mismatch; inspect retained Super recovery"
-                );
-                self.iscsi
-                    .remove_target_with_backstores(&target, std::slice::from_ref(&backstore))?;
-                self.iscsi.remove_target(&target)?;
-            }
-        }
+    /// Refuse to publish a hibernated Windows or a damaged registry. The check
+    /// mounts the disk read-only, so the disk must no longer be exported.
+    fn check_windows_disk(&self, dataset: &str) -> Result<()> {
+        self.storage.validate_unmounted(dataset)?;
         #[cfg(test)]
         if let Some(guard) = &self.volume_safety {
-            return guard.check(&revision.name);
+            return guard.check(dataset);
         }
-        self.storage
-            .verify_windows_super_candidate(&revision.name)?;
-        self.storage.validate_unmounted(&revision.name)
+        self.storage.verify_windows_super_candidate(dataset)?;
+        self.storage.validate_unmounted(dataset)
+    }
+
+    /// Export the working disk again after a refused save, so the client can
+    /// boot it, shut Windows down properly and save, or discard the session.
+    /// Returns the error to report.
+    async fn reopen_after_refused_save(
+        &self,
+        session: &SuperSession,
+        refusal: anyhow::Error,
+    ) -> anyhow::Error {
+        let reopened = async {
+            let client_id = ClientId::from_string(session.client_id.clone())?;
+            let client = self
+                .clients
+                .find_by_id(&client_id)
+                .await?
+                .context("session client was deleted")?;
+            self.prepare_storage(&client, session).await?;
+            anyhow::ensure!(
+                self.sessions
+                    .transition_state(
+                        &session.id,
+                        SuperSessionState::Saving,
+                        SuperSessionState::Active
+                    )
+                    .await?,
+                "Super-session state changed while reopening it"
+            );
+            Ok(())
+        }
+        .await;
+        let Err(error) = reopened else {
+            return refusal;
+        };
+        match self
+            .sessions
+            .transition_state(
+                &session.id,
+                SuperSessionState::Saving,
+                SuperSessionState::RecoveryRequired,
+            )
+            .await
+        {
+            Ok(_) => refusal.context(format!("could not reopen the Super session: {error:#}")),
+            Err(recovery) => refusal.context(format!(
+                "could not reopen the Super session: {error:#}; nor record it: {recovery:#}"
+            )),
+        }
     }
 
     async fn finish_storage(
@@ -1197,95 +1238,17 @@ impl SuperClientService {
                 .finish_master_checkpoint(&client, session, &target, master, checkpoint, save)
                 .await;
         }
-        if !save {
-            client = self.prior_assignment(&client, session).await?;
-        }
+        // Only verification sessions, and sessions started before saves went
+        // into the source image, get here. Both can only be discarded.
+        anyhow::ensure!(!save, SuperSessionConflict::CannotSave);
+        client = self.prior_assignment(&client, session).await?;
         let owned = StorageService::super_session_backstores(
             client_id,
             &session.working_clone,
             session.installer_media_id.is_some(),
         );
-        self.storage.remove_super_session_target(&target, &owned)?;
-
-        if save {
-            let image_parent = session
-                .working_clone
-                .rsplit_once('/')
-                .map(|(parent, _)| parent)
-                .context("working clone has no dataset parent")?;
-            let revision_slug = format!("super-revision-{}", session.id.replace('-', ""));
-            let revision_name = format!("{image_parent}/{revision_slug}");
-            let revision = if let Some(image) = self.images.get_optional(&revision_name).await? {
-                image
-            } else {
-                let working = self
-                    .images
-                    .get(&session.working_clone)
-                    .await
-                    .context("working clone is missing")?;
-                let snapshot_name = format!("super-save-{}", session.id.replace('-', ""));
-                self.ensure_snapshot(&working.id, &snapshot_name).await?;
-                let clone = self
-                    .images
-                    .clone_image(&working.id, &snapshot_name, &revision_slug)
-                    .await?;
-                self.images
-                    .update(
-                        &clone.id,
-                        crate::core::image::UpdateImageRequest {
-                            name: None,
-                            os_type: None,
-                            description: None,
-                            status: Some("preparing".into()),
-                        },
-                    )
-                    .await?;
-                clone
-            };
-            if revision.kind == ImageKind::Clone {
-                self.images
-                    .update(
-                        &revision.id,
-                        crate::core::image::UpdateImageRequest {
-                            name: None,
-                            os_type: None,
-                            description: None,
-                            status: Some("preparing".into()),
-                        },
-                    )
-                    .await?;
-                if revision.os_type == crate::core::image::OsType::Windows {
-                    self.check_windows_candidate(session, &revision)
-                        .context("Windows candidate safety verification failed")?;
-                }
-                self.ensure_snapshot(
-                    &revision.id,
-                    &format!("published-{}", session.id.replace('-', "")),
-                )
-                .await?;
-                self.images.promote_clone(&revision.name).await?;
-                self.images.publish_serviced_clone(&revision.id).await?;
-            }
-            let revision = self.images.get(&revision.id).await?;
-            self.ensure_snapshot(
-                &revision.id,
-                &format!("published-{}", session.id.replace('-', "")),
-            )
-            .await?;
-            client.master = revision.name.clone();
-            client.snapshot = Some(format!(
-                "{}@published-{}",
-                revision.name,
-                session.id.replace('-', "")
-            ));
-            let parent = client
-                .writeback
-                .as_deref()
-                .and_then(|path| path.rsplit_once('/').map(|(parent, _)| parent))
-                .unwrap_or("pool/clients");
-            client.writeback = Some(format!("{parent}/super-{}", session.id.replace('-', "")));
-            client.block_store = Some(format!("super_saved_{}", session.id.replace('-', "")));
-        }
+        self.storage
+            .remove_super_session_target(target.as_str(), &owned)?;
 
         let normal = self.normal_spec(&client).await?;
         let storage = self
@@ -1298,34 +1261,17 @@ impl SuperClientService {
                 == crate::domain::storage::StorageState::Ready,
             "normal client storage did not verify ready"
         );
-        if save {
-            client.mode = BootMode::Normal;
-            client.updated_at = Utc::now();
-            self.clients
-                .update(&client)
-                .await
-                .context("failed to persist saved image assignment")?;
-        } else {
-            client.mode = BootMode::Normal;
-            client.updated_at = Utc::now();
-            self.clients
-                .update(&client)
-                .await
-                .context("failed to restore normal boot mode")?;
-        }
+        client.mode = BootMode::Normal;
+        client.updated_at = Utc::now();
+        self.clients
+            .update(&client)
+            .await
+            .context("failed to restore normal boot mode")?;
         if let Some(working) = self.images.get_optional(&session.working_clone).await? {
-            if save {
-                self.remove_session_save_snapshot(&working.id, session)
-                    .await?;
-            }
             self.images
                 .delete(&working.id)
                 .await
                 .context("failed to remove session-owned working clone")?;
-        }
-        if save {
-            self.images
-                .remove_promoted_super_snapshot(&client.master, &session.id.replace('-', ""))?;
         }
         self.remove_session_origin_snapshot(session).await?;
         Ok(())
@@ -1347,6 +1293,7 @@ impl SuperClientService {
         let image = self.images.get(&session.prior_image_id).await?;
         anyhow::ensure!(image.name == master, "Super checkpoint master changed");
 
+        let previous_disk = client.writeback.clone();
         // A save keeps the image identity but moves the client onto the new
         // release snapshot so its next boot uses the updated image. A discard
         // restores the assignment the client had before the session.
@@ -1371,7 +1318,7 @@ impl SuperClientService {
                 .map(|(parent, _)| parent)
                 .context("client writeback dataset has no parent")?;
             let replacement = format!("{parent}/release-writeback-{}", session.id.replace('-', ""));
-            // Keep the old client disk intact. Reuse the same replacement
+            // Never write over the old disk. Reuse the same replacement
             // if a prior attempt created it before target setup failed.
             if self.storage.volume_exists(&replacement)?
                 || (self.storage.volume_exists(&normal.dataset)?
@@ -1416,6 +1363,17 @@ impl SuperClientService {
                 false,
             );
             self.storage.remove_super_session_target(target, &owned)?;
+        }
+        // Once the release or its source snapshot exists, the disk has already
+        // passed this check and may have been removed.
+        if let (true, Some(name)) = (save, name.as_deref()) {
+            let disk = session.boot_dataset();
+            if image.os_type == crate::core::image::OsType::Windows
+                && !self.images.has_super_checkpoint(master, name)?
+                && !self.images.has_super_checkpoint(disk, name)?
+            {
+                self.check_windows_disk(disk).context(UnsafeWindowsDisk)?;
+            }
         }
         if session.isolated_base().is_some() {
             let _guard = self.images.lock_master_mutations().await;
@@ -1470,25 +1428,44 @@ impl SuperClientService {
         client.mode = BootMode::Normal;
         client.updated_at = Utc::now();
         self.clients.update(&client).await?;
+        if save && !client.keep_writeback {
+            let replaced = previous_disk.filter(|disk| client.writeback.as_ref() != Some(disk));
+            if let Some(disk) = replaced {
+                // The save is complete; a disk that cannot be removed is only wasted space.
+                if let Err(error) = self.remove_replaced_disk(&client, master, &disk).await {
+                    tracing::warn!(client_id = %client.id.as_str(), disk, "kept the replaced client disk: {error:#}");
+                }
+            }
+        }
         Ok(())
     }
 
-    async fn remove_session_save_snapshot(
-        &self,
-        working_id: &str,
-        session: &SuperSession,
-    ) -> Result<()> {
-        let snapshot_name = format!("super-save-{}", session.id.replace('-', ""));
-        if let Some(snapshot) = self
-            .images
-            .snapshots(working_id)
-            .await?
-            .into_iter()
-            .find(|snapshot| snapshot.name == snapshot_name)
-        {
-            self.images.delete(&snapshot.id).await?;
+    /// Delete the disk a saved client no longer boots from. Only a clone of the
+    /// same image, beside the client's new disk and used by nobody else, goes.
+    async fn remove_replaced_disk(&self, client: &Client, image: &str, disk: &str) -> Result<()> {
+        if !self.storage.volume_exists(disk)? {
+            return Ok(());
         }
-        Ok(())
+        let parent = |path: &str| path.rsplit_once('/').map(|(parent, _)| parent.to_owned());
+        anyhow::ensure!(
+            client.writeback.as_deref().and_then(parent) == parent(disk),
+            "it is outside the client disk dataset"
+        );
+        anyhow::ensure!(
+            self.storage
+                .clone_origin(disk)?
+                .is_some_and(|origin| origin.starts_with(&format!("{image}@"))),
+            "it is not a clone of the saved image"
+        );
+        let mut holder = client.clone();
+        holder.writeback = Some(disk.to_owned());
+        holder.block_device = Some(format!("/dev/zvol/{disk}"));
+        anyhow::ensure!(
+            !self.clients.has_other_storage_owner(&holder).await?,
+            "another client uses it"
+        );
+        self.storage.validate_unmounted(disk)?;
+        self.images.destroy_client_disk(disk)
     }
 
     async fn remove_session_origin_snapshot(&self, session: &SuperSession) -> Result<()> {

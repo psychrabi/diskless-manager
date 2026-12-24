@@ -22,6 +22,16 @@ use crate::{
 #[error("Master image is reserved for Super Client. Select a snapshot to boot this image.")]
 pub(crate) struct SuperMasterAssignmentReserved;
 
+/// What became of changes offered to an image by
+/// [`ImageService::publish_into_source`].
+#[derive(Debug)]
+pub enum Publication {
+    /// The image has the new snapshot.
+    Added,
+    /// The image could not take them and is unchanged; the reason says why.
+    Refused(String),
+}
+
 /// Image orchestration: run synchronous storage work on blocking workers,
 /// using the existing runtime for database awaits.
 #[derive(Clone)]
@@ -289,12 +299,13 @@ impl ImageService {
     pub async fn publish_verified_draft(
         &self,
         session_id: &str,
-        image_id: &str,
+        draft_id: &str,
+        published_id: &str,
         target_iqn: &str,
         attempt: i64,
     ) -> Result<()> {
         self.repository
-            .publish_verified_draft(session_id, image_id, target_iqn, attempt)
+            .publish_verified_draft(session_id, draft_id, published_id, target_iqn, attempt)
             .await
     }
 
@@ -878,21 +889,6 @@ impl ImageService {
         image.updated_at = Utc::now();
         self.repository.update(&image, expected).await?;
         Ok(image)
-    }
-
-    /// Remove the source dependency from a serviced clone before deleting its temporary origin.
-    /// Repeated calls are safe after a successful promotion.
-    pub async fn promote_clone(&self, name: &str) -> Result<()> {
-        let backend = self.backend.clone();
-        let name = name.to_owned();
-        tokio::task::spawn_blocking(move || {
-            if backend.clone_origin(&name)?.is_some() {
-                backend.promote_clone(&name)?;
-            }
-            Ok(())
-        })
-        .await
-        .context("image worker failed")?
     }
 
     pub async fn rollback_snapshot(
@@ -1827,6 +1823,143 @@ impl ImageService {
         self.remove_super_checkpoint(&image.name, base)
     }
 
+    /// Delete a client's disposable disk. The caller proves it is unused.
+    pub(crate) fn destroy_client_disk(&self, dataset: &str) -> Result<()> {
+        self.backend.destroy(dataset)
+    }
+
+    /// Refuse to start a build whose result could not be added to image `id` as
+    /// snapshot `release`. ZFS only accepts changes made on top of an image's
+    /// newest snapshot.
+    pub async fn ensure_publishable(&self, id: &str, origin: &str, release: &str) -> Result<()> {
+        let image = self.get(id).await?;
+        self.ensure_not_super_master(&image.id).await?;
+        anyhow::ensure!(
+            crate::validation::validate_snapshot_name(release).is_ok()
+                && !release.starts_with("pre-super-")
+                && !release.starts_with("super-"),
+            "'{release}' is not a valid snapshot name"
+        );
+        anyhow::ensure!(
+            !self
+                .snapshots(&image.id)
+                .await?
+                .iter()
+                .any(|snapshot| snapshot.name == release)
+                && !self.backend.exists(&format!("{}@{release}", image.name))?,
+            "{} already has a snapshot named '{release}'",
+            image.name
+        );
+        anyhow::ensure!(
+            self.backend
+                .is_latest_snapshot(&format!("{}@{origin}", image.name))?,
+            "only the newest snapshot of {} can be built upon. To build from '{origin}', \
+             first apply it as a new image",
+            image.name
+        );
+        Ok(())
+    }
+
+    /// Add the changes made to `clone`, a clone of `image@origin`, to the image
+    /// as snapshot `release`. Earlier snapshots and the clients on them are
+    /// untouched. Safe to retry; the clone is left to the caller.
+    pub async fn publish_into_source(
+        &self,
+        id: &str,
+        origin: &str,
+        clone: &str,
+        release: &str,
+    ) -> Result<Publication> {
+        let (id, origin, clone, release) = (
+            id.to_owned(),
+            origin.to_owned(),
+            clone.to_owned(),
+            release.to_owned(),
+        );
+        // Sending the changes can take minutes, and must finish once started.
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                service
+                    .publish_into_source_blocking(&id, &origin, &clone, &release)
+                    .await
+            })
+        })
+        .await
+    }
+
+    /// Remove the snapshot [`Self::publish_into_source`] left on a working copy,
+    /// so the copy itself can be deleted.
+    pub async fn remove_staged_snapshot(&self, clone: &str, release: &str) -> Result<()> {
+        let (clone, release) = (clone.to_owned(), release.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move { service.remove_super_checkpoint(&clone, &release) })
+        })
+        .await
+    }
+
+    async fn publish_into_source_blocking(
+        &self,
+        id: &str,
+        origin: &str,
+        clone: &str,
+        release: &str,
+    ) -> Result<Publication> {
+        let _guard = self.lock_master_mutations().await;
+        let image = self.get(id).await?;
+        let base = format!("{}@{origin}", image.name);
+        let target = format!("{}@{release}", image.name);
+        let staged = format!("{clone}@{release}");
+        if self.backend.exists(&target)? {
+            // Ours from an earlier attempt, or a name taken in the meantime.
+            if !(self.backend.exists(&staged)?
+                && self.backend.is_same_snapshot(&staged, &target)?)
+            {
+                self.remove_super_checkpoint(clone, release)?;
+                return Ok(Publication::Refused(format!("{target} already exists")));
+            }
+        } else {
+            let held = self
+                .repository
+                .has_super_master_reservation(&image.id)
+                .await?;
+            if held || !self.backend.is_latest_snapshot(&base)? {
+                self.remove_super_checkpoint(clone, release)?;
+                return Ok(Publication::Refused(format!(
+                    "{} is in Super mode or has a snapshot newer than '{origin}'",
+                    image.name
+                )));
+            }
+            anyhow::ensure!(
+                self.backend.clone_origin(clone)?.as_deref() == Some(base.as_str()),
+                "{clone} is not a clone of {base}"
+            );
+            self.backend.validate_unmounted(&image.name)?;
+            self.backend.validate_unmounted(clone)?;
+            if !self.backend.exists(&staged)? {
+                self.backend.create_snapshot(clone, release)?;
+            }
+            // A refused receive leaves the image as it was.
+            if let Err(error) = self.backend.receive_clone_release(&base, &staged, &target) {
+                self.remove_super_checkpoint(clone, release)?;
+                return Ok(Publication::Refused(format!("{error:#}")));
+            }
+            self.backend.settle_device_changes()?;
+            anyhow::ensure!(
+                self.backend.exists(&target)?,
+                "published snapshot is missing"
+            );
+        }
+        if !self
+            .snapshots(&image.id)
+            .await?
+            .iter()
+            .any(|snapshot| snapshot.name == release)
+        {
+            self.record_snapshot(&image, release, false).await?;
+        }
+        Ok(Publication::Added)
+    }
+
     /// Publish an in-place Super save as a new release snapshot.
     ///
     /// The release is snapshotted from the live dataset *before* the pre-super
@@ -1871,8 +2004,8 @@ impl ImageService {
         Ok(())
     }
 
-    /// ZFS promotion moves the internal save snapshot to the published dataset.
-    pub(crate) fn remove_promoted_super_snapshot(&self, dataset: &str, suffix: &str) -> Result<()> {
+    /// Older Super saves left an internal snapshot on the image they published.
+    fn remove_promoted_super_snapshot(&self, dataset: &str, suffix: &str) -> Result<()> {
         let snapshot = format!("super-save-{suffix}");
         if self.backend.exists(&format!("{dataset}@{snapshot}"))? {
             self.backend
@@ -2314,5 +2447,7 @@ fn parent_dataset(zfs_name: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("invalid ZFS image name '{}'", zfs_name))
 }
 
+#[cfg(test)]
+pub(crate) mod publication_tests;
 #[cfg(test)]
 mod storage_presence_tests;

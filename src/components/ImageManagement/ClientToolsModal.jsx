@@ -10,7 +10,7 @@ import { useImageForm } from "./useImageForm";
 
 const schema = z.object({
   source_snapshot: z.string().min(1, "Choose a snapshot"),
-  new_name: z.string().trim().min(1, "Enter a name for the new image"),
+  snapshot_name: z.string().trim().min(1, "Enter a name for the new snapshot"),
   set_computer_name: z.boolean(),
   static_address: z.boolean(),
 });
@@ -28,7 +28,15 @@ const OPTIONS = [
   },
 ];
 
-/** Publish a new image from a snapshot with Diskless Client added. */
+/** The first of client-tools, client-tools-2, … that no snapshot has yet. */
+const freeName = (snapshots) => {
+  const taken = new Set(snapshots.map((snapshot) => snapshot.name));
+  let name = "client-tools";
+  for (let number = 2; taken.has(name); number += 1) name = `client-tools-${number}`;
+  return name;
+};
+
+/** Add Diskless Client to an image as a new snapshot. */
 export default function ClientToolsModal({ image, onClose }) {
   const windows = image.os_type === "windows";
   const snapshots = image.snapshots ?? [];
@@ -36,12 +44,12 @@ export default function ClientToolsModal({ image, onClose }) {
     schema,
     defaultValues: {
       source_snapshot: snapshots.at(-1)?.name ?? "",
-      new_name: `${image.name.split("/").pop()}-client`,
+      snapshot_name: freeName(snapshots),
       set_computer_name: windows,
       static_address: false,
     },
     save: (request) => addClientTools(image.id, request),
-    successMessage: ({ new_name }) => `${new_name} is ready to assign`,
+    successMessage: ({ snapshot_name }) => `Added snapshot ${snapshot_name} to ${image.name}`,
     failurePrefix: "Could not add Diskless Client",
     onClose,
   });
@@ -50,24 +58,25 @@ export default function ClientToolsModal({ image, onClose }) {
     <Modal isOpen onClose={isSubmitting ? () => {} : close} title="Add Diskless Client" size="xl">
       <form onSubmit={submit} className="space-y-4">
         <FieldDescription>
-          Creates a new image from a snapshot of {image.name}, which is not changed.{" "}
+          Adds a snapshot to {image.name}. Clients on earlier snapshots are not affected.{" "}
           {windows
             ? "Its screen sharing starts with Windows, so you can open a client from the Remote page at its sign-in screen."
             : "Clients then report their details, and you can open their screen, restart them and switch SSH on or off from here."}
         </FieldDescription>
         <Field>
-          <FieldLabel htmlFor="client-tools-snapshot">Snapshot</FieldLabel>
+          <FieldLabel htmlFor="client-tools-snapshot">Build on snapshot</FieldLabel>
           <NativeSelect id="client-tools-snapshot" className="w-full" {...register("source_snapshot")}>
             {snapshots.map((snapshot) => (
               <NativeSelectOption key={snapshot.name} value={snapshot.name}>{snapshot.name}</NativeSelectOption>
             ))}
           </NativeSelect>
+          <FieldDescription>Only the newest snapshot can be built upon.</FieldDescription>
           {errors.source_snapshot && <FieldError>{errors.source_snapshot.message}</FieldError>}
         </Field>
         <Field>
-          <FieldLabel htmlFor="client-tools-name">New image name</FieldLabel>
-          <TextInput id="client-tools-name" {...register("new_name")} />
-          {errors.new_name && <FieldError>{errors.new_name.message}</FieldError>}
+          <FieldLabel htmlFor="client-tools-name">New snapshot name</FieldLabel>
+          <TextInput id="client-tools-name" {...register("snapshot_name")} />
+          {errors.snapshot_name && <FieldError>{errors.snapshot_name.message}</FieldError>}
         </Field>
         {windows && OPTIONS.map(({ field, label, description }) => (
           <Field key={field} orientation="horizontal">
@@ -86,7 +95,7 @@ export default function ClientToolsModal({ image, onClose }) {
         ))}
         <DialogFooter className="mt-6">
           <Button type="submit" variant="primary" icon={MonitorPlay} disabled={isSubmitting}>
-            {isSubmitting ? "Creating image…" : "Create image"}
+            {isSubmitting ? "Adding…" : "Add snapshot"}
           </Button>
           <Button type="button" variant="ghost" onClick={close} disabled={isSubmitting}>Cancel</Button>
         </DialogFooter>
