@@ -202,10 +202,17 @@ with Realtek RTL8125). For these, build and install the patched loaders:
 ./scripts/build-patched-ipxe.sh --install /srv/tftp
 ```
 
-Then edit the client and choose a patched **UEFI boot file**. Other clients keep
+Then edit the client and, on the **Boot** tab, choose a patched **UEFI boot file**. Other clients keep
 the loader from the DHCP settings. The patched loaders are unsigned, so Secure
 Boot must be off on that computer. The setting needs the managed ISC DHCP
 server; proxy DHCP does not support it.
+
+Each registered client also reports its processor, memory, motherboard, GPU,
+network and storage controllers while iPXE boots it. Administrators see the
+latest report on the **Hardware** tab of the client. Device names need the
+server's PCI ID list (`hwdata` or `pci.ids` package); without it the tab shows
+device IDs. A failed report never stops the boot. Legacy BIOS clients do not
+report, because iPXE leaves the needed commands out of its BIOS builds.
 
 The cache command publishes a kernel, initrd and SHA256SUMS together under
 `live-cache/<id>/` in the HTTP root. Use the ID shown in the distribution

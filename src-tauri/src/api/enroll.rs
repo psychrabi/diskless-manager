@@ -71,6 +71,10 @@ pub fn enroll_router(state: AppState) -> Router {
         .route("/boot/net-config/{mac}", get(client_network_config))
         .route("/boot/failed/{mac}", get(report_client_boot_failure))
         .route(
+            "/boot/hardware/{mac}",
+            post(submit_hardware).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/api/installer/{id}/{token}/report",
             axum::routing::post(crate::api::handlers::installation::report),
         )
@@ -151,6 +155,43 @@ async fn report_client_boot_failure(
         Err(error) => {
             error!(client_id = %client.id, %error, "failed to record iPXE boot failure");
             StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+/// Hardware iPXE read just before booting. Only the client's own network card
+/// may describe it, and the reply is never executed.
+async fn submit_hardware(
+    State(state): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Path(mac): Path<String>,
+    body: String,
+) -> (StatusCode, &'static str) {
+    let Ok(mac) = MacAddress::parse(&mac) else {
+        return (StatusCode::NOT_FOUND, "");
+    };
+    let client = match ClientRepository::new(state.db_pool.clone())
+        .find_by_mac(&mac)
+        .await
+    {
+        Ok(Some(client)) if client.enabled => client,
+        Ok(_) => return (StatusCode::NOT_FOUND, ""),
+        Err(error) => {
+            error!("failed to look up the client reporting hardware: {error:#}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "");
+        }
+    };
+    if !peer_is_client(&client, remote.ip()).await {
+        return (StatusCode::NOT_FOUND, "");
+    }
+    let hardware = crate::application::client_hardware::parse_form(&body);
+    match crate::application::client_hardware::save(&state.db_pool, client.id.as_str(), &hardware)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, "ok\n"),
+        Err(error) => {
+            error!(client_id = %client.id, "failed to record client hardware: {error:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "")
         }
     }
 }
@@ -543,7 +584,7 @@ async fn enroll_client(
                 crate::infrastructure::pxe::render_network_diagnostics_boot(&run_id)
             } else {
                 let provisioning = !client.master.trim().is_empty() && client.master != "pending";
-                if provisioning
+                let script = if provisioning
                     && client.chap_enabled
                     && !peer_is_client(&client, remote.ip()).await
                 {
@@ -616,7 +657,8 @@ async fn enroll_client(
                         "enrolled client is awaiting an image assignment"
                     );
                     crate::infrastructure::pxe::render_enrollment_pending()
-                }
+                };
+                crate::infrastructure::pxe::with_hardware_report(&script)
             }
         }
         Ok(None) => {
@@ -1122,6 +1164,71 @@ mod tests {
             .await
             .unwrap_or_default();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_client_reports_its_own_hardware_and_only_administrators_read_it() {
+        let (state, app, admin, user) = crate::api::security_tests::setup().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('hw', 'hw', '02:00:00:00:00:0f', '192.0.2.50', 'pending', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let (_, script) = get_enroll(&state, "02000000000f").await;
+        assert!(script.starts_with("#!ipxe\n"));
+        assert!(script.contains(":4237/boot/hardware/${client-mac}##params=hw"));
+
+        let view = |token: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .uri("/api/clients/hw/hardware")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (status, body)
+            }
+        };
+        assert_eq!(view(user).await.0, StatusCode::FORBIDDEN);
+        let (status, empty) = view(admin.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(empty["hardware"].is_null());
+
+        for (peer, board, expected) in [
+            ("192.0.2.50:68", "First", StatusCode::OK),
+            ("192.0.2.50:68", "Second", StatusCode::OK),
+            ("192.0.2.51:68", "Forged", StatusCode::NOT_FOUND),
+        ] {
+            let response = enroll_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/boot/hardware/02000000000f")
+                        .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("board_product={board}")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let (_, stored) = view(admin).await;
+        assert_eq!(stored["hardware"]["board_product"], "Second");
+        assert!(stored["reported_at"].is_string());
+
+        // A disabled machine is denied and is not asked for anything.
+        sqlx::query("UPDATE clients SET enabled = 0")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let (_, script) = get_enroll(&state, "02000000000f").await;
+        assert!(!script.contains("/boot/hardware/"));
     }
 
     #[tokio::test]

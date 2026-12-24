@@ -335,6 +335,20 @@ goto auto_pnp_scan
 "##
 }
 
+/// Make a boot script report the client's hardware first.
+///
+/// The block uses its own labels, settings and parameter list, so it can
+/// precede any script this server renders or an administrator wrote.
+#[must_use]
+pub fn with_hardware_report(script: &str) -> String {
+    let Some(body) = script.strip_prefix("#!ipxe\n") else {
+        return script.to_string();
+    };
+    let report =
+        include_str!("hardware_report.ipxe").replace("@ENROLL_PORT@", &ENROLL_PORT.to_string());
+    format!("#!ipxe\n{report}{body}")
+}
+
 /// iPXE response served to an unknown client while the registration
 /// window is closed.
 ///

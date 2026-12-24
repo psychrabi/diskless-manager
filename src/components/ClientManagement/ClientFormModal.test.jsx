@@ -43,6 +43,7 @@ vi.mock("@/api/modules/clients", async (original) => ({
   rotateChapSecret: vi.fn(),
   deleteClientWriteback: vi.fn(),
   getClientBootDiagnostics: vi.fn(),
+  getClientHardware: vi.fn(async () => ({ hardware: null, reported_at: null })),
   getClientBootLoader: vi.fn(async () => ({ boot_loader: "default" })),
   getClientPersonalization: vi.fn(),
   saveClientPersonalization: vi.fn(),
@@ -59,6 +60,9 @@ vi.mock("@/contexts/confirmDialog", () => ({ useConfirm: () => confirm }));
 vi.mock("@/api/modules/zfs", () => ({
   listGameDisks: vi.fn().mockResolvedValue({ disks: [] }),
 }));
+
+const openTab = (name) =>
+  fireEvent.click(screen.getByRole("tab", { name: new RegExp(`^${name}`) }));
 
 beforeEach(() => {
   useAuth.mockReturnValue({ user: { role: "admin" } });
@@ -100,6 +104,7 @@ it("saves an unchecked keep-writeback setting as false", async () => {
     </MemoryRouter>,
   );
 
+  openTab("Storage");
   await user.click(await screen.findByRole("checkbox", { name: /keep writeback/i }));
   await user.click(screen.getByRole("button", { name: "Save" }));
 
@@ -125,6 +130,7 @@ it("saves a per-client Windows identity plan only when it changed", async () => 
 
   // Any unrelated edit saves the client, but an unchanged plan is never
   // resubmitted.
+  openTab("Storage");
   await user.click(screen.getByRole("checkbox", { name: /keep writeback/i }));
   await user.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(updateClient).toHaveBeenCalled());
@@ -155,6 +161,7 @@ it("submits the edited Windows identity and rejects an invalid name", async () =
     </MemoryRouter>,
   );
   expect(await screen.findByTestId("windows-personalization")).toBeInTheDocument();
+  openTab("Advanced");
   const nameInput = await screen.findByLabelText("Computer name", { exact: false });
   expect(nameInput).toHaveValue("PC-OLD");
   expect(screen.getByRole("alert")).toHaveTextContent(/worker unreachable/);
@@ -197,6 +204,7 @@ it("clears the plan when every option is removed", async () => {
       <ClientFormModal client={client} masters={masters} isOpen onClose={() => {}} refresh={() => {}} />
     </MemoryRouter>,
   );
+  openTab("Advanced");
   const nameInput = await screen.findByLabelText("Computer name", { exact: false });
   await user.clear(nameInput);
   await user.click(screen.getByRole("checkbox", { name: /Switch static IPv4 interfaces to DHCP/ }));
@@ -217,6 +225,7 @@ it("does not offer the legacy in-place installation mode", async () => {
   ]} isOpen onClose={() => {}} refresh={() => {}} />);
   expect(screen.queryByText("Client boot mode")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Installation Completed" })).not.toBeInTheDocument();
+  openTab("Storage");
   await user.click(screen.getByRole("checkbox", { name: /Keep Writeback/ }));
   await user.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(updateClient).toHaveBeenCalledWith("pc002", expect.not.objectContaining({ installer_media_id: expect.anything() })));
@@ -364,6 +373,7 @@ it("prepares and removes an NVMe export through the client dialog", async () => 
   const client = { id: "nvme-client", name: "PC001" };
   render(<ClientFormModal client={client} masters={[]} isOpen onClose={() => {}} />);
   await screen.findByText("Not ready");
+  openTab("Advanced");
   await user.click(screen.getByRole("button", { name: "Prepare NVMe/TCP Target" }));
   await screen.findByText("Ready");
   expect(prepareClientNvmeOf).toHaveBeenCalledWith("nvme-client", "192.0.2.10");
@@ -384,6 +394,7 @@ it("shows a link to Disks when the game switch is on but no game disks exist", a
     </MemoryRouter>,
   );
   expect(await screen.findByText(/No game disks yet/)).toBeInTheDocument();
+  openTab("Storage");
   expect(screen.getByRole("link", { name: /create one in disks/i })).toHaveAttribute("href", "/disks");
 });
 
@@ -415,6 +426,7 @@ it("shows credentials only from an administrator's rotation response", async () 
     render(<ClientFormModal client={client} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
   });
   expect(screen.queryByText("old-secret")).not.toBeInTheDocument();
+  openTab("Advanced");
   fireEvent.click(screen.getByRole("button", { name: "Rotate secret" }));
   expect(await screen.findByText("rotated-secret")).toBeInTheDocument();
   expect(screen.getByText("rotated-user")).toBeInTheDocument();
@@ -430,6 +442,7 @@ it("disables credential rotation for regular users", async () => {
   await act(async () => {
     render(<ClientFormModal client={client} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
   });
+  openTab("Advanced");
   expect(screen.getByRole("button", { name: "Rotate secret" })).toBeDisabled();
 });
 
@@ -490,6 +503,7 @@ it("prepares Windows NIC drivers before assigning a Windows image", async () => 
   fireEvent.change(screen.getByLabelText("IP Address"), { target: { value: "192.0.2.11" } });
   fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "windows11" } });
   fireEvent.change(screen.getByLabelText("Select Snapshot"), { target: { value: "windows11@installed" } });
+  openTab("Boot");
   fireEvent.click(
     await screen.findByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
   );
@@ -553,6 +567,7 @@ it("checks existing image drivers in NexBoot mode without a Windows worker", asy
   };
   render(<ClientFormModal client={client} masters={windowsMasters} isOpen onClose={() => {}} refresh={() => {}} />);
   fireEvent.change(screen.getByLabelText("MAC Address"), { target: { value: "02:00:00:00:00:99" } });
+  openTab("Boot");
   fireEvent.click(
     await screen.findByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
   );
@@ -636,6 +651,7 @@ it("re-prepares Boot NIC drivers for an unchanged Windows assignment", async () 
   render(<ClientFormModal client={client} masters={windowsMasters} isOpen onClose={() => {}} refresh={() => {}} />);
 
   expect(prepareWindowsAssignment).not.toHaveBeenCalled();
+  openTab("Boot");
   fireEvent.click(
     screen.getByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
   );
@@ -695,6 +711,7 @@ it("keeps the prepared image when driver preparation reuses an existing revision
   render(<ClientFormModal client={client} masters={windowsMasters} isOpen onClose={() => {}} refresh={() => {}} />);
 
   fireEvent.change(screen.getByLabelText("MAC Address"), { target: { value: "02:00:00:00:00:98" } });
+  openTab("Boot");
   fireEvent.click(
     await screen.findByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
   );
@@ -726,6 +743,7 @@ it("prepares drivers when only the live server settings know the worker", async 
   fireEvent.change(screen.getByLabelText("IP Address"), { target: { value: "192.0.2.15" } });
   fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "windows11" } });
   fireEvent.change(screen.getByLabelText("Select Snapshot"), { target: { value: "windows11@installed" } });
+  openTab("Boot");
   fireEvent.click(
     await screen.findByRole("checkbox", { name: /prepare windows boot nic drivers for this client/i }),
   );
@@ -774,6 +792,7 @@ it("confirms Delete Writeback and leaves storage alone when cancelled", async ()
   confirm.mockResolvedValueOnce(false);
   getClientNvmeOfStatus.mockResolvedValue(null);
   render(<ClientFormModal client={deletableClient} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
+  openTab("Storage");
   fireEvent.click(await screen.findByRole("button", { name: "Delete Writeback" }));
   expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
     title: "Delete Writeback",
@@ -789,6 +808,7 @@ it("deletes writeback, reports success, and refreshes clients", async () => {
   getClientNvmeOfStatus.mockResolvedValue(null);
   const refresh = vi.fn();
   render(<ClientFormModal client={deletableClient} masters={[]} isOpen onClose={() => {}} refresh={refresh} />);
+  openTab("Storage");
   fireEvent.click(await screen.findByRole("button", { name: "Delete Writeback" }));
   await screen.findByRole("button", { name: "Delete Writeback" });
   expect(screen.getByRole("button", { name: "Delete Writeback" })).toBeInTheDocument();
@@ -803,6 +823,7 @@ it("shows a server error without refreshing after deletion fails", async () => {
   getClientNvmeOfStatus.mockResolvedValue(null);
   const refresh = vi.fn();
   render(<ClientFormModal client={deletableClient} masters={[]} isOpen onClose={() => {}} refresh={refresh} />);
+  openTab("Storage");
   fireEvent.click(await screen.findByRole("button", { name: "Delete Writeback" }));
   await screen.findByRole("button", { name: "Delete Writeback" });
   expect(refresh).not.toHaveBeenCalled();
@@ -816,6 +837,7 @@ it("keeps the dialog open when Escape is pressed during deletion", async () => {
   getClientNvmeOfStatus.mockResolvedValue(null);
   const onClose = vi.fn();
   render(<ClientFormModal client={deletableClient} masters={[]} isOpen onClose={onClose} refresh={() => {}} />);
+  openTab("Storage");
   fireEvent.click(await screen.findByRole("button", { name: "Delete Writeback" }));
   await vi.waitFor(() => expect(deleteClientWriteback).toHaveBeenCalledWith("writeback-1"));
 
@@ -832,8 +854,10 @@ it("keeps the dialog open when Escape is pressed during deletion", async () => {
 it("limits Delete Writeback to admins and configured offline clients", async () => {
   getClientNvmeOfStatus.mockResolvedValue(null);
   const { rerender } = render(<ClientFormModal client={deletableClient} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
+  openTab("Storage");
   expect(await screen.findByRole("button", { name: "Delete Writeback" })).toBeEnabled();
   rerender(<ClientFormModal client={{ ...deletableClient, status: "Online" }} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
+  openTab("Storage");
   expect(screen.getByRole("button", { name: "Delete Writeback" })).toBeDisabled();
   useAuth.mockReturnValue({ user: { role: "user" } });
   rerender(<ClientFormModal client={deletableClient} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
@@ -855,6 +879,7 @@ it("labels the CHAP secret controls and reports the reveal state", async () => {
   await act(async () => {
     render(<ClientFormModal client={client} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
   });
+  openTab("Advanced");
   fireEvent.click(screen.getByRole("button", { name: "Rotate secret" }));
   const reveal = await screen.findByRole("button", { name: "Show secret" });
   expect(reveal).toHaveAttribute("aria-pressed", "true");
@@ -867,10 +892,63 @@ it("labels the CHAP secret controls and reports the reveal state", async () => {
 it("keeps Delete Writeback in a separate danger zone and explains why it is disabled", async () => {
   getClientNvmeOfStatus.mockResolvedValue(null);
   render(<ClientFormModal client={{ ...deletableClient, status: "Online" }} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
+  openTab("Storage");
   const button = await screen.findByRole("button", { name: "Delete Writeback" });
   const dangerZone = screen.getByRole("region", { name: "Danger zone" });
   expect(dangerZone).toContainElement(button);
   expect(dangerZone).not.toContainElement(screen.getByRole("button", { name: "Save" }));
   expect(button).toBeDisabled();
   expect(button).toHaveAccessibleDescription("Take the client offline before deleting its writeback.");
+});
+
+it("groups the fields into tabs and keeps edits when switching", async () => {
+  getClientNvmeOfStatus.mockResolvedValue(null);
+  updateClient.mockResolvedValue({});
+  render(<ClientFormModal client={deletableClient} masters={[]} isOpen onClose={() => {}} refresh={() => {}} />);
+  expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+    "General", "Boot", "Storage", "Advanced", "Hardware", "Diagnostics",
+  ]);
+  fireEvent.change(screen.getByRole("textbox", { name: "Client Name" }), { target: { value: "PC099" } });
+
+  openTab("Boot");
+  expect(screen.queryByRole("textbox", { name: "Client Name" })).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Select Image" })).toBeVisible();
+  openTab("Hardware");
+  expect(await screen.findByText(/No hardware details yet/)).toBeVisible();
+  openTab("Diagnostics");
+  expect(screen.getByTestId("boot-diagnostics")).toBeVisible();
+  openTab("Storage");
+  fireEvent.click(screen.getByRole("checkbox", { name: /keep writeback/i }));
+  openTab("General");
+  expect(screen.getByRole("textbox", { name: "Client Name" })).toHaveValue("PC099");
+
+  const save = screen.getByRole("button", { name: "Save" });
+  await waitFor(() => expect(save).toBeEnabled());
+  fireEvent.click(save);
+  await waitFor(() => expect(updateClient).toHaveBeenCalledWith("writeback-1", {
+    name: "PC099", keep_writeback: true,
+  }));
+});
+
+it("marks the tabs that still need input for a new client", async () => {
+  render(<ClientFormModal client={null} masters={[{ name: "linux", os_type: "linux", snapshots: [] }]} isOpen onClose={() => {}} refresh={() => {}} />);
+  const needsAttention = () => screen.getAllByRole("tab")
+    .filter((tab) => tab.textContent.includes("needs attention"))
+    .map((tab) => tab.textContent.replace("(needs attention)", ""));
+  expect(needsAttention()).toEqual(["General", "Boot"]);
+  // The machine's own pages need a saved client.
+  expect(screen.getAllByRole("tab")).toHaveLength(4);
+
+  fireEvent.change(screen.getByLabelText("Client Name"), { target: { value: "PC030" } });
+  fireEvent.change(screen.getByLabelText("MAC Address"), { target: { value: "02:00:00:00:00:30" } });
+  fireEvent.change(screen.getByLabelText("IP Address"), { target: { value: "192.0.2.30" } });
+  await waitFor(() => expect(needsAttention()).toEqual(["Boot"]));
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+  openTab("Boot");
+  fireEvent.change(screen.getByLabelText("Select Image"), { target: { value: "linux" } });
+  await waitFor(() => expect(needsAttention()).toEqual([]));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  openTab("Advanced");
+  expect(screen.getByText(/No advanced settings apply/)).toBeVisible();
 });

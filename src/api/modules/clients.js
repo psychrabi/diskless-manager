@@ -99,6 +99,11 @@ export async function getClientBootDiagnostics(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/boot-diagnostics`);
 }
 
+/** Resolves to `{ hardware, reported_at }`, both null before the first report. */
+export function getClientHardware(id) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/hardware`);
+}
+
 export function queueClientNetworkDiagnostics(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/network-diagnostics-boot`, { method: "POST" });
 }

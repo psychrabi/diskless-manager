@@ -1,0 +1,65 @@
+# Report this machine's hardware. Any failure skips the report, never the boot.
+isset ${client-mac} || goto hw_done
+params --name hw || goto hw_done
+param --params hw platform ${platform}
+param --params hw arch ${buildarch}
+param --params hw boot_mac ${${boot-nic}/mac}
+param --params hw boot_address ${${boot-nic}/busloc:busdevfn}
+param --params hw cpu_model ${cpumodel}
+param --params hw system_manufacturer ${smbios/0.1.0x04.0}
+param --params hw system_product ${smbios/0.1.0x05.0}
+param --params hw system_serial ${smbios/0.1.0x07.0}
+param --params hw board_manufacturer ${smbios/0.2.0x04.0}
+param --params hw board_product ${smbios/0.2.0x05.0}
+param --params hw board_version ${smbios/0.2.0x06.0}
+param --params hw board_serial ${smbios/0.2.0x07.0}
+param --params hw bios_vendor ${smbios/0.0.0x04.0}
+param --params hw bios_version ${smbios/0.0.0x05.0}
+param --params hw bios_date ${smbios/0.0.0x08.0}
+
+# SMBIOS numbers are sent as raw little-endian bytes and decoded by the server.
+set hw-i:int32 0
+:hw_cpu
+isset ${smbios/${hw-i}.4.0x18.1:hexraw} || goto hw_cpu_done
+param --params hw cpu${hw-i}_status ${smbios/${hw-i}.4.0x18.1:hexraw}
+param --params hw cpu${hw-i}_model ${smbios/${hw-i}.4.0x10.0}
+param --params hw cpu${hw-i}_socket ${smbios/${hw-i}.4.0x04.0}
+param --params hw cpu${hw-i}_cores ${smbios/${hw-i}.4.0x23.1:hexraw}
+param --params hw cpu${hw-i}_threads ${smbios/${hw-i}.4.0x25.1:hexraw}
+param --params hw cpu${hw-i}_cores2 ${smbios/${hw-i}.4.0x2a.2:hexraw}
+param --params hw cpu${hw-i}_threads2 ${smbios/${hw-i}.4.0x2e.2:hexraw}
+inc hw-i
+iseq ${hw-i} 8 || goto hw_cpu
+:hw_cpu_done
+
+set hw-i:int32 0
+:hw_mem
+isset ${smbios/${hw-i}.17.0x0c.2:hexraw} || goto hw_mem_done
+param --params hw mem${hw-i}_size ${smbios/${hw-i}.17.0x0c.2:hexraw}
+iseq ${smbios/${hw-i}.17.0x0c.2:hexraw} 0000 && goto hw_mem_next ||
+param --params hw mem${hw-i}_size2 ${smbios/${hw-i}.17.0x1c.4:hexraw}
+param --params hw mem${hw-i}_type ${smbios/${hw-i}.17.0x12.1:hexraw}
+param --params hw mem${hw-i}_speed ${smbios/${hw-i}.17.0x15.2:hexraw}
+param --params hw mem${hw-i}_speed2 ${smbios/${hw-i}.17.0x20.2:hexraw}
+param --params hw mem${hw-i}_slot ${smbios/${hw-i}.17.0x10.0}
+param --params hw mem${hw-i}_manufacturer ${smbios/${hw-i}.17.0x17.0}
+param --params hw mem${hw-i}_part ${smbios/${hw-i}.17.0x1a.0}
+:hw_mem_next
+inc hw-i
+iseq ${hw-i} 32 || goto hw_mem
+:hw_mem_done
+
+# PCI classes 01, 02 and 03: storage, network and display.
+set hw-i:int32 0
+clear hw-pci ||
+:hw_pci
+pciscan hw-pci || goto hw_pci_done
+set hw-class ${pci/${hw-pci}.0x0b.1} || goto hw_pci_done
+iseq ${hw-class} 01 || iseq ${hw-class} 02 || iseq ${hw-class} 03 || goto hw_pci
+param --params hw pci${hw-i} ${hw-pci:busdevfn}~${hw-class}~${pci/${hw-pci}.0x00.2}~${pci/${hw-pci}.0x02.2}~${pci/${hw-pci}.0x08.1}
+inc hw-i
+iseq ${hw-i} 32 || goto hw_pci
+:hw_pci_done
+imgfetch --name hw-report --timeout 5000 http://${next-server}:@ENROLL_PORT@/boot/hardware/${client-mac}##params=hw || goto hw_done
+imgfree hw-report ||
+:hw_done

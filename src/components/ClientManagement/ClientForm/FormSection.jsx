@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
  */
 export function FormSection({ title, description, className, children, ...props }) {
   return (
-    <div className={cn("border-t border-border pt-4", className)}>
+    <div data-slot="form-section" className={cn("border-t border-border pt-4", className)}>
       <FieldSet className="gap-4" {...props}>
         <FieldLegend className="mb-0 text-sm font-semibold">{title}</FieldLegend>
         {description && <FieldDescription className="-mt-3 text-xs">{description}</FieldDescription>}
