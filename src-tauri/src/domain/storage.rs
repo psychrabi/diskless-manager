@@ -137,32 +137,6 @@ impl ClientStorageSpec {
     }
 }
 
-#[cfg(test)]
-mod initiator_tests {
-    use super::{ClientStorageSpec, StorageSource};
-
-    #[test]
-    fn client_name_controls_initiator_even_with_uuid_id_and_custom_target() {
-        let spec = ClientStorageSpec {
-            installer_iso: None,
-            client_id: "ed336631-0aa1-44b5-a4eb-c9d39d5742b3".into(),
-            client_name: "PC 001/West".into(),
-            source: StorageSource::ExistingVolume("pool/client".into()),
-            dataset: "pool/client".into(),
-            backstore: "unrelated".into(),
-            target_iqn: "iqn.custom:target".into(),
-            lun: 0,
-            use_game_disk: false,
-            game_disks: Vec::new(),
-            chap: None,
-        };
-        assert_eq!(
-            spec.initiator_iqn(),
-            "iqn.2026-01.client:client.pc_001_west"
-        );
-    }
-}
-
 /// Result of provisioning client storage.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClientStorage {
@@ -220,4 +194,30 @@ pub struct StorageReconcileResult {
     pub iscsi_present: bool,
     pub target_iqn: String,
     pub dataset: String,
+}
+
+#[cfg(test)]
+mod initiator_tests {
+    use super::{ClientStorageSpec, StorageSource};
+
+    #[test]
+    fn client_name_controls_initiator_even_with_uuid_id_and_custom_target() {
+        let spec = ClientStorageSpec {
+            installer_iso: None,
+            client_id: "ed336631-0aa1-44b5-a4eb-c9d39d5742b3".into(),
+            client_name: "PC 001/West".into(),
+            source: StorageSource::ExistingVolume("pool/client".into()),
+            dataset: "pool/client".into(),
+            backstore: "unrelated".into(),
+            target_iqn: "iqn.custom:target".into(),
+            lun: 0,
+            use_game_disk: false,
+            game_disks: Vec::new(),
+            chap: None,
+        };
+        assert_eq!(
+            spec.initiator_iqn(),
+            "iqn.2026-01.client:client.pc_001_west"
+        );
+    }
 }
