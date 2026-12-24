@@ -24,17 +24,6 @@ export async function rebootClient(clientId, options = {}) {
   });
 }
 
-export async function remoteDesktopClient(clientId, credentials = {}) {
-  return apiRequest(`/api/clients/${clientId}/remote-desktop`, {
-    method: "POST",
-    body: JSON.stringify({
-      username: credentials.username,
-      password: credentials.password,
-      port: credentials.port ?? 3389,
-    }),
-  });
-}
-
 export async function cancelScheduledOperation(operationId) {
   return apiRequest(`/api/operations/${operationId}/cancel`, {
     method: "POST",

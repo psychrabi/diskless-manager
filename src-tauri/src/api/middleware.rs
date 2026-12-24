@@ -112,7 +112,6 @@ fn audit_action(method: &Method, path: &str) -> String {
         "network-diagnostics-boot",
         "prepare-assignment",
         "prepare-image",
-        "remote-desktop",
         "restart-manager",
         "set-default",
         "system-info",
@@ -292,7 +291,7 @@ fn user_request_is_allowed(method: &Method, path: &str) -> bool {
                     "api",
                     "clients",
                     _,
-                    "shutdown" | "reboot" | "remote-desktop" | "inventory-boot"
+                    "shutdown" | "reboot" | "inventory-boot"
                 ],
             )
             | ("POST", ["api", "clients", _, "nvmeof", "prepare"])

@@ -1,8 +1,8 @@
 # Linux client controls
 
 Restart and shutdown use SSH keys from the account running diskless-manager.
-Remote Desktop uses FreeRDP for Windows and Linux. It opens a viewer on the
-server's graphical desktop; launching the viewer does not confirm a connection.
+With [Diskless Client](../tools/diskless-client/README.md) in the image, neither
+SSH nor these steps are needed, and **Remote control** shows the client's screen.
 
 ## Prepare the Linux client
 
@@ -53,22 +53,6 @@ SSH or sudo passwords and rejects untrusted/changed host keys.
 
 A non-persistent rebuild can change the client's SSH host key. Verify its new
 fingerprint before replacing the known_hosts entry. Do not disable host-key checks.
-
-## Enable RDP
-
-In GNOME, open Settings → System → Remote Desktop. In modern KDE Plasma, open
-System Settings → Remote Desktop. Enable the native server, configure its
-credentials, and allow the displayed TCP port through the client firewall on
-your management network. Use those credentials and that port in the app's
-Remote Desktop dialog (default port: 3389). Some configurations require an
-active desktop session. If the setting is absent, install the distribution's
-`gnome-remote-desktop` or `krdp` package as appropriate.
-
-The server needs a FreeRDP viewer for its desktop: `wlfreerdp` or `wlfreerdp3`
-for Wayland, or `xfreerdp` or `xfreerdp3` for X11. The app finds the active local
-desktop session and opens the viewer there, so the server must be logged in to a
-desktop session. Passwords are sent through stdin rather than process arguments.
-FreeRDP trusts the certificate on first use and checks it on later connections.
 
 ## Preserve setup
 

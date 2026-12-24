@@ -26,7 +26,7 @@ function saveDescription(client, session) {
   return `${description} Windows boot NIC driver ${check.service} reported its network boot flag ${flag} at ${reportedAt}.${warning}`;
 }
 
-export function useClientActions({ refresh, openEdit, openRemote, openPower } = {}) {
+export function useClientActions({ refresh, openEdit, openPower } = {}) {
   const { success, error: showError, info } = useToastStore();
   const confirm = useConfirm();
 
@@ -86,9 +86,6 @@ export function useClientActions({ refresh, openEdit, openRemote, openPower } = 
       },
       reboot: (client) => power(client, "reboot"),
       shutdown: (client) => power(client, "shutdown"),
-      remote(client) {
-        if (online(client, "open the remote console")) openRemote?.(client);
-      },
       async wake(client) {
         if (!offline(client, "wake")) return;
         return runConfirmed({
@@ -219,5 +216,5 @@ export function useClientActions({ refresh, openEdit, openRemote, openPower } = 
         });
       },
     };
-  }, [openEdit, openPower, openRemote, runConfirmed, showError]);
+  }, [openEdit, openPower, runConfirmed, showError]);
 }

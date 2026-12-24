@@ -38,7 +38,7 @@ use crate::api::handlers::{
     config::get_config,
     control::{
         cancel_operation, get_audit_events, get_audit_logs, get_scheduled_operations,
-        reboot_client, remote_desktop_client, shutdown_client,
+        reboot_client, shutdown_client,
     },
     dashboard::{get_client_io_metrics, get_client_overview, get_default_image},
     dhcp_reconciliation::{inspect_dhcp_reconciliation, repair_dhcp_reconciliation},
@@ -488,10 +488,6 @@ fn client_routes() -> Router<AppState> {
             post(delete_client_writeback),
         )
         .route("/api/clients/{id}/reboot", post(reboot_client))
-        .route(
-            "/api/clients/{id}/remote-desktop",
-            post(remote_desktop_client),
-        )
         .route(
             "/api/operations/{operation_id}/cancel",
             post(cancel_operation),

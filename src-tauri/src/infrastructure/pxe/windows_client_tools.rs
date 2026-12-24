@@ -1,9 +1,9 @@
 //! Add the client tools to a job-owned, offline Windows volume from Linux.
 //!
-//! The tools are the UltraVNC files, the Windows servicer registered as the
-//! boot reporter that starts them, and the boot-stage program that applies a
-//! client's computer name and address before Windows reads them. Callers own
-//! the volume: it must be an unassigned clone with no iSCSI session or mount.
+//! The tools are Diskless Client registered as the boot reporter, which also
+//! shares the screen, and the boot-stage program that applies a client's
+//! computer name and address before Windows reads them. Callers own the volume:
+//! it must be an unassigned clone with no iSCSI session or mount.
 //!
 //! Files are written before the SYSTEM hive, which is replaced atomically, so
 //! an interrupted run leaves unreferenced files and never a half-edited hive.
@@ -45,7 +45,6 @@ pub struct ClientToolsSource {
     /// The desktop window, copied when this server publishes it.
     gui: Option<PathBuf>,
     early_boot: PathBuf,
-    ultravnc: Vec<PathBuf>,
 }
 
 impl ClientToolsSource {
@@ -62,17 +61,10 @@ impl ClientToolsSource {
             );
             Ok(path)
         };
-        let manifest = super::ultravnc::installed(root)?
-            .context("UltraVNC has not been downloaded to this server yet")?;
         Ok(Self {
             servicer: published(SERVICER)?,
             gui: published(SERVICER_GUI).ok(),
             early_boot: published(&format!("{EARLY_BOOT}.exe"))?,
-            ultravnc: manifest
-                .files
-                .iter()
-                .filter_map(|file| super::ultravnc::file_path(root, &file.name))
-                .collect(),
         })
     }
 }
@@ -113,18 +105,14 @@ fn install_into(
     let changes = registry_changes(&registry.read(&hive)?, options)?;
 
     let tools = directory(&root, "Program Files/Diskless Manager")?;
-    let console = directory(&root, "Program Files/Diskless Manager/UltraVNC")?;
     let data = directory(&root, "ProgramData/Diskless Manager")?;
     // The reporter runs as SYSTEM from these directories.
-    for path in [&tools, &console, &data] {
+    for path in [&tools, &data] {
         protect(path)?;
     }
     copy(&source.servicer, &tools)?;
     if let Some(gui) = &source.gui {
         copy(gui, &tools)?;
-    }
-    for file in &source.ultravnc {
-        copy(file, &console)?;
     }
     copy(&source.early_boot, &directory(&root, "Windows/System32")?)?;
     let config = data.join("client-report.json");
@@ -357,7 +345,7 @@ mod tests {
     fn missing_published_files_are_reported_before_servicing() {
         let root = tempfile::tempdir().unwrap();
         let error = ClientToolsSource::locate(root.path()).unwrap_err();
-        assert!(error.to_string().contains("UltraVNC"), "{error:#}");
+        assert!(error.to_string().contains(SERVICER), "{error:#}");
     }
 
     #[test]

@@ -296,7 +296,6 @@ pub(crate) fn is_setup_package(package: &str) -> bool {
             | "samba"
             | "wakeonlan"
             | "zfsutils-linux"
-            | "freerdp3-x11"
             | "iftop"
             | "qemu-img"
             | "targetcli"
@@ -306,7 +305,6 @@ pub(crate) fn is_setup_package(package: &str) -> bool {
             | "httpd"
             | "wol"
             | "zfs"
-            | "freerdp"
             | "qemu"
             | "dhcp"
             | "tftp-hpa"
@@ -795,8 +793,6 @@ mod tests {
             "isc-dhcp-server",
             "dhcp-server",
             "dhcp",
-            "freerdp3-x11",
-            "freerdp",
         ] {
             assert!(is_setup_package(package));
         }

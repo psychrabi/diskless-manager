@@ -1,6 +1,5 @@
 //! The parts of the VNC protocol (RFC 6143) that the browser viewer uses.
 
-use super::capture::Frame;
 use anyhow::{bail, ensure, Context, Result};
 use des::cipher::{BlockEncrypt, KeyInit};
 use jpeg_encoder::{ColorType, Encoder};
@@ -15,6 +14,25 @@ const TILE: u32 = 64;
 /// Tight's own limit on the width of one rectangle.
 const MAX_RECTANGLE_WIDTH: u32 = 2048;
 const MAX_CLIPBOARD: u32 = 1024 * 1024;
+
+/// One picture, as rows of RGBA pixels without padding.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl Frame {
+    pub fn blank(width: u32, height: u32) -> Self {
+        let pixels = [0, 0, 0, 255].repeat(width as usize * height as usize);
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+}
 
 /// How the viewer wants pixels.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

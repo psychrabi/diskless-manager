@@ -44,6 +44,8 @@ mod windows_local_boot;
 mod windows_nexboot_adaptation;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_personalization.rs"]
 mod windows_personalization;
+// The screen service that uses most of it exists only on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod windows_remote_console;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_volume_safety.rs"]
 mod windows_volume_safety;
@@ -52,11 +54,15 @@ mod winpe_boot_nic;
 #[cfg(any(windows, test))]
 mod winpe_inventory;
 
+#[cfg(windows)]
+mod screen;
 mod windows_agent_service;
 #[cfg(windows)]
 mod windows_event_log;
 #[cfg(windows)]
 mod windows_report_service;
+#[cfg(windows)]
+mod windows_screen_service;
 
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_image_preparation.rs"]
 mod windows_image_preparation;

@@ -231,14 +231,6 @@ pub struct PowerRequest {
     pub ssh_password: Option<String>,
 }
 
-/// Request for remote desktop connection
-#[derive(Deserialize)]
-pub struct RemoteDesktopRequest {
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub port: Option<u16>,
-}
-
 /// Request to cancel a scheduled operation
 #[derive(Debug, Deserialize)]
 pub struct CancelOperationRequest {
@@ -669,15 +661,6 @@ async fn run_scheduled_power_op(pool: SqlitePool, op: ScheduledPowerOp, delay_se
     );
 }
 
-/// Response for remote desktop operations
-#[derive(Debug, Serialize)]
-pub struct RemoteDesktopResponse {
-    pub success: bool,
-    pub protocol_used: String,
-    pub message: String,
-    pub timestamp: String,
-}
-
 /// Response for audit logs
 #[derive(Debug, Serialize)]
 pub struct AuditLogsResponse {
@@ -1029,100 +1012,6 @@ async fn run_power_request(
         success,
         message,
         operation_id: None,
-        timestamp: chrono::Utc::now().to_rfc3339(),
-    }))
-}
-
-/// Start the FreeRDP viewer on the Diskless Manager server's desktop.
-pub async fn remote_desktop_client(
-    State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
-    Path(client_id): Path<String>,
-    Json(request): Json<RemoteDesktopRequest>,
-) -> Result<Json<RemoteDesktopResponse>, (StatusCode, Json<ErrorResponse>)> {
-    info!("Remote desktop request for client {}", client_id);
-
-    let client = load_control_client(&state, &client_id).await?;
-
-    let ip = client.ip.clone();
-    if ip.is_empty() {
-        let error_msg = format!("IP address not found for '{}'", client.name);
-        error!("{}", error_msg);
-        return Err(ErrorResponse::reply(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error_msg,
-        ));
-    }
-
-    let master_os = resolve_master_os(&state.db_pool, &client.master)
-        .await
-        .map_err(|error| ErrorResponse::reply(StatusCode::BAD_REQUEST, error))?;
-    let username = request.username.unwrap_or_else(|| {
-        if master_os == "linux" {
-            "diskless".into()
-        } else {
-            "Administrator".into()
-        }
-    });
-    let password = request.password.unwrap_or_default();
-    let port = request.port.unwrap_or(3389);
-    if username.trim().is_empty()
-        || username.len() > 256
-        || username.contains(['\r', '\n', '\0'])
-        || password.is_empty()
-        || password.len() > 1024
-        || password.contains(['\r', '\n', '\0'])
-        || port == 0
-    {
-        return Err(ErrorResponse::reply(
-            StatusCode::BAD_REQUEST,
-            "Enter an RDP username and password (password must not contain line breaks).",
-        ));
-    }
-    let protocol_used = "RDP".to_string();
-    let result = crate::infrastructure::remote_desktop::launch_rdp_viewer(
-        &ip, port, &username, &password, &master_os,
-    )
-    .await;
-    let success = result.is_ok();
-    let message = match result {
-        Ok(program) => format!(
-            "FreeRDP ({program}) started on the Diskless Manager server for {} ({}). Check the server desktop for the session.",
-            client.name, ip
-        ),
-        Err(error) => error,
-    };
-
-    // Log the operation
-    let audit_logger = AuditLogger::new(Arc::new(state.db_pool.clone()));
-    let operation = ControlOperation {
-        client_id: client.id.clone(),
-        client_name: client.name.clone(),
-        client_ip: client.ip.clone(),
-        os_type: master_os.clone(),
-        operation_type: "remote".to_string(),
-        operation_mode: "interactive".to_string(),
-        delay_minutes: None,
-        timestamp: Utc::now(),
-        administrator: claims.username.clone(),
-        result: if success {
-            OperationResult::Success
-        } else {
-            OperationResult::Failed(message.clone())
-        },
-    };
-
-    if let Err(e) = audit_logger.log_operation(&operation).await {
-        error!("Failed to log remote desktop operation: {}", e);
-    }
-
-    if !success {
-        return Err(ErrorResponse::reply(StatusCode::BAD_GATEWAY, message));
-    }
-    Ok(Json(RemoteDesktopResponse {
-        success,
-        protocol_used,
-        message,
         timestamp: chrono::Utc::now().to_rfc3339(),
     }))
 }

@@ -154,6 +154,13 @@ Service mode refuses `installation_verification = true`, because that report
 path can shut the machine down. Keep verification on the one-shot
 `report-client` path.
 
+## Screen sharing
+
+On a diskless client, the boot reporter starts the `DisklessClientScreen`
+service, which shows the screen on the server's Remote page, including the
+sign-in screen. It works only from the installed location under Program Files.
+See [remote consoles](../../docs/architecture/REMOTE-CONSOLE.md#windows-client-console).
+
 ## Boot-stage program
 
 `early-boot/` builds `diskless-early-boot.exe`, a separate native-subsystem

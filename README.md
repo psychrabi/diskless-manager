@@ -43,7 +43,7 @@ once after rotating them. Failed storage cleanup retains the client record for r
 The setup wizard checks distribution-specific packages and can install them
 through the authorized backend account. Core tools include OpenZFS, `targetcli`,
 `qemu-img`, ISC DHCP, TFTP, Apache, and Samba. NFS tools are required when NFS is
-enabled. Wake-on-LAN, FreeRDP, and `iftop` are optional for setup readiness.
+enabled. Wake-on-LAN and `iftop` are optional for setup readiness.
 
 | Service/tool | Debian/Ubuntu package | Fedora/RHEL package | Arch package |
 | --- | --- | --- | --- |

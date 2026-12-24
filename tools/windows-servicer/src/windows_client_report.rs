@@ -369,8 +369,8 @@ pub fn run_report_client(config_path: &Path) -> Result<()> {
         "client reporting runs on a managed Windows client"
     );
     let log = ClientLog::for_config(config_path);
-    let result =
-        ReporterConfig::load(config_path).and_then(|config| report_flow(config, &log, false));
+    let result = ReporterConfig::load(config_path)
+        .and_then(|config| report_flow(config_path, config, &log, false));
     match &result {
         Ok(()) => log.write("client report finished"),
         Err(error) => log.write(&format!("client report failed: {error:#}")),
@@ -399,14 +399,8 @@ pub(crate) fn start_boot_console(config_path: &Path) {
     if verification_attempt(&config, &target).is_some() {
         return;
     }
-    let started = retry_report(REPORT_ATTEMPTS, EARLY_CONSOLE_RETRY_DELAY, || {
-        crate::windows_remote_console::ensure(
-            &config.server_url,
-            config.client_id.as_deref(),
-            &target,
-            &|message| log.write(message),
-        )
-    });
+    let started =
+        crate::windows_remote_console::ensure(config_path, &target, &|message| log.write(message));
     if let Err(error) = started {
         log.write(&format!("early console unavailable: {error:#}"));
     }
@@ -478,7 +472,12 @@ pub fn run_boot_nic_check(config_path: &Path) -> Result<()> {
     config.export_package = false;
     config.image_revision = None;
     config.installation_verification = false;
-    report_flow(config, &ClientLog::for_config(config_path), true)
+    report_flow(
+        config_path,
+        config,
+        &ClientLog::for_config(config_path),
+        true,
+    )
 }
 
 /// Run the reporting flow with the bounded retry budget shared by the
@@ -578,7 +577,7 @@ pub fn run_collect_nic(config_path: &Path) -> Result<()> {
     let log = ClientLog::for_config(config_path);
     let result = ReporterConfig::load(config_path).and_then(|mut config| {
         config.export_package = true;
-        report_flow(config, &log, false)
+        report_flow(config_path, config, &log, false)
     });
     match &result {
         Ok(()) => log.write("NIC collection finished"),
@@ -587,7 +586,12 @@ pub fn run_collect_nic(config_path: &Path) -> Result<()> {
     result
 }
 
-fn report_flow(config: ReporterConfig, log: &ClientLog, boot_nic_check: bool) -> Result<()> {
+fn report_flow(
+    config_path: &Path,
+    config: ReporterConfig,
+    log: &ClientLog,
+    boot_nic_check: bool,
+) -> Result<()> {
     let endpoint = config.report_endpoint()?;
     log.write(&format!("report endpoint {endpoint}"));
     let inventory_json = run_bounded(
@@ -677,16 +681,15 @@ fn report_flow(config: ReporterConfig, log: &ClientLog, boot_nic_check: bool) ->
         );
         let mut config = config;
         config.installation_verification = false;
-        return report_flow(config, log, false);
+        return report_flow(config_path, config, log, false);
     }
 
     // The console is optional: a failure is logged and never blocks the report.
-    if let Err(error) = crate::windows_remote_console::ensure(
-        &config.server_url,
-        config.client_id.as_deref(),
-        &boot.target_iqn,
-        &|message| log.write(message),
-    ) {
+    if let Err(error) =
+        crate::windows_remote_console::ensure(config_path, &boot.target_iqn, &|message| {
+            log.write(message)
+        })
+    {
         log.write(&format!("remote console unavailable: {error:#}"));
     }
 

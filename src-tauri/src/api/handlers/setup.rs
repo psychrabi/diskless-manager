@@ -68,11 +68,9 @@ fn required_dependencies_ready(
         && dependencies
             .iter()
             .filter(|dependency| {
-                !matches!(
-                    dependency.name.as_str(),
-                    "wakeonlan" | "wol" | "freerdp" | "freerdp3-x11" | "iftop"
-                ) && (nfs_enabled
-                    || !matches!(dependency.name.as_str(), "nfs-utils" | "nfs-kernel-server"))
+                !matches!(dependency.name.as_str(), "wakeonlan" | "wol" | "iftop")
+                    && (nfs_enabled
+                        || !matches!(dependency.name.as_str(), "nfs-utils" | "nfs-kernel-server"))
             })
             .all(|dependency| dependency.installed)
 }
