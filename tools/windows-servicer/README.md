@@ -1,4 +1,10 @@
-# Diskless Manager Windows Client
+# Diskless Client for Windows
+
+Diskless Client is the program on a client computer; its Linux counterpart is
+[`tools/diskless-client`](../diskless-client/README.md). The Windows executables,
+services and folders keep their earlier `diskless-windows-servicer` and
+`Diskless Manager` names, because existing images and server settings refer to
+them.
 
 A Windows 10/11 client for installing signed Ethernet driver packages and
 preparing a reference Windows installation for PXE/iPXE boot over iSCSI.

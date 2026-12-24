@@ -11,7 +11,7 @@ import RemotePreview from "./RemotePreview";
 
 const REFRESH_MS = 10000;
 
-/** Every online client, with a live UltraVNC preview of those that have a console. */
+/** Every online client, with a live preview of those that have a console. */
 export default function RemoteView() {
   const clients = useAppStore((state) => state.clients);
   const fetchClients = useAppStore((state) => state.fetchClients);
@@ -93,7 +93,7 @@ export default function RemoteView() {
         <DialogContent className="sm:max-w-5xl">
           <DialogHeader>
             <DialogTitle>Console: {opened?.client.name}</DialogTitle>
-            <DialogDescription>UltraVNC session relayed through the boot server. Keyboard and mouse input reach the client.</DialogDescription>
+            <DialogDescription>Relayed through the boot server. Keyboard and mouse input reach the client.</DialogDescription>
           </DialogHeader>
           {opened && (
             <VncConsole {...consolePaths(opened.target)} label={opened.client.name} onClose={() => setOpenId(null)} />

@@ -11,6 +11,7 @@ pub mod client_service;
 pub mod client_storage_mapping;
 pub mod client_storage_reservations;
 pub mod client_tools;
+pub mod diskless_client;
 pub mod dormant_writeback_service;
 pub mod group_sync;
 pub mod hardware_identity_service;

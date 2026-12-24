@@ -20,6 +20,7 @@ vi.mock("@/store/useToastStore", () => ({
 const image = {
   id: "image-1",
   name: "pool/images/win11",
+  os_type: "windows",
   snapshots: [{ name: "installed" }, { name: "updated" }],
 };
 
@@ -30,14 +31,14 @@ it("creates a new image from the newest snapshot with the chosen setup", async (
   const onClose = vi.fn();
   render(<ClientToolsModal image={image} onClose={onClose} />);
 
-  expect(screen.getByLabelText("New image name")).toHaveValue("win11-vnc");
+  expect(screen.getByLabelText("New image name")).toHaveValue("win11-client");
   fireEvent.click(screen.getByLabelText("Use the DHCP address as a static address"));
   fireEvent.click(screen.getByRole("button", { name: "Create image" }));
 
   await waitFor(() => expect(onClose).toHaveBeenCalled());
   expect(mocks.addClientTools).toHaveBeenCalledWith("image-1", {
     source_snapshot: "updated",
-    new_name: "win11-vnc",
+    new_name: "win11-client",
     set_computer_name: true,
     static_address: true,
   });
@@ -52,8 +53,23 @@ it("keeps the dialog open and shows why the server refused", async () => {
   await waitFor(() =>
     expect(mocks.error).toHaveBeenCalledWith(
       "Image Management",
-      "Could not add UltraVNC: Windows was not shut down cleanly"
+      "Could not add Diskless Client: Windows was not shut down cleanly"
     )
   );
   expect(onClose).not.toHaveBeenCalled();
+});
+
+it("offers no Windows options for a Linux image", async () => {
+  mocks.addClientTools.mockResolvedValue({ id: "image-3" });
+  const onClose = vi.fn();
+  render(<ClientToolsModal image={{ ...image, name: "pool/images/kubuntu", os_type: "linux" }} onClose={onClose} />);
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Create image" }));
+  await waitFor(() => expect(onClose).toHaveBeenCalled());
+  expect(mocks.addClientTools).toHaveBeenCalledWith("image-1", {
+    source_snapshot: "updated",
+    new_name: "kubuntu-client",
+    set_computer_name: false,
+    static_address: false,
+  });
 });

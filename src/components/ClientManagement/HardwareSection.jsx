@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
+import { DetailList } from "./DetailList";
 import { FormSection } from "./ClientForm/FormSection";
 
 const join = (...parts) => parts.filter(Boolean).join(" ");
@@ -11,24 +12,6 @@ const formatMemory = (megabytes) =>
   megabytes >= 1024 ? `${Number((megabytes / 1024).toFixed(1))} GB` : `${megabytes} MB`;
 
 const FIRMWARE_LABELS = { efi: "UEFI", pcbios: "Legacy BIOS" };
-
-/** Rows without a value are left out: firmware often has no data for a field. */
-function Details({ rows }) {
-  const known = rows.filter(([, value]) => value);
-  if (known.length === 0) {
-    return <p className="text-sm text-muted-foreground">Not reported by this computer.</p>;
-  }
-  return (
-    <dl className="grid gap-1 text-sm">
-      {known.map(([label, value], index) => (
-        <div key={`${label}-${index}`} className="flex items-baseline justify-between gap-4">
-          <dt className="shrink-0 text-muted-foreground">{label}</dt>
-          <dd className="text-right break-words">{value}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
 
 function deviceRows(devices, kind, label, bootMac) {
   return devices
@@ -55,7 +38,7 @@ function HardwareDetails({ hardware }) {
   return (
     <>
       <FormSection title="Processor">
-        <Details
+        <DetailList
           rows={hardware.processors.flatMap((processor) => [
             ["Model", processor.model],
             ["Cores / threads", processor.cores && join(processor.cores, "/", processor.threads ?? "—")],
@@ -64,7 +47,7 @@ function HardwareDetails({ hardware }) {
         />
       </FormSection>
       <FormSection title="Memory">
-        <Details
+        <DetailList
           rows={[
             ["Total", totalMemory > 0 && formatMemory(totalMemory)],
             ["Slots used", hardware.memory_slots > 0 && `${hardware.memory.length} of ${hardware.memory_slots}`],
@@ -82,7 +65,7 @@ function HardwareDetails({ hardware }) {
         />
       </FormSection>
       <FormSection title="Motherboard">
-        <Details
+        <DetailList
           rows={[
             ["Board", join(hardware.board_manufacturer, hardware.board_product)],
             ["Board version", hardware.board_version],
@@ -96,13 +79,13 @@ function HardwareDetails({ hardware }) {
         />
       </FormSection>
       <FormSection title="Graphics">
-        <Details rows={devices("display", "GPU")} />
+        <DetailList rows={devices("display", "GPU")} />
       </FormSection>
       <FormSection title="Network">
-        <Details rows={devices("network", "NIC")} />
+        <DetailList rows={devices("network", "NIC")} />
       </FormSection>
       <FormSection title="Storage controllers">
-        <Details rows={devices("storage", "Controller")} />
+        <DetailList rows={devices("storage", "Controller")} />
       </FormSection>
     </>
   );

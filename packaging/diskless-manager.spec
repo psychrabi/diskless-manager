@@ -21,6 +21,7 @@ cp -r %{_sourcedir}/dist %{buildroot}/opt/diskless-manager/dist
 install -m 0644 %{_sourcedir}/diskless-manager.service %{buildroot}/lib/systemd/system/diskless-manager.service
 install -m 0644 %{_sourcedir}/diskless-proxy-dhcp.service %{buildroot}/lib/systemd/system/diskless-proxy-dhcp.service
 mkdir -p %{buildroot}/etc/logrotate.d
+install -D -m 0755 %{_sourcedir}/diskless-client %{buildroot}/srv/tftp/tools/diskless-client/diskless-client
 install -m 0644 %{_sourcedir}/diskless-manager.logrotate %{buildroot}/etc/logrotate.d/diskless-manager
 
 %files
@@ -29,6 +30,7 @@ install -m 0644 %{_sourcedir}/diskless-manager.logrotate %{buildroot}/etc/logrot
 /lib/systemd/system/diskless-manager.service
 /lib/systemd/system/diskless-proxy-dhcp.service
 /etc/logrotate.d/diskless-manager
+/srv/tftp/tools/diskless-client/diskless-client
 
 %post
 %systemd_post diskless-manager.service

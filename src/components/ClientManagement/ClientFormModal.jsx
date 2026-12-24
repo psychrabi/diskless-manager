@@ -23,6 +23,7 @@ import ClientGameDiskPicker from "./ClientGameDiskPicker";
 import BootLoaderSection from "./BootLoaderSection";
 import BootDiagnosticsSection from "./BootDiagnosticsSection";
 import HardwareSection from "./HardwareSection";
+import SystemSection from "./SystemSection";
 import { clientSchema } from "@/schema";
 import { useAuth } from "@/contexts/auth";
 import { useAppStore } from "@/store/useAppStore";
@@ -82,6 +83,7 @@ const FORM_TABS = [
   { value: "boot", label: "Boot", fields: ["master", "snapshot"] },
   { value: "storage", label: "Storage", fields: ["keep_writeback", "use_game_disk", "game_disks"] },
   { value: "advanced", label: "Advanced", fields: ["chap_enabled"] },
+  { value: "system", label: "System", fields: [], savedClientOnly: true },
   { value: "hardware", label: "Hardware", fields: [], savedClientOnly: true },
   { value: "diagnostics", label: "Diagnostics", fields: [], savedClientOnly: true },
 ];
@@ -599,7 +601,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
         if (!open && !deletingWriteback) onClose();
       }}
     >
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{client?.id ? "Edit Client" : "Add Client"}</DialogTitle>
         </DialogHeader>
@@ -943,6 +945,9 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
 
             {showMachineTabs && (
               <>
+                <FormTabPanel value="system">
+                  <SystemSection clientId={client.id} />
+                </FormTabPanel>
                 <FormTabPanel value="hardware">
                   <HardwareSection clientId={client.id} />
                 </FormTabPanel>

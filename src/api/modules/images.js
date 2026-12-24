@@ -39,7 +39,7 @@ export async function copyImage(id, name) {
   });
 }
 
-/** Publish a copy of a Windows image with UltraVNC and boot-time setup added. */
+/** Publish a copy of an image with Diskless Client added. */
 export async function addClientTools(id, request) {
   return apiRequest(`/api/images/${encodeURIComponent(id)}/client-tools`, {
     method: "POST",

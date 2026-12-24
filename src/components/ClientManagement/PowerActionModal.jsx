@@ -120,7 +120,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
             <Field>
               <FieldLabel htmlFor="power-ssh-user">SSH username</FieldLabel>
               <Input id="power-ssh-user" value={sshUsername} onChange={(event) => setSshUsername(event.target.value)} pattern="[A-Za-z0-9_.][A-Za-z0-9_.-]*" maxLength={64} />
-              <FieldDescription>Leave blank to use the saved image username, if configured.{useScheduled && " Scheduled Linux actions require SSH keys and passwordless sudo."}</FieldDescription>
+              <FieldDescription>Not needed while Diskless Client runs on the client. Leave blank to use the saved image username, if configured.{useScheduled && " Without Diskless Client, scheduled Linux actions require SSH keys and passwordless sudo."}</FieldDescription>
             </Field>
           )}
 
@@ -128,7 +128,7 @@ const PowerActionModal = ({ client, isOpen, onClose, onSuccess, type = "shutdown
             <Field>
               <FieldLabel htmlFor="power-ssh-password">SSH password</FieldLabel>
               <Input id="power-ssh-password" type="password" autoComplete="new-password" value={sshPassword} onChange={(event) => setSshPassword(event.target.value)} maxLength={1024} />
-              <FieldDescription>Leave blank to use the saved image password, if configured.</FieldDescription>
+              <FieldDescription>Not needed while Diskless Client runs on the client. Leave blank to use the saved image password, if configured.</FieldDescription>
             </Field>
           )}
 

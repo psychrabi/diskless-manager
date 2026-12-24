@@ -46,7 +46,7 @@ export default function RemotePreview({ client, target, paused, onOpen }) {
         {target && visible && !paused && <LiveScreen client={client} target={target} />}
         {!target && (
           <p className="absolute inset-0 flex items-center justify-center p-4 text-center text-xs text-white/80">
-            Online, but no console is registered. The image needs UltraVNC and client setup, or Windows is still starting.
+            Online, but no console is registered. The image needs Diskless Client, or the client is still starting.
           </p>
         )}
       </div>

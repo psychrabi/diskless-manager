@@ -7,6 +7,7 @@
 //! fails is left mounted and its path is reported for manual recovery rather
 //! than cleaned up recursively.
 
+use crate::core::image::BootProbe;
 use crate::infrastructure::image::ImageBackend;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -57,44 +58,61 @@ pub(crate) fn with_windows_volume(
     access: VolumeAccess,
     inspect: impl Fn(&Path) -> Result<bool>,
 ) -> Result<bool> {
-    let probe = backend
+    // Windows normally owns the largest NTFS volume; WinRE is tried as a
+    // fallback only when the first candidate is not a Windows installation.
+    with_volume(
+        &probe_volumes(backend, clone)?,
+        &["ntfs"],
+        |device, _, mountpoint| mount_volume(device, mountpoint, access),
+        |root| Ok(root.join("Windows/System32").is_dir() && inspect(root)?),
+    )
+}
+
+pub(crate) fn probe_volumes(backend: &dyn ImageBackend, clone: &str) -> Result<BootProbe> {
+    backend
         .probe_boot(clone)
-        .with_context(|| format!("failed to inspect partitions of '{clone}'"))?;
+        .with_context(|| format!("failed to inspect partitions of '{clone}'"))
+}
+
+/// Mount the probed volumes with one of `filesystems` privately, largest
+/// first, until `inspect` accepts one. Returns false when it declined them all.
+/// `mount_device` gets the device, its filesystem and the mount point.
+pub(crate) fn with_volume(
+    probe: &BootProbe,
+    filesystems: &[&str],
+    mount_device: impl Fn(&Path, &str, &Path) -> Result<()>,
+    inspect: impl Fn(&Path) -> Result<bool>,
+) -> Result<bool> {
     let mut partitions = probe
         .partitions
         .iter()
-        .filter(|partition| {
-            partition
-                .filesystem
-                .as_deref()
-                .is_some_and(|filesystem| filesystem.eq_ignore_ascii_case("ntfs"))
+        .filter_map(|partition| {
+            let found = partition.filesystem.as_deref()?;
+            let known = filesystems
+                .iter()
+                .find(|known| known.eq_ignore_ascii_case(found))?;
+            Some((*known, partition))
         })
         .collect::<Vec<_>>();
-    // Windows normally owns the largest NTFS volume; WinRE is tried as a
-    // fallback only when the first candidate is not a Windows installation.
-    partitions.sort_by_key(|partition| std::cmp::Reverse(partition.size));
+    partitions.sort_by_key(|(_, partition)| std::cmp::Reverse(partition.size));
 
     let mut mount_error: Option<anyhow::Error> = None;
-    for partition in partitions {
+    for (filesystem, partition) in partitions {
         let mount = tempfile::TempDir::new().context("failed to create inspection mount point")?;
         let device = if partition.name.starts_with('/') {
             PathBuf::from(&partition.name)
         } else {
             Path::new("/dev").join(&partition.name)
         };
-        if let Err(error) = mount_volume(&device, mount.path(), access) {
+        if let Err(error) = mount_device(&device, filesystem, mount.path()) {
             log::debug!(
-                "could not mount Windows inspection partition '{}': {error:#}",
+                "could not mount inspection partition '{}': {error:#}",
                 device.display()
             );
             mount_error.get_or_insert(error);
             continue;
         }
-        let inspection = if mount.path().join("Windows/System32").is_dir() {
-            inspect(mount.path())
-        } else {
-            Ok(false)
-        };
+        let inspection = inspect(mount.path());
         let unmount = unmount_volume(mount.path());
         let unmount = if let Err(error) = unmount {
             // Do not let TempDir recursively clean a still-mounted volume.
@@ -120,9 +138,7 @@ pub(crate) fn with_windows_volume(
         }
     }
     match mount_error {
-        Some(error) => {
-            Err(error.context("no NTFS volume of the selected Windows snapshot could be mounted"))
-        }
+        Some(error) => Err(error.context("a volume of the selected snapshot could not be mounted")),
         None => Ok(false),
     }
 }

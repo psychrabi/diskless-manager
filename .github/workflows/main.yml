@@ -114,6 +114,7 @@ jobs:
         run: |
           bun run build
           cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+          cargo build --release --locked --manifest-path tools/diskless-client/Cargo.toml
           sh packaging/package-linux.sh
 
       - name: Upload server archive

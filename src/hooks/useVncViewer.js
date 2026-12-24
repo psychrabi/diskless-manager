@@ -47,7 +47,7 @@ export function useVncViewer({ credentialsPath, socketPath, label, preview = fal
       }
       viewer.addEventListener("connect", () => report("connected", `Connected to ${label}`));
       viewer.addEventListener("disconnect", (event) =>
-        report("disconnected", event.detail.clean ? "Console disconnected" : `Could not connect to UltraVNC on ${label}`));
+        report("disconnected", event.detail.clean ? "Console disconnected" : `Could not connect to the screen of ${label}`));
     };
     function open() {
       void connect().catch((error) => report("disconnected", error?.message || `Could not open the ${label} console`));

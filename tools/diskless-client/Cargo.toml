@@ -1,0 +1,30 @@
+[package]
+name = "diskless-client"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Diskless Client: reports a diskless Linux computer to its server and carries out the server's requests"
+
+[dependencies]
+anyhow = "1.0.100"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "3", default-features = false, features = ["json"] }
+getrandom = { version = "0.2", features = ["std"] }
+# Classic VNC authentication, the only scheme the browser viewer and relay use.
+des = "0.8"
+# The screen server reads the display through the kernel's DRM interface, so it
+# works for X11, Wayland and the sign-in screen, and types through uinput.
+drm = "0.15"
+evdev = "0.13"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+# EGL and GLES come from the image's own graphics driver at run time.
+libloading = "0.9"
+rustix = { version = "1.1", features = ["fs", "mm", "process", "system"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

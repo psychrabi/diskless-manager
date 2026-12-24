@@ -214,6 +214,15 @@ server's PCI ID list (`hwdata` or `pci.ids` package); without it the tab shows
 device IDs. A failed report never stops the boot. Legacy BIOS clients do not
 report, because iPXE leaves the needed commands out of its BIOS builds.
 
+### Diskless Client
+
+Diskless Client is the program that runs on a client. Choose **Images > Add
+Diskless Client** to add it to an image. On Linux it reports system details,
+restarts or shuts down the client without SSH credentials, turns SSH on or off,
+and shows the screen on the **Remote** page. See the
+[Linux guide](tools/diskless-client/README.md) and the
+[Windows guide](tools/windows-servicer/README.md).
+
 The cache command publishes a kernel, initrd and SHA256SUMS together under
 `live-cache/<id>/` in the HTTP root. Use the ID shown in the distribution
 catalog in `src/schema/liveCatalog.json`. Set **Local cache URL** to the public base, for example

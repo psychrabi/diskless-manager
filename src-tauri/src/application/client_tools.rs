@@ -1,4 +1,4 @@
-//! Publish a Windows image with the client tools added.
+//! Publish an image with Diskless Client added.
 //!
 //! The source image is never edited: a chosen snapshot is cloned, the tools
 //! are written to the clone while it is offline, and the clone is snapshotted
@@ -7,7 +7,13 @@
 use crate::{
     application::installation_service::InstallationService,
     core::image::{Image, ImageKind, OsType, UpdateImageRequest},
-    infrastructure::pxe::windows_client_tools::{self, ClientToolsOptions, ClientToolsSource},
+    infrastructure::{
+        image::ImageBackend,
+        pxe::{
+            linux_client_tools,
+            windows_client_tools::{self, ClientToolsOptions, ClientToolsSource},
+        },
+    },
     state::AppState,
 };
 use anyhow::{ensure, Context, Result};
@@ -27,14 +33,36 @@ pub struct ClientToolsRequest {
     pub static_address: bool,
 }
 
+/// The files to add, found before the image is cloned.
+enum Tools {
+    Windows(ClientToolsSource, ClientToolsOptions),
+    Linux(PathBuf),
+}
+
+impl Tools {
+    fn install(&self, backend: &dyn ImageBackend, clone: &str, server_url: &str) -> Result<()> {
+        match self {
+            Self::Windows(files, options) => {
+                windows_client_tools::install(backend, clone, files, server_url, *options)
+            }
+            Self::Linux(program) => {
+                linux_client_tools::install(backend, clone, program, server_url)
+            }
+        }
+    }
+}
+
 pub async fn add(state: &AppState, image_id: &str, request: ClientToolsRequest) -> Result<Image> {
     let images = &state.application.images;
     let source = images.get(image_id).await?;
     ensure!(
-        source.os_type == OsType::Windows
-            && source.kind != ImageKind::Snapshot
-            && source.status == "ready",
-        "choose a ready Windows image and one of its snapshots"
+        source.kind != ImageKind::Snapshot && source.status == "ready",
+        "choose a ready image and one of its snapshots"
+    );
+    let linux = source.os_type == OsType::Linux;
+    ensure!(
+        !linux || !(request.set_computer_name || request.static_address),
+        "setting the computer name or a static address is available for Windows images only"
     );
     let settings = state.settings.read().await.clone();
     let gateway = request
@@ -48,9 +76,15 @@ pub async fn add(state: &AppState, image_id: &str, request: ClientToolsRequest) 
     };
     let server_url = InstallationService::installer_api_base(&settings);
     let root = PathBuf::from(&settings.http.root_dir);
-    let files = tokio::task::spawn_blocking(move || ClientToolsSource::locate(&root))
-        .await
-        .context("client tools lookup task failed")??;
+    let tools = tokio::task::spawn_blocking(move || {
+        if linux {
+            linux_client_tools::locate(&root).map(Tools::Linux)
+        } else {
+            ClientToolsSource::locate(&root).map(|files| Tools::Windows(files, options))
+        }
+    })
+    .await
+    .context("client tools lookup task failed")??;
 
     let clone = images
         .clone_image(&source.id, &request.source_snapshot, &request.new_name)
@@ -59,11 +93,9 @@ pub async fn add(state: &AppState, image_id: &str, request: ClientToolsRequest) 
         set_status(state, &clone.id, "preparing").await?;
         let backend = state.application.image_backend.clone();
         let name = clone.name.clone();
-        tokio::task::spawn_blocking(move || {
-            windows_client_tools::install(backend.as_ref(), &name, &files, &server_url, options)
-        })
-        .await
-        .context("client tools task failed")??;
+        tokio::task::spawn_blocking(move || tools.install(backend.as_ref(), &name, &server_url))
+            .await
+            .context("client tools task failed")??;
         images.create_snapshot(&clone.id, SNAPSHOT).await?;
         images.publish_serviced_clone(&clone.id).await
     }

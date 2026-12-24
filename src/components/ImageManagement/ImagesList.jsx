@@ -315,15 +315,13 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                               <Copy />
                               Copy image
                             </DropdownMenuItem>
-                            {windows && (
-                              <DropdownMenuItem
-                                onClick={() => openAction("clientTools", master)}
-                                disabled={master.status !== "ready" || !master.snapshots?.length}
-                              >
-                                <MonitorPlay />
-                                Add UltraVNC and client setup
-                              </DropdownMenuItem>
-                            )}
+                            <DropdownMenuItem
+                              onClick={() => openAction("clientTools", master)}
+                              disabled={master.status !== "ready" || !master.snapshots?.length}
+                            >
+                              <MonitorPlay />
+                              Add Diskless Client
+                            </DropdownMenuItem>
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               variant="destructive"

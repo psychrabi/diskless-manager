@@ -1,9 +1,10 @@
-# Remote consoles (UltraVNC)
+# Remote consoles
 
 Administrators can view and control a client's screen in the browser, both
 while WinPE installs or adapts Windows and after Windows has booted. Both
 consoles use UltraVNC on the client, and the browser reaches them only through
-the management server's WebSocket relay.
+the management server's WebSocket relay. Linux clients have a console through
+the same relay; see [Linux client console](#linux-client-console).
 
 ## UltraVNC release
 
@@ -29,7 +30,7 @@ change the URL, digest, version and file list together.
 
 The Diskless Manager reporter service sets up the console on every boot, before
 anyone signs in. Managed servicing installs the reporter into committed images;
-**Images > Add UltraVNC and client setup** adds it to any other Windows image
+**Images > Add Diskless Client** adds it to any other Windows image
 (see [client setup](#add-the-console-and-client-setup-to-an-image)). The service
 starts the console first, using the iSCSI target named by the firmware table,
 and only then collects its driver report:
@@ -53,9 +54,19 @@ because the management port may not be reachable from their network.
 A console failure is logged in the reporter log and never blocks the driver
 report. Images without the reporter have no client console.
 
+## Linux client console
+
+[Diskless Client](../../tools/diskless-client/README.md) serves the screen of a
+Linux client itself, because UltraVNC has no Linux version and VNC servers for
+X11 cannot see a Wayland desktop. At each start it makes up a password, registers
+it like the Windows reporter does, and accepts TCP 5900 only from the boot server
+address in the reply. An administrator can turn it off on the client's **System**
+tab, which also removes the registration. The decision is recorded in
+[ADR 0015](../adr/0015-linux-client-service.md).
+
 ## Add the console and client setup to an image
 
-An administrator chooses **Add UltraVNC and client setup** on a Windows image.
+An administrator chooses **Add Diskless Client** on a Windows image.
 The server clones the image's snapshot, writes to the clone's offline volume and
 publishes it as a new image; the source image is not changed. The new image
 contains the UltraVNC files, the reporter service, and `diskless-early-boot.exe`.

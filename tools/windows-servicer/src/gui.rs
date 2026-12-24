@@ -125,7 +125,7 @@ pub fn run() -> anyhow::Result<()> {
             WindowOptions {
                 window_bounds: Some(window_bounds(cx)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Diskless Manager Windows Client".into()),
+                    title: Some("Diskless Client".into()),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(640.), px(480.))),
@@ -1226,7 +1226,7 @@ impl WorkerApp {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Diskless Manager"),
+                    .child("Diskless Client"),
             )
             .child(pages)
             .child(action_button(
