@@ -1,18 +1,16 @@
 import { useState } from "react";
-import { ChevronDown, Monitor, Play, Power, RefreshCw, ScreenShare } from "lucide-react";
+import { ChevronDown, Monitor, Play, Power, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { updateClient } from "@/api/modules/clients";
 import { useToastStore } from "@/store/useToastStore";
 import PowerActionModal from "./PowerActionModal";
-import RemoteDesktopModal from "./RemoteDesktopModal";
 import ClientConsoleDialog from "./ClientConsoleDialog";
 import { useAuth } from "@/contexts/auth";
 import { isOnlineStatus } from "@/lib/clientStatus";
 
 const ControlActionButtons = ({ client, onActionComplete }) => {
   const [powerAction, setPowerAction] = useState(null);
-  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [consoleOpen, setConsoleOpen] = useState(false);
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
@@ -58,9 +56,8 @@ const ControlActionButtons = ({ client, onActionComplete }) => {
                 title={isAdmin ? undefined : "Administrator access required"}
                 onClick={() => setConsoleOpen(true)}
               >
-                <Monitor /> Console{!isAdmin && <span className="sr-only"> (administrator access required)</span>}
+                <Monitor /> Remote control{!isAdmin && <span className="sr-only"> (administrator access required)</span>}
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => setRemoteModalOpen(true)}><ScreenShare /> Remote control</DropdownMenuItem>
               <DropdownMenuItem onClick={() => setPowerAction("reboot")}><RefreshCw /> Reboot</DropdownMenuItem>
               <DropdownMenuItem onClick={() => setPowerAction("shutdown")}><Power /> Shut down</DropdownMenuItem>
             </>
@@ -83,13 +80,6 @@ const ControlActionButtons = ({ client, onActionComplete }) => {
         client={client}
         isOpen={consoleOpen}
         onClose={() => setConsoleOpen(false)}
-      />
-
-      <RemoteDesktopModal
-        client={client}
-        isOpen={remoteModalOpen}
-        onClose={() => setRemoteModalOpen(false)}
-        onSuccess={handleActionComplete}
       />
     </>
   );

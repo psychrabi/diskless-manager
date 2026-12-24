@@ -1,7 +1,8 @@
-//! UltraVNC consoles for booted Windows clients.
+//! Screen consoles for booted clients.
 //!
-//! Preboot endpoints serve the pinned UltraVNC files and accept a client's
-//! console registration. Registration carries no bearer token: like driver
+//! Preboot endpoints accept a client's console registration, and serve the
+//! pinned UltraVNC files to Windows images from before Diskless Client had its
+//! own screen server. Registration carries no bearer token: like driver
 //! reports, it is trusted only when the request comes from an address holding
 //! a live iSCSI session on the client's own target. Admin endpoints return the
 //! registered password and relay the browser to the client's VNC port.
@@ -156,7 +157,7 @@ pub(super) async fn booted_client(
 }
 
 /// `POST /api/pxe/remote-console/register`: a booted client records the
-/// password it wrote into its own UltraVNC configuration.
+/// password its screen server accepts.
 ///
 /// The response names the only address the console may accept connections
 /// from: the boot server address the admin relay binds.

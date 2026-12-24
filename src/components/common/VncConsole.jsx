@@ -12,7 +12,8 @@ export default function VncConsole({ credentialsPath, socketPath, label, onClose
         <p role="status" className="text-xs text-muted-foreground">{status}</p>
         <Button variant="outline" size="sm" onClick={onClose}>Close console</Button>
       </div>
-      <div ref={screen} className="h-[60vh] overflow-hidden rounded-md bg-black" />
+      {/* Always 16:9; the width limit keeps it inside short windows. */}
+      <div ref={screen} className="mx-auto aspect-video w-full max-w-[calc(70dvh*16/9)] overflow-hidden rounded-md bg-black" />
     </section>
   );
 }

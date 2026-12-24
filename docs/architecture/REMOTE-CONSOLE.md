@@ -1,10 +1,9 @@
 # Remote consoles
 
 Administrators can view and control a client's screen in the browser, both
-while WinPE installs or adapts Windows and after Windows has booted. Both
-consoles use UltraVNC on the client, and the browser reaches them only through
-the management server's WebSocket relay. Linux clients have a console through
-the same relay; see [Linux client console](#linux-client-console).
+while WinPE installs or adapts Windows and after Windows or Linux has booted.
+Booted clients share their screen through Diskless Client; WinPE uses UltraVNC.
+The browser reaches either only through the management server's WebSocket relay.
 
 ## UltraVNC release
 
@@ -13,8 +12,9 @@ At startup the server downloads UltraVNC 1.8.3.2 from
 if its SHA-256 matches the pinned value in
 `src-tauri/src/infrastructure/pxe/ultravnc.rs`, then extracts the amd64 server
 files into `<boot root>/tools/ultravnc/1.8.3.2/` with a `manifest.json`. If the
-download fails or the digest differs, the consoles stay unavailable, boots are
-unaffected, and the server log records the reason. To move to another release,
+download fails or the digest differs, WinPE has no console, boots are
+unaffected, and the server log records the reason. Windows images prepared
+before Diskless Client had its own screen server also download these files. To move to another release,
 change the URL, digest, version and file list together.
 
 ## WinPE console
@@ -28,25 +28,35 @@ change the URL, digest, version and file list together.
 
 ## Windows client console
 
-The Diskless Manager reporter service sets up the console on every boot, before
+The Diskless Manager reporter service starts the console on every boot, before
 anyone signs in. Managed servicing installs the reporter into committed images;
 **Images > Add Diskless Client** adds it to any other Windows image
-(see [client setup](#add-the-console-and-client-setup-to-an-image)). The service
-starts the console first, using the iSCSI target named by the firmware table,
-and only then collects its driver report:
+(see [client setup](#add-the-console-and-client-setup-to-an-image)). It finds
+the iSCSI target in the firmware table, then registers and starts the
+`DisklessClientScreen` service before it collects its driver report. Its start
+type is manual, so a boot that only verifies an installation has no console.
 
-1. Downloads any UltraVNC file that differs from the server manifest into
-   `%ProgramFiles%\Diskless Manager\UltraVNC`, verifying each SHA-256.
-2. Generates a fresh eight-character password and registers it with
-   `POST /api/pxe/remote-console/register`. The server accepts the
-   registration only from an address that holds a live iSCSI session on the
-   client's own target. It replies with the boot server address.
-3. Writes `%ProgramData%\UltraVNC\ultravnc.ini`, the file the UltraVNC service
-   reads, in a directory only SYSTEM and Administrators can open. It also adds
-   the firewall rule "Diskless Manager UltraVNC". Both admit only the boot
-   server address.
-4. Installs and starts the `uvnc_service` service. Its start type is manual, so
-   Windows never starts it with the previous boot's password.
+The service:
+
+1. Generates a fresh eight-character password and registers it with
+   `POST /api/pxe/remote-console/register`, retrying until the server answers.
+   The server accepts the registration only from an address that holds a live
+   iSCSI session on the client's own target. It replies with the boot server
+   address.
+2. Adds the firewall rule "Diskless Client Screen" for that address only.
+3. Starts `screen` in the session on the monitor, as SYSTEM, and passes the
+   password through a pipe. That process accepts TCP 5900 from the boot server
+   address. It follows Windows to the sign-in screen, the lock screen and
+   permission prompts. When the session changes, for example after signing out,
+   the service starts it again in the new session with the same password, and a
+   viewer has to connect again.
+
+It reads the main monitor with GDI. Programs that take over the display
+exclusively, and protected video, show as black.
+
+An image that still has the UltraVNC console of earlier versions loses it at the
+first boot. An UltraVNC installed separately is left alone, but both cannot use
+port 5900.
 
 Clients use the enrollment listener (port 4237 by default) for these requests,
 because the management port may not be reachable from their network.
@@ -57,8 +67,8 @@ report. Images without the reporter have no client console.
 ## Linux client console
 
 [Diskless Client](../../tools/diskless-client/README.md) serves the screen of a
-Linux client itself, because UltraVNC has no Linux version and VNC servers for
-X11 cannot see a Wayland desktop. At each start it makes up a password, registers
+Linux client itself too, because VNC servers for X11 cannot see a Wayland
+desktop. The VNC protocol code is shared with Windows. At each start it makes up a password, registers
 it like the Windows reporter does, and accepts TCP 5900 only from the boot server
 address in the reply. An administrator can turn it off on the client's **System**
 tab, which also removes the registration. The decision is recorded in
@@ -69,7 +79,7 @@ tab, which also removes the registration. The decision is recorded in
 An administrator chooses **Add Diskless Client** on a Windows image.
 The server clones the image's snapshot, writes to the clone's offline volume and
 publishes it as a new image; the source image is not changed. The new image
-contains the UltraVNC files, the reporter service, and `diskless-early-boot.exe`.
+contains Diskless Client with its reporter service, and `diskless-early-boot.exe`.
 
 `diskless-early-boot.exe` runs from `BootExecute`, before Windows starts its
 services or shows the sign-in screen. It reads the iSCSI Boot Firmware Table
@@ -103,8 +113,7 @@ if it is published next to the other tools. The shaders make it a Windows-only
 release build; see the servicer's README.
 
 Requirements: `diskless-windows-servicer.exe` and `diskless-early-boot.exe` in
-`<boot root>/tools/windows-servicer/`, the downloaded UltraVNC release,
-`ntfs-3g` and `hivexregedit` on the server, and a snapshot of a Windows that was
+`<boot root>/tools/windows-servicer/`, `ntfs-3g` and `hivexregedit` on the server, and a snapshot of a Windows that was
 shut down fully. The reporter log
 (`%ProgramData%\Diskless Manager\logs\client.log`) records what the boot-stage
 program did. The decision is recorded in

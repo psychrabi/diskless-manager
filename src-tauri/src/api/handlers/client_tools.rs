@@ -1,5 +1,5 @@
 //! `POST /api/images/{id}/client-tools`: publish a copy of a Windows image
-//! with UltraVNC and the boot-time client setup added.
+//! with Diskless Client and the boot-time client setup added.
 
 use axum::{
     extract::{Path, State},

@@ -52,7 +52,8 @@ impl GptIdentity {
             "unsupported GPT sector size"
         );
         ensure!(
-            self.size_bytes % self.sector_size == 0 && self.size_bytes / self.sector_size >= 68,
+            self.size_bytes.is_multiple_of(self.sector_size)
+                && self.size_bytes / self.sector_size >= 68,
             "invalid GPT disk size"
         );
         let last = self.size_bytes / self.sector_size - 1;
@@ -107,7 +108,7 @@ impl GptIdentity {
 
 pub fn capture(disk: &mut (impl Read + Seek), size: u64, sector: u64) -> Result<GptIdentity> {
     ensure!(
-        matches!(sector, 512 | 4096) && size % sector == 0 && size / sector >= 68,
+        matches!(sector, 512 | 4096) && size.is_multiple_of(sector) && size / sector >= 68,
         "invalid GPT disk geometry"
     );
     let saved = GptIdentity {

@@ -19,7 +19,6 @@ import ClientFormModal from "./ClientFormModal";
 import { getNextClientIdentity } from "./clientDefaults";
 import ClientTable from "./ClientTable";
 import ClientHero from "./ClientHero";
-import RemoteDesktopModal from "./RemoteDesktopModal";
 import PowerActionModal from "./PowerActionModal";
 import AuditLogViewer from "./AuditLogViewer";
 import ScheduledOperationsList from "./ScheduledOperationsList";
@@ -47,7 +46,6 @@ const ClientManagement = () => {
   );
 
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [isRemoteModalOpen, setIsRemoteModalOpen] = useState(false);
   const [powerAction, setPowerAction] = useState(null);
   const [isAuditLogViewerOpen, setIsAuditLogViewerOpen] = useState(false);
   const [isScheduledOperationsOpen, setIsScheduledOperationsOpen] = useState(false);
@@ -103,15 +101,11 @@ const ClientManagement = () => {
     setClient(client);
     setIsModalOpen(true);
   }, []);
-  const openRemote = useCallback((client) => {
-    setClient(client);
-    setIsRemoteModalOpen(true);
-  }, []);
   const openPower = useCallback((client, operation) => {
     setClient(client);
     setPowerAction(operation);
   }, []);
-  const contextActions = useClientActions({ refresh: refreshData, openEdit, openRemote, openPower });
+  const contextActions = useClientActions({ refresh: refreshData, openEdit, openPower });
 
   const handleClientFormModalOpen = useCallback(() => {
     const { name: newName, ip: newIp } = getNextClientIdentity(clients);
@@ -282,12 +276,6 @@ const ClientManagement = () => {
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         refresh={refreshData}
-      />
-      <RemoteDesktopModal
-        client={client}
-        isOpen={isRemoteModalOpen}
-        onClose={() => setIsRemoteModalOpen(false)}
-        onSuccess={refreshData}
       />
       <PowerActionModal
         client={client}

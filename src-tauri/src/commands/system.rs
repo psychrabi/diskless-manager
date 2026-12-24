@@ -155,8 +155,6 @@ pub async fn check_dependencies() -> Result<Vec<DependencyStatus>, String> {
             ("smbd", "samba"),
             ("wakeonlan", "wakeonlan"),
             ("zfs", "zfsutils-linux"),
-            ("wlfreerdp3", "freerdp3-wayland"),
-            ("xfreerdp3", "freerdp3-x11"),
             ("iftop", "iftop"),
         ],
         crate::platform::Distro::RedHat => vec![
@@ -169,8 +167,6 @@ pub async fn check_dependencies() -> Result<Vec<DependencyStatus>, String> {
             ("smbd", "samba"),
             ("wol", "wol"),
             ("zfs", "zfs"),
-            ("wlfreerdp", "freerdp"),
-            ("xfreerdp", "freerdp"),
             ("iftop", "iftop"),
         ],
         crate::platform::Distro::Arch => vec![
@@ -183,8 +179,6 @@ pub async fn check_dependencies() -> Result<Vec<DependencyStatus>, String> {
             ("smbd", "samba"),
             ("wakeonlan", "wakeonlan"),
             ("zfs", "zfs"),
-            ("wlfreerdp", "freerdp"),
-            ("xfreerdp", "freerdp"),
             ("iftop", "iftop"),
         ],
     };

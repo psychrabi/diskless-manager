@@ -8,7 +8,7 @@ export default function ClientConsoleDialog({ client, isOpen, onClose }) {
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent className="sm:max-w-5xl">
         <DialogHeader>
-          <DialogTitle>Console: {client?.name}</DialogTitle>
+          <DialogTitle>Remote control: {client?.name}</DialogTitle>
           <DialogDescription>
             Relayed through the boot server. The client registers a new console password each time it starts.
           </DialogDescription>

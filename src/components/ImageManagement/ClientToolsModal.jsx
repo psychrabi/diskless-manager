@@ -52,7 +52,7 @@ export default function ClientToolsModal({ image, onClose }) {
         <FieldDescription>
           Creates a new image from a snapshot of {image.name}, which is not changed.{" "}
           {windows
-            ? "UltraVNC starts with Windows, so you can open a client from the Remote page at its sign-in screen."
+            ? "Its screen sharing starts with Windows, so you can open a client from the Remote page at its sign-in screen."
             : "Clients then report their details, and you can open their screen, restart them and switch SSH on or off from here."}
         </FieldDescription>
         <Field>

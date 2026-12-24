@@ -55,6 +55,8 @@ impl Input {
             )?
             .build()
             .context(context)?;
+        // The desktop needs a moment to notice a new keyboard and mouse.
+        std::thread::sleep(std::time::Duration::from_millis(300));
         Ok(Self {
             keyboard,
             pointer,

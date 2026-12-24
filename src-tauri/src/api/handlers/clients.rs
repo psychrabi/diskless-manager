@@ -859,10 +859,6 @@ pub async fn update_client(
             "wake" => return wake_client(&existing_client).await,
             "reboot" => return reboot_client(&state, &existing_client).await,
             "shutdown" => return shutdown_client(&state, &existing_client).await,
-            "remote" => {
-                info!("Remote control for client: {}", existing_client.name);
-                return Ok(Json(existing_client));
-            }
             "super" => {
                 return toggle_super_mode(&state, &claims, &existing_client, &request).await;
             }

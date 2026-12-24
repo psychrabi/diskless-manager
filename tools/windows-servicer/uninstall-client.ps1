@@ -31,6 +31,14 @@ if ($service) {
     Write-Host "Marked the DisklessManagerReporter service for deletion."
 }
 
+$screenService = Get-Service -Name DisklessClientScreen -ErrorAction SilentlyContinue
+if ($screenService) {
+    try { Stop-Service -Name DisklessClientScreen -Force -ErrorAction SilentlyContinue } catch { }
+    & sc.exe delete DisklessClientScreen | Out-Null
+    & netsh.exe advfirewall firewall delete rule name="Diskless Client Screen" | Out-Null
+    Write-Host "Marked the DisklessClientScreen service for deletion."
+}
+
 $agentService = Get-Service -Name DisklessManagerAgent -ErrorAction SilentlyContinue
 if ($agentService) {
     try { Stop-Service -Name DisklessManagerAgent -Force -ErrorAction SilentlyContinue } catch { }

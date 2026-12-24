@@ -1,5 +1,4 @@
-//! Screen consoles registered by booted clients: UltraVNC on Windows and
-//! Diskless Client's own server on Linux.
+//! Screen consoles registered by booted clients.
 //!
 //! The client generates a fresh console password at each boot and
 //! registers it here; the server never sends a console password to a client.

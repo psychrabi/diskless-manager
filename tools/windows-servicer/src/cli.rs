@@ -327,6 +327,29 @@ pub fn run() -> i32 {
                 }
             }
         }
+        // Started by Windows; it then starts `screen` on the visible desktop.
+        #[cfg(windows)]
+        Some(command @ ("screen-service" | "screen")) => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let result = match (command, args.as_slice()) {
+                ("screen-service", [config, target]) => {
+                    crate::windows_screen_service::run(config.into(), target.clone())
+                }
+                ("screen", [allowed, port]) => allowed
+                    .parse()
+                    .context("invalid address")
+                    .and_then(|allowed| Ok((allowed, port.parse().context("invalid port")?)))
+                    .and_then(|(allowed, port)| crate::screen::run(allowed, port)),
+                _ => Err(anyhow::anyhow!("{command} takes two arguments")),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{command} failed: {error:#}");
+                    1
+                }
+            }
+        }
         Some("service") => {
             let args = std::env::args().skip(2).collect::<Vec<_>>();
             match run_service_command(&args) {

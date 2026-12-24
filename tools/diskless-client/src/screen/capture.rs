@@ -5,6 +5,7 @@
 //! console. Nothing on the desktop has to cooperate.
 
 use super::gl::Renderer;
+use super::rfb::Frame;
 use anyhow::{bail, ensure, Context, Result};
 use drm::buffer::{DrmFourcc, DrmModifier};
 use drm::control::{crtc, framebuffer, Device as ControlDevice, ResourceHandle};
@@ -15,25 +16,6 @@ use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-
-/// One picture, as rows of RGBA pixels without padding.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Frame {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>,
-}
-
-impl Frame {
-    pub fn blank(width: u32, height: u32) -> Self {
-        let pixels = [0, 0, 0, 255].repeat(width as usize * height as usize);
-        Self {
-            width,
-            height,
-            pixels,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
