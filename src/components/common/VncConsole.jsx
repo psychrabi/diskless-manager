@@ -6,7 +6,8 @@ export default function VncConsole({ credentialsPath, socketPath, label, onClose
   const { screen, status } = useVncViewer({ credentialsPath, socketPath, label });
 
   return (
-    <section aria-label={`${label} console`} className="space-y-2">
+    // min-w-0: the remote screen's own width must not stretch the dialog's grid.
+    <section aria-label={`${label} console`} className="min-w-0 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <p role="status" className="text-xs text-muted-foreground">{status}</p>
         <Button variant="outline" size="sm" onClick={onClose}>Close console</Button>
