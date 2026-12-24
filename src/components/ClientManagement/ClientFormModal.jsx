@@ -20,6 +20,7 @@ import { listGroups, setClientGroup } from "@/api/modules/groups";
 import { listGameDisks } from "@/api/modules/zfs";
 import { readConfig } from "@/api/modules/config";
 import ClientGameDiskPicker from "./ClientGameDiskPicker";
+import BootLoaderSection from "./BootLoaderSection";
 import BootDiagnosticsSection from "./BootDiagnosticsSection";
 import { clientSchema } from "@/schema";
 import { useAuth } from "@/contexts/auth";
@@ -774,7 +775,10 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
           )}
 
           {client?.id && user?.role === "admin" && (
-            <BootDiagnosticsSection clientId={client.id} />
+            <>
+              <BootLoaderSection clientId={client.id} />
+              <BootDiagnosticsSection clientId={client.id} />
+            </>
           )}
 
           <FormSection title="Storage">

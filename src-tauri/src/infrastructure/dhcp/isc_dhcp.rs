@@ -22,6 +22,8 @@ pub struct BootReservation {
     /// True when the client's assigned image is Windows, which is booted
     /// directly instead of behind the interactive iPXE menu.
     pub assigned_windows: bool,
+    /// First-stage loader chosen for this client; `None` uses the subnet's.
+    pub boot_file: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +241,7 @@ impl BootReservationPublisher for IscDhcpPublisher {
                 &reservation.target_iqn,
                 &reservation.server_ip,
             );
+            let entry = super::with_uefi_x64_boot_file(entry, reservation.boot_file);
             super::update_dhcp_config(&reservation.client_name, &entry, true)
                 .await
                 .map_err(anyhow::Error::msg)?;

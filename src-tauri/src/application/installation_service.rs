@@ -450,7 +450,12 @@ impl InstallationService {
                 ..Default::default()
             },
         )
-        .await
+        .await?;
+        // This image was made for this client. A group would otherwise put its
+        // own image back at the next boot.
+        crate::application::client_groups::keep_own_image(&self.state.db_pool, &session.client_id)
+            .await
+            .context("the image is assigned, but the client still follows its group's image")
     }
     /// The owned task retains mutation guards if an HTTP timeout drops the waiting request.
     pub async fn create(

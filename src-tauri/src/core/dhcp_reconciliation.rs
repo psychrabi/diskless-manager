@@ -1,6 +1,10 @@
 use crate::{
+    application::client_boot_loader,
     domain::ClientId,
-    infrastructure::dhcp::{create_dhcp_entry_for_server, dhcp_entry_matches, format_client_name},
+    infrastructure::dhcp::{
+        create_dhcp_entry_for_server, dhcp_entry_matches, format_client_name,
+        with_uefi_x64_boot_file,
+    },
     persistence::ClientRepository,
     state::AppState,
     DHCP_CLIENTS_PATH,
@@ -102,6 +106,7 @@ pub async fn inspect_dhcp(state: &AppState) -> anyhow::Result<DhcpReconciliation
         .unwrap_or_default();
 
     let server_ip = state.settings.read().await.dhcp.next_server_ip.clone();
+    let loaders = client_boot_loader::overrides(&state.db_pool).await?;
     let mut summary = DhcpReconciliationSummary::new();
 
     for client in clients {
@@ -136,6 +141,8 @@ pub async fn inspect_dhcp(state: &AppState) -> anyhow::Result<DhcpReconciliation
             target_iqn,
             &server_ip,
         );
+        let loader = loaders.get(client.id.as_str()).copied().unwrap_or_default();
+        let desired = with_uefi_x64_boot_file(desired, loader.boot_file());
         let outcome = classify_dhcp_entry(&content, &client.name, &desired);
 
         let message = match outcome {
@@ -191,6 +198,10 @@ pub async fn repair_client_dhcp(
         target_iqn,
         &server_ip,
     );
+    let loader = client_boot_loader::get(&state.db_pool, client_id)
+        .await?
+        .unwrap_or_default();
+    let desired = with_uefi_x64_boot_file(desired, loader.boot_file());
 
     crate::infrastructure::dhcp::update_dhcp_config(&client.name, &desired, false)
         .await

@@ -2,6 +2,7 @@ pub mod alarms;
 pub mod auth;
 pub mod backup;
 pub mod client_boot_diagnostics;
+pub mod client_boot_loader;
 pub mod client_chap;
 pub mod client_delete;
 pub mod client_enabled_update;

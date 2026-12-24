@@ -194,6 +194,19 @@ Select the resulting files in DHCP settings.
 | x86_64 | `x86_64-sb/snponly.efi` | `x86_64-sb/snponly-shimx64.efi` |
 | ARM64 | `arm64-sb/snponly.efi` | `arm64-sb/snponly-shimaa64.efi` |
 
+Some computers hang at the manufacturer logo when Windows starts, because their
+network firmware reports a packet as sent before the adapter has read it (seen
+with Realtek RTL8125). For these, build and install the patched loaders:
+
+```sh
+./scripts/build-patched-ipxe.sh --install /srv/tftp
+```
+
+Then edit the client and choose a patched **UEFI boot file**. Other clients keep
+the loader from the DHCP settings. The patched loaders are unsigned, so Secure
+Boot must be off on that computer. The setting needs the managed ISC DHCP
+server; proxy DHCP does not support it.
+
 The cache command publishes a kernel, initrd and SHA256SUMS together under
 `live-cache/<id>/` in the HTTP root. Use the ID shown in the distribution
 catalog in `src/schema/liveCatalog.json`. Set **Local cache URL** to the public base, for example

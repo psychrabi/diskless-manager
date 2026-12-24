@@ -20,6 +20,7 @@ use crate::api::handlers::{
     },
     backup::{create_backup, restore_backup},
     client_boot_diagnostics::get_boot_diagnostics,
+    client_boot_loader::{get_client_boot_loader, set_client_boot_loader},
     client_chap::rotate_client_chap,
     client_delete::delete_client,
     client_enabled_update::update_client,
@@ -414,6 +415,10 @@ fn client_routes() -> Router<AppState> {
             put(update_client_group).delete(delete_client_group),
         )
         .route("/api/clients/{id}/group", put(set_client_group))
+        .route(
+            "/api/clients/{id}/boot-loader",
+            get(get_client_boot_loader).put(set_client_boot_loader),
+        )
         .route(
             "/api/clients/{id}",
             get(get_client).put(update_client).delete(delete_client),

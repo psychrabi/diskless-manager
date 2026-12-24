@@ -1,0 +1,50 @@
+diff --git a/src/net/netdevice.c b/src/net/netdevice.c
+index af0debd..de03e68 100644
+--- a/src/net/netdevice.c
++++ b/src/net/netdevice.c
+@@ -425,6 +425,36 @@ void netdev_tx_defer ( struct net_device *netdev, struct io_buffer *iobuf ) {
+ 	netdev_tx_err ( netdev, NULL, -ENOBUFS );
+ }
+ 
++/** Number of transmitted I/O buffers held before being freed
++ *
++ * Some UEFI network drivers (observed with Realtek RTL8125) report
++ * transmit completion before the NIC has finished reading the buffer.
++ * Freeing it immediately writes the heap block size over the first
++ * eight bytes of a frame that is still being transmitted.
++ */
++#define NETDEV_TX_QUARANTINE 32
++
++/** Transmitted I/O buffers waiting to be freed */
++static struct io_buffer *netdev_tx_held[NETDEV_TX_QUARANTINE];
++
++/** Next quarantine slot */
++static unsigned int netdev_tx_held_next;
++
++/**
++ * Free a transmitted I/O buffer after further packets have been sent
++ *
++ * @v iobuf		I/O buffer, or NULL
++ */
++static void netdev_tx_quarantine ( struct io_buffer *iobuf ) {
++	struct io_buffer **slot;
++
++	if ( ! iobuf )
++		return;
++	slot = &netdev_tx_held[ netdev_tx_held_next++ % NETDEV_TX_QUARANTINE ];
++	free_iob ( *slot );
++	*slot = iobuf;
++}
++
+ /**
+  * Discard transmitted packet
+  *
+@@ -456,7 +486,7 @@ void netdev_tx_err ( struct net_device *netdev,
+ 		iob_unmap ( iobuf );
+ 
+ 	/* Discard packet */
+-	free_iob ( iobuf );
++	netdev_tx_quarantine ( iobuf );
+ }
+ 
+ /**

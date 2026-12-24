@@ -43,6 +43,7 @@ vi.mock("@/api/modules/clients", async (original) => ({
   rotateChapSecret: vi.fn(),
   deleteClientWriteback: vi.fn(),
   getClientBootDiagnostics: vi.fn(),
+  getClientBootLoader: vi.fn(async () => ({ boot_loader: "default" })),
   getClientPersonalization: vi.fn(),
   saveClientPersonalization: vi.fn(),
   clearClientPersonalization: vi.fn(),
