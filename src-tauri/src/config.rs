@@ -1,7 +1,10 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::RwLock;
 
+use crate::core::config::Settings;
 use crate::types::AppConfig;
+use anyhow::Context;
 use log::info;
 use serde_json::{json, Value};
 
@@ -96,6 +99,57 @@ pub async fn read_config_db(pool: &sqlx::SqlitePool) -> anyhow::Result<AppConfig
     Ok(config)
 }
 
+/// Load and check the settings this server runs with. A missing setting has its
+/// default. Damaged or unsafe settings are an error: running with other values
+/// than the saved ones could serve the wrong network or storage.
+pub async fn load_settings(pool: &sqlx::SqlitePool) -> anyhow::Result<(AppConfig, Settings)> {
+    let known = serde_json::to_value(Settings::default())?;
+    for (key, value) in
+        crate::persistence::repositories::configuration::configuration_rows(pool).await?
+    {
+        if known.get(&key).is_some() || key == "settings_legacy" {
+            serde_json::from_str::<Value>(&value)
+                .with_context(|| format!("the saved setting \"{key}\" is damaged"))?;
+        }
+    }
+    let mut config = read_config_db(pool).await?;
+    let settings: Settings = serde_json::from_value(config.settings.clone())
+        .context("the saved settings cannot be read")?;
+    settings
+        .validate()
+        .context("the saved settings are not valid")?;
+    if let (Some(all), Value::Object(typed)) = (
+        config.settings.as_object_mut(),
+        serde_json::to_value(&settings)?,
+    ) {
+        all.extend(typed);
+    }
+    Ok((config, settings))
+}
+
+/// Read the settings from a server's database file without changing it.
+pub async fn read_settings_file(path: &Path) -> anyhow::Result<Settings> {
+    anyhow::ensure!(
+        path.is_file(),
+        "{} is not an existing database file",
+        path.display()
+    );
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .read_only(true),
+        )
+        .await
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let settings = load_settings(&pool).await;
+    pool.close().await;
+    Ok(settings
+        .with_context(|| format!("cannot read the settings in {}", path.display()))?
+        .1)
+}
+
 /// Returns the configured ZFS pool name from config.settings.
 /// Prefers 'zpool_name' and falls back to legacy 'zfsPool'. Defaults to 'diskless'.
 pub fn get_zpool_name(runtime: &RuntimeConfig) -> String {
@@ -133,6 +187,47 @@ mod runtime_tests {
         assert_eq!(get_zpool_name(&second), "diskless");
         assert!(!format!("{first:?}").contains("test-pool"));
     }
+    #[tokio::test]
+    async fn settings_come_from_the_database_and_bad_ones_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diskless.db");
+        assert!(read_settings_file(&path).await.is_err());
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        // A new database has the defaults.
+        let defaults = read_settings_file(&path).await.unwrap();
+        assert_eq!(defaults.iscsi.portal_port, 3260);
+
+        let mut settings = json!({"server": {"ip_address": "192.0.2.50"}, "zpool_name": "tank"});
+        let config = |settings: &Value| AppConfig {
+            settings: settings.clone(),
+            ..AppConfig::default()
+        };
+        write_config(&pool, &config(&settings)).await.unwrap();
+        let (merged, loaded) = load_settings(&pool).await.unwrap();
+        assert_eq!(loaded.server.ip_address, "192.0.2.50");
+        assert_eq!(merged.settings["zpool_name"], "tank");
+        assert_eq!(merged.settings["iscsi"]["portal_port"], 3260);
+        let from_file = read_settings_file(&path).await.unwrap();
+        assert_eq!(from_file.server.ip_address, "192.0.2.50");
+
+        settings["http"] = json!({"root_dir": "/etc"});
+        write_config(&pool, &config(&settings)).await.unwrap();
+        let error = format!("{:#}", load_settings(&pool).await.unwrap_err());
+        assert!(error.contains("not valid"), "{error}");
+
+        sqlx::query("UPDATE app_config SET value = '{broken' WHERE key = 'http'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = format!("{:#}", load_settings(&pool).await.unwrap_err());
+        assert!(error.contains("\"http\" is damaged"), "{error}");
+        pool.close().await;
+    }
+
     #[tokio::test]
     async fn settings_saves_do_not_replay_stale_clients() {
         let pool = crate::test_support::migrated_memory_pool().await;

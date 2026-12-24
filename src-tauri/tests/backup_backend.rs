@@ -5,6 +5,10 @@ mod auth {
         b"test-signing-secret-at-least-32-bytes"
     }
 }
+mod config {
+    pub(crate) use app_lib::read_settings_file;
+}
+
 #[path = "../src/api/handlers/backup.rs"]
 mod backup;
 

@@ -172,12 +172,12 @@ uses the optional custom mirror field.
 
 #### Optional CLI provisioning
 
-Use the server account's current configuration file. These commands read the
-specified TOML directly. Confirm the roots match the running server and that
+These commands read the saved settings from the server's database, and do not
+change it. Run them as the server account. Confirm the roots match the running server and that
 the account can write them. Only use directories controlled by trusted admins.
 
 ```sh
-config="$HOME/.config/com.diskless.local/config.toml"
+config="$HOME/.config/com.diskless.local/diskless.db"
 diskless-manager pxe-loaders "$config"
 diskless-manager pxe-cache "$config" alpine-x86_64
 ```
@@ -252,7 +252,7 @@ restore the previous file and service state if activation fails. Select
 **Stop proxy DHCP** before switching back to ISC. The packaged proxy unit,
 dnsmasq and permission to manage systemd and write `/etc` are required.
 
-For CLI configuration, use the same configuration path as above.
+For CLI configuration, use the same database path as above.
 
 ```sh
 diskless-manager proxy-dhcp "$config" > proxy.conf &&
@@ -294,11 +294,12 @@ and SQLite database automatically. Configure the server through the wizard and
 | File/directory | Purpose |
 | --- | --- |
 | `diskless.db` | Users, clients, image metadata, settings, and other application records |
-| `config.toml` | Local server settings; saved database settings are merged at startup |
-| `config.json` | Compatibility configuration file, included in backups when present |
 | `jwt-secret` | Automatically generated signing secret when `JWT_SECRET` is unset |
 | `diskless-manager.log` | Backend log |
 | `backups/` | Safety backups created during restore |
+
+Earlier versions also kept `config.toml` and `config.json` here. They are no
+longer used and can be deleted.
 
 The default network settings target server `192.168.1.250/24`, gateway
 `192.168.1.254`, and DHCP range `192.168.1.100–192.168.1.200`. Review them for your

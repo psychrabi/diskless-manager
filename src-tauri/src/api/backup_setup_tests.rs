@@ -8,7 +8,7 @@ use tower::ServiceExt;
 async fn backup_routes_enforce_admin_access_upload_limit_and_stage_without_mutating_live_data() {
     let (mut state, _, admin, user) = super::security_tests::setup().await;
     let directory = tempfile::tempdir().unwrap();
-    state.config_path = directory.path().join("config.json");
+    state.data_dir = directory.path().to_owned();
     let pool = sqlx::SqlitePool::connect(&format!(
         "sqlite:{}?mode=rwc",
         directory.path().join("diskless.db").display()

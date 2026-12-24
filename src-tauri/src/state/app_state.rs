@@ -3,6 +3,7 @@ use crate::application::ApplicationServices;
 use crate::core::config::Settings;
 use crate::metrics::MetricsCollector;
 use crate::ssh_executor::SshExecutor;
+use anyhow::Context;
 use log::{info, warn};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,8 @@ pub struct AppState {
     pub client_mutations: ClientMutationLocks,
     pub settings: Arc<RwLock<Settings>>,
     pub db_pool: SqlitePool,
-    pub config_path: PathBuf,
+    /// Holds the database, signing secret and other application data.
+    pub data_dir: PathBuf,
     pub client_ips: Arc<RwLock<Vec<String>>>,
     /// Shared source of truth for REST and WebSocket traffic measurements.
     pub metrics_collector: Arc<MetricsCollector>,
@@ -36,7 +38,7 @@ impl AppState {
             client_mutations: ClientMutationLocks::default(),
             settings: Arc::new(RwLock::new(Settings::default())),
             db_pool: pool.clone(),
-            config_path: PathBuf::new(),
+            data_dir: PathBuf::new(),
             client_ips: Arc::new(RwLock::new(Vec::new())),
             metrics_collector: Arc::new(MetricsCollector::default()),
             ssh_executor: Arc::new(SshExecutor::new()),
@@ -118,10 +120,6 @@ impl AppState {
         crate::api::handlers::backup::apply_pending_restore(&config_dir).await?;
         crate::auth::initialize_jwt_secret(&config_dir)?;
 
-        let config_path = config_dir.join("config.json");
-
-        let mut settings = Settings::load(&config_path.with_extension("toml"))?;
-
         // Initialize database in the same directory
         let db_path = config_dir.join("diskless.db");
 
@@ -135,29 +133,9 @@ impl AppState {
         // Run migrations
         Self::init_database(&pool).await?;
         let runtime_config = crate::config::RuntimeConfig::default();
-        // Load the instance-owned configuration snapshot.
-        if let Ok(config) = crate::config::read_config_db(&pool).await {
-            crate::config::set_config(&runtime_config, &config);
-            // Sync settings from DB to the current settings struct if available
-            if let Ok(db_settings) = serde_json::from_value::<Settings>(config.settings) {
-                if db_settings.validate().is_ok() {
-                    info!("Merged settings from database");
-                    settings = db_settings;
-                } else {
-                    log::warn!("Ignored unsafe settings loaded from database");
-                }
-            }
-        }
-
-        let mut config = crate::config::get_config(&runtime_config);
-        let typed_settings = serde_json::to_value(&settings)?;
-        if let (Some(existing), Some(typed)) =
-            (config.settings.as_object_mut(), typed_settings.as_object())
-        {
-            existing.extend(typed.clone());
-        } else {
-            config.settings = typed_settings;
-        }
+        let (config, settings) = crate::config::load_settings(&pool)
+            .await
+            .with_context(|| format!("cannot start with the settings in {}", db_path.display()))?;
         crate::config::set_config(&runtime_config, &config);
 
         let application = Arc::new(ApplicationServices::with_iscsi_backend(
@@ -185,7 +163,7 @@ impl AppState {
             client_mutations: ClientMutationLocks::default(),
             settings: Arc::new(RwLock::new(settings)),
             db_pool: pool,
-            config_path,
+            data_dir: config_dir,
             client_ips: Arc::new(RwLock::new(client_ips)),
             metrics_collector: Arc::new(MetricsCollector::default()),
             ssh_executor: Arc::new(SshExecutor::new()),

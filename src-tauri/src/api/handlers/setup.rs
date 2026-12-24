@@ -186,7 +186,7 @@ pub async fn complete_setup(
     let _guard = state.client_mutations.lock().await;
     let status = read_setup_status(&state).await?;
     Ok(Json(persist_completion(
-        &state.config_path.with_file_name("setup-completed"),
+        &state.data_dir.join("setup-completed"),
         status,
     )?))
 }
@@ -265,7 +265,7 @@ async fn read_setup_status(state: &AppState) -> Result<SetupStatus, StatusCode> 
     checks.push(("boot", boot_ready(&settings)));
     let mut status = setup_status(
         &checks,
-        completion_marker(&state.config_path.with_file_name("setup-completed"))?,
+        completion_marker(&state.data_dir.join("setup-completed"))?,
     );
     status.missing_files = [
         &settings.dhcp.boot_file_legacy,

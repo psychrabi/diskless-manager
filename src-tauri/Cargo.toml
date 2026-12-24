@@ -30,7 +30,6 @@ jsonwebtoken = "9.3.0"
 bcrypt = "0.15.0"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 thiserror = "2.0.17"
-toml = "0.8"
 fs2 = "0.4"
 rustix = { version = "1.1", features = ["fs"] }
 tracing = { version = "0.1", features = ["log"] }

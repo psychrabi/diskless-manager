@@ -20,7 +20,10 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 pub const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 const PENDING: &str = "pending-restore.json";
 const ROLLBACK: &str = ".restore-rollback";
-const FILES: &[&str] = &["diskless.db", "config.toml", "config.json", "jwt-secret"];
+const FILES: &[&str] = &["diskless.db", "jwt-secret"];
+/// In backups from older versions. Their settings are also in the database, so
+/// these are accepted but not restored.
+const LEGACY_FILES: &[&str] = &["config.toml", "config.json"];
 const LIVE_FILES: &[&str] = &[
     "diskless.db",
     "diskless.db-wal",
@@ -45,18 +48,9 @@ pub async fn create_backup(
     if !claims.is_admin() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let dir = state
-        .config_path
-        .parent()
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let dir = dir.to_owned();
     let runtime = tokio::runtime::Handle::current();
     let bytes = tokio::task::spawn_blocking(move || {
-        runtime.block_on(create_bundle(
-            &state.db_pool,
-            &dir,
-            crate::auth::jwt_secret(),
-        ))
+        runtime.block_on(create_bundle(&state.db_pool, crate::auth::jwt_secret()))
     })
     .await
     .map_err(|error| {
@@ -91,12 +85,7 @@ pub async fn restore_backup(
             Json(serde_json::json!({"error":"Administrator required"})),
         ));
     }
-    let dir = state.config_path.parent().ok_or_else(|| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":"Configuration directory unavailable"})),
-        )
-    })?;
+    let dir = &state.data_dir;
     let configured = std::env::var("JWT_SECRET").ok();
     let staging_dir = dir.to_owned();
     let runtime = tokio::runtime::Handle::current();
@@ -153,11 +142,7 @@ fn read_bounded(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn create_bundle(
-    pool: &sqlx::SqlitePool,
-    dir: &Path,
-    secret: &[u8],
-) -> anyhow::Result<Vec<u8>> {
+async fn create_bundle(pool: &sqlx::SqlitePool, secret: &[u8]) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(secret.len() >= 32, "Invalid signing secret");
     let snapshot = tempfile::tempdir()?;
     let db_path = snapshot.path().join("diskless.db");
@@ -166,11 +151,6 @@ async fn create_bundle(
     let mut files = BTreeMap::new();
     files.insert("diskless.db".into(), BASE64.encode(read_bounded(&db_path)?));
     files.insert("jwt-secret".into(), BASE64.encode(secret));
-    for name in ["config.toml", "config.json"] {
-        if dir.join(name).exists() {
-            files.insert(name.into(), BASE64.encode(read_bounded(&dir.join(name))?));
-        }
-    }
     let bytes = serde_json::to_vec(&Bundle {
         format: "diskless-manager-backup".into(),
         version: 1,
@@ -185,7 +165,7 @@ async fn create_bundle(
 
 async fn stage_restore(dir: &Path, bytes: &[u8], configured: Option<&str>) -> anyhow::Result<()> {
     anyhow::ensure!(!dir.join(PENDING).exists(), "A restore is already pending");
-    let _checked = validate_bundle(bytes, configured).await?;
+    let _checked = validate_restore(bytes, configured).await?;
     // Reject an installation that cannot be safely backed up before promising a restart.
     save_safety_snapshot(dir, configured).await?;
     let mut staged = tempfile::NamedTempFile::new_in(dir)?;
@@ -194,6 +174,18 @@ async fn stage_restore(dir: &Path, bytes: &[u8], configured: Option<&str>) -> an
     staged.persist_noclobber(dir.join(PENDING))?;
     sync_dir(dir)?;
     Ok(())
+}
+
+/// Check a bundle that is going to replace this installation. The server does
+/// not start with bad settings, so they must not be restored. A safety copy
+/// skips this check: bad live settings are a reason to restore a backup.
+async fn validate_restore(
+    bytes: &[u8],
+    configured: Option<&str>,
+) -> anyhow::Result<tempfile::TempDir> {
+    let checked = validate_bundle(bytes, configured).await?;
+    crate::config::read_settings_file(&checked.path().join("diskless.db")).await?;
+    Ok(checked)
 }
 
 async fn validate_bundle(
@@ -216,7 +208,11 @@ async fn validate_bundle(
     let checked = tempfile::tempdir()?;
     let mut total = 0usize;
     for (name, encoded) in &bundle.files {
-        anyhow::ensure!(FILES.contains(&name.as_str()), "Unexpected backup file");
+        let legacy = LEGACY_FILES.contains(&name.as_str());
+        anyhow::ensure!(
+            legacy || FILES.contains(&name.as_str()),
+            "Unexpected backup file"
+        );
         let data = BASE64.decode(encoded)?;
         total += data.len();
         anyhow::ensure!(total <= MAX_BACKUP_BYTES, "Backup exceeds 64 MiB limit");
@@ -228,12 +224,9 @@ async fn validate_bundle(
                     "Backup signing secret differs from configured JWT_SECRET"
                 );
             }
-        } else if name == "config.toml" {
-            let settings: crate::core::config::Settings =
-                toml::from_str(std::str::from_utf8(&data)?)?;
-            settings.validate()?;
-        } else if name == "config.json" {
-            let _: serde_json::Value = serde_json::from_slice(&data)?;
+        }
+        if legacy {
+            continue;
         }
         write_private(&checked.path().join(name), &data)?;
     }
@@ -295,7 +288,7 @@ async fn save_safety_snapshot(dir: &Path, configured: Option<&str>) -> anyhow::R
         None => read_bounded(&dir.join("jwt-secret"))?,
     };
     let live = open_db(&dir.join("diskless.db"), false).await?;
-    let safety = create_bundle(&live, dir, &secret).await;
+    let safety = create_bundle(&live, &secret).await;
     live.close().await;
     let safety = safety?;
     validate_bundle(&safety, configured).await?;
@@ -321,7 +314,7 @@ async fn try_apply_pending_restore(dir: &Path) -> anyhow::Result<()> {
     }
     let configured = std::env::var("JWT_SECRET").ok();
     let checked =
-        validate_bundle(&read_bounded(&dir.join(PENDING))?, configured.as_deref()).await?;
+        validate_restore(&read_bounded(&dir.join(PENDING))?, configured.as_deref()).await?;
     let restored = open_db(&checked.path().join("diskless.db"), false).await?;
     // A new random generation prevents tokens from either installation surviving restore.
     let version = (u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into()?)
@@ -461,13 +454,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let bytes = create_bundle(
-            &pool,
-            source.path(),
-            b"test-signing-secret-at-least-32-bytes",
-        )
-        .await
-        .unwrap();
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
+            .await
+            .unwrap();
         let destination = tempfile::tempdir().unwrap();
         let live = fixture(destination.path()).await;
         stage_restore(destination.path(), &bytes, None)
@@ -520,7 +509,7 @@ mod tests {
     async fn rejects_unsafe_files_bad_database_no_admin_and_secret_override() {
         let dir = tempfile::tempdir().unwrap();
         let pool = fixture(dir.path()).await;
-        let bytes = create_bundle(&pool, dir.path(), b"test-signing-secret-at-least-32-bytes")
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
             .await
             .unwrap();
         let mut bundle: Bundle = serde_json::from_slice(&bytes).unwrap();
@@ -544,7 +533,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let bytes = create_bundle(&pool, dir.path(), b"test-signing-secret-at-least-32-bytes")
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
             .await
             .unwrap();
         assert!(validate_bundle(&bytes, None).await.is_err());
@@ -575,13 +564,15 @@ mod tests {
     async fn restore_removes_old_setup_completion_and_absent_configuration() {
         let source = tempfile::tempdir().unwrap();
         let pool = fixture(source.path()).await;
-        let bytes = create_bundle(
-            &pool,
-            source.path(),
-            b"test-signing-secret-at-least-32-bytes",
-        )
-        .await
-        .unwrap();
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
+            .await
+            .unwrap();
+        // Older versions also put these files in a backup.
+        let mut bundle: Bundle = serde_json::from_slice(&bytes).unwrap();
+        for name in LEGACY_FILES {
+            bundle.files.insert((*name).into(), BASE64.encode(b"old"));
+        }
+        let bytes = serde_json::to_vec(&bundle).unwrap();
         let destination = tempfile::tempdir().unwrap();
         let old = fixture(destination.path()).await;
         old.close().await;
@@ -592,7 +583,9 @@ mod tests {
             .unwrap();
         apply_pending_restore(destination.path()).await.unwrap();
         assert!(!destination.path().join("setup-completed").exists());
-        assert!(!destination.path().join("config.json").exists());
+        for name in LEGACY_FILES {
+            assert!(!destination.path().join(name).exists());
+        }
         pool.close().await;
     }
 
@@ -626,7 +619,7 @@ mod tests {
             .is_err());
         let dir = tempfile::tempdir().unwrap();
         let pool = fixture(dir.path()).await;
-        let bytes = create_bundle(&pool, dir.path(), b"test-signing-secret-at-least-32-bytes")
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
             .await
             .unwrap();
         let mut bundle: Bundle = serde_json::from_slice(&bytes).unwrap();
@@ -640,18 +633,24 @@ mod tests {
             .await
             .is_err());
         bundle.files.insert("jwt-secret".into(), secret);
-        bundle.files.insert(
-            "config.toml".into(),
-            BASE64.encode(b"[http]\nroot_dir='/etc'"),
-        );
-        assert!(validate_bundle(&serde_json::to_vec(&bundle).unwrap(), None)
+        sqlx::query(
+            "INSERT INTO app_config (key, value) VALUES ('http', '{\"root_dir\":\"/etc\"}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let unsafe_settings = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
             .await
-            .is_err());
+            .unwrap();
+        assert!(validate_restore(&unsafe_settings, None).await.is_err());
+        // They do not prevent replacing them with a good backup.
+        let good = serde_json::to_vec(&bundle).unwrap();
+        stage_restore(dir.path(), &good, None).await.unwrap();
         sqlx::query("UPDATE _sqlx_migrations SET checksum = x'00'")
             .execute(&pool)
             .await
             .unwrap();
-        let bytes = create_bundle(&pool, dir.path(), b"test-signing-secret-at-least-32-bytes")
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
             .await
             .unwrap();
         assert!(validate_bundle(&bytes, None).await.is_err());
@@ -662,7 +661,7 @@ mod tests {
     async fn concurrent_staging_has_one_winner_and_private_files() {
         let dir = tempfile::tempdir().unwrap();
         let pool = fixture(dir.path()).await;
-        let bytes = create_bundle(&pool, dir.path(), b"test-signing-secret-at-least-32-bytes")
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
             .await
             .unwrap();
         let (first, second) = tokio::join!(
@@ -690,13 +689,9 @@ mod tests {
     async fn failed_safety_backup_quarantines_pending_and_keeps_live_files() {
         let source = tempfile::tempdir().unwrap();
         let pool = fixture(source.path()).await;
-        let bytes = create_bundle(
-            &pool,
-            source.path(),
-            b"test-signing-secret-at-least-32-bytes",
-        )
-        .await
-        .unwrap();
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
+            .await
+            .unwrap();
         let destination = tempfile::tempdir().unwrap();
         let live = fixture(destination.path()).await;
         live.close().await;
@@ -730,20 +725,12 @@ mod tests {
     async fn staging_rejects_unbackuppable_live_state_before_publishing_pending() {
         let source = tempfile::tempdir().unwrap();
         let pool = fixture(source.path()).await;
-        let bytes = create_bundle(
-            &pool,
-            source.path(),
-            b"test-signing-secret-at-least-32-bytes",
-        )
-        .await
-        .unwrap();
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
+            .await
+            .unwrap();
         let destination = tempfile::tempdir().unwrap();
         let old = fixture(destination.path()).await;
-        std::fs::write(
-            destination.path().join("config.json"),
-            vec![b' '; MAX_BACKUP_BYTES],
-        )
-        .unwrap();
+        std::fs::write(destination.path().join("jwt-secret"), b"too short").unwrap();
         assert!(stage_restore(destination.path(), &bytes, None)
             .await
             .is_err());
@@ -762,7 +749,7 @@ mod tests {
             client_mutations: crate::state::ClientMutationLocks::default(),
             settings: Arc::new(RwLock::new(crate::core::config::Settings::default())),
             db_pool: pool.clone(),
-            config_path: dir.path().join("config.json"),
+            data_dir: dir.path().to_owned(),
             client_ips: Arc::new(RwLock::new(Vec::new())),
             metrics_collector: Arc::new(crate::metrics::MetricsCollector::default()),
             ssh_executor: Arc::new(crate::ssh_executor::SshExecutor::new()),
@@ -839,7 +826,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let bytes = create_bundle(&pool, dir.path(), b"test-signing-secret-at-least-32-bytes")
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
             .await
             .unwrap();
         assert!(validate_bundle(&bytes, None).await.is_err());

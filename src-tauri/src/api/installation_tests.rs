@@ -637,7 +637,7 @@ async fn fixture() -> Fixture {
 
     let state = AppState {
         settings: Arc::new(tokio::sync::RwLock::new(settings)),
-        config_path: root.path().join("config.json"),
+        data_dir: root.path().to_owned(),
         application,
         ..AppState::for_tests(pool)
     };

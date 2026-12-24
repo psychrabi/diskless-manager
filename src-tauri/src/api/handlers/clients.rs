@@ -1102,7 +1102,7 @@ mod error_contract_tests {
                 crate::core::config::Settings::default(),
             )),
             db_pool: pool.clone(),
-            config_path: std::path::PathBuf::new(),
+            data_dir: std::path::PathBuf::new(),
             client_ips: std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
             metrics_collector: std::sync::Arc::new(crate::metrics::MetricsCollector::default()),
             ssh_executor: std::sync::Arc::new(crate::ssh_executor::SshExecutor::new()),

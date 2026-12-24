@@ -267,8 +267,7 @@ pub async fn save_settings(
 /// Every settings handler in this module writes through here. The serialized
 /// settings are merged into the stored configuration so keys kept only there,
 /// such as `zpool_name`, survive. The database is written first; the runtime
-/// snapshot and in-memory settings change only after it succeeds. The TOML
-/// mirror next to the config file is best effort and a failure there is logged.
+/// snapshot and in-memory settings change only after it succeeds.
 async fn commit_settings(
     state: &AppState,
     settings: crate::core::config::Settings,
@@ -288,14 +287,6 @@ async fn commit_settings(
         .await
         .map_err(internal_status("Failed to persist settings"))?;
     crate::config::set_config(&state.config, &config);
-
-    let toml_path = state.config_path.with_extension("toml");
-    let mirrored = settings.clone();
-    match tokio::task::spawn_blocking(move || mirrored.save(&toml_path)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(%error, "Failed to mirror settings to config.toml"),
-        Err(error) => tracing::warn!(%error, "Settings mirror task failed"),
-    }
 
     *state.settings.write().await = settings;
     Ok(())
@@ -654,7 +645,7 @@ mod settings_persistence_tests {
     async fn state_with_pool_named(dir: &std::path::Path, pool_name: &str) -> AppState {
         let pool = crate::test_support::migrated_memory_pool().await;
         let state = AppState {
-            config_path: dir.join("config.json"),
+            data_dir: dir.to_owned(),
             ..AppState::for_tests(pool)
         };
         let config = crate::types::AppConfig {
@@ -687,7 +678,7 @@ mod settings_persistence_tests {
     }
 
     #[tokio::test]
-    async fn committed_settings_mirror_to_toml_and_never_touch_config_json() {
+    async fn committed_settings_are_stored_only_in_the_database() {
         let dir = tempfile::tempdir().unwrap();
         let state = state_with_pool_named(dir.path(), "tank").await;
         let mut settings = state.settings.read().await.clone();
@@ -695,10 +686,7 @@ mod settings_persistence_tests {
 
         commit_settings(&state, settings).await.unwrap();
 
-        assert!(!dir.path().join("config.json").exists());
-        let mirrored =
-            crate::core::config::Settings::load(&dir.path().join("config.toml")).unwrap();
-        assert_eq!(mirrored.server.ip_address, "192.0.2.50");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         assert_eq!(state.settings.read().await.server.ip_address, "192.0.2.50");
         let stored = crate::config::read_config_db(&state.db_pool).await.unwrap();
         assert_eq!(stored.settings["zpool_name"], "tank");

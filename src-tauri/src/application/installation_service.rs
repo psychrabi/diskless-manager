@@ -374,12 +374,11 @@ impl InstallationService {
     }
     /// Bundles live outside the Apache-served boot root so they stay token-scoped.
     fn driver_bundle_root(&self) -> std::path::PathBuf {
-        self.state
-            .config_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(|parent| parent.join("installer-bundles"))
-            .unwrap_or_else(|| std::env::temp_dir().join("diskless-manager-installer-bundles"))
+        if self.state.data_dir.as_os_str().is_empty() {
+            std::env::temp_dir().join("diskless-manager-installer-bundles")
+        } else {
+            self.state.data_dir.join("installer-bundles")
+        }
     }
     /// Booted clients reach the scoped installer API on the enrollment
     /// listener, not on the Apache vhost that serves kernel and initrd files.

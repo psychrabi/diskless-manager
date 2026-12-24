@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const INSTALLER_MEDIA_MULTIPART_OVERHEAD_BYTES: usize = 1024 * 1024;
 
@@ -776,29 +776,6 @@ impl Settings {
         }
         Ok(())
     }
-
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            let settings: Settings = toml::from_str(&content)?;
-            settings.validate()?;
-            Ok(settings)
-        } else {
-            let settings = Self::default();
-            settings.save(path)?;
-            Ok(settings)
-        }
-    }
-
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        self.validate()?;
-        let content = toml::to_string_pretty(self)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, content)?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -813,8 +790,8 @@ mod compatibility_tests {
             5
         );
         settings.client_lifecycle.non_persistent_reset_delay_minutes = 15;
-        let encoded = toml::to_string(&settings).unwrap();
-        let loaded: Settings = toml::from_str(&encoded).unwrap();
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(
             loaded.client_lifecycle.non_persistent_reset_delay_minutes,
             15

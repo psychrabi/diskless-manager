@@ -3,6 +3,7 @@ mod config;
 mod disks;
 mod error;
 mod license;
+pub use config::read_settings_file;
 pub mod metrics;
 pub mod types;
 

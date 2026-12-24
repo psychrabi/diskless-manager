@@ -87,12 +87,10 @@ async fn main() {
 }
 
 async fn pxe_admin() -> anyhow::Result<()> {
-    use app_lib::{core::config::Settings, infrastructure::pxe::assets};
+    use app_lib::infrastructure::pxe::assets;
     let args: Vec<_> = std::env::args().skip(1).collect();
-    anyhow::ensure!(args.len() == if args[0] == "pxe-cache" {3} else {2}, "usage: diskless-manager proxy-dhcp|pxe-loaders <config.toml> or pxe-cache <config.toml> <distribution-id>");
-    let path = std::path::Path::new(&args[1]);
-    anyhow::ensure!(path.is_file(), "expected an existing configuration file");
-    let settings = Settings::load(path)?;
+    anyhow::ensure!(args.len() == if args[0] == "pxe-cache" {3} else {2}, "usage: diskless-manager proxy-dhcp|pxe-loaders <diskless.db> or pxe-cache <diskless.db> <distribution-id>");
+    let settings = app_lib::read_settings_file(std::path::Path::new(&args[1])).await?;
     match args[0].as_str() {
         "proxy-dhcp" => print!("{}", app_lib::proxy_dhcp(&settings)?),
         "pxe-loaders" => assets::install_loaders(settings.tftp.root_dir.into()).await?,
