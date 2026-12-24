@@ -466,6 +466,16 @@ pub async fn set_client_group(
     Ok(())
 }
 
+/// Keeps a member on the image it has now instead of its group's. Every other
+/// group setting still applies. Does nothing for a client without a group.
+pub async fn keep_own_image(pool: &SqlitePool, client_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clients SET follow_group_image=0 WHERE id=? AND group_id IS NOT NULL")
+        .bind(client_id)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
 /// The settings a member takes from its group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberDefaults {
@@ -564,6 +574,33 @@ pub async fn default_group_id(pool: &SqlitePool) -> Result<Option<String>, sqlx:
 #[cfg(test)]
 mod default_group_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_image_prepared_for_a_member_is_not_replaced_by_the_group() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let id = default_group_id(&pool).await.unwrap().unwrap();
+        sqlx::raw_sql(
+            "UPDATE client_groups SET master='g', snapshot='g@v1' WHERE is_default=1;
+             INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at)
+             VALUES ('a', 'A', '02:00:00:00:00:01', '192.0.2.10', 'own', 1, '', ''),
+                    ('b', 'B', '02:00:00:00:00:02', '192.0.2.11', 'own', 1, '', '');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for client in ["a", "b"] {
+            set_client_group(&pool, client, Some(&id), true)
+                .await
+                .unwrap();
+        }
+        keep_own_image(&pool, "a").await.unwrap();
+
+        let own = member_defaults(&pool, "a").await.unwrap().unwrap();
+        assert_eq!(own.image, None);
+        assert_eq!(own.group_name, "Default");
+        let other = member_defaults(&pool, "b").await.unwrap().unwrap();
+        assert_eq!(other.image, Some(("g".into(), "g@v1".into())));
+    }
 
     #[tokio::test]
     async fn the_migrated_default_group_follows_the_default_image_and_is_kept() {

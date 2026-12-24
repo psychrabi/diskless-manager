@@ -416,6 +416,11 @@ pub async fn start_boot_test(
     )
     .await
     .map_err(operation_error)?;
+    let boot_loader =
+        crate::application::client_boot_loader::get(&state.db_pool, client.id.as_str())
+            .await
+            .map_err(|error| operation_error(error.into()))?
+            .unwrap_or_default();
     state
         .application
         .provisioning
@@ -425,6 +430,7 @@ pub async fn start_boot_test(
             &candidate_snapshot,
             storage_spec,
             &settings.dhcp.next_server_ip,
+            boot_loader.boot_file(),
         )
         .await
         .map_err(operation_error)?;

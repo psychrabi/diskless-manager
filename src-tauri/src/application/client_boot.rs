@@ -216,6 +216,7 @@ pub async fn render_client_menu(
         chap,
         super_boot,
         assigned_windows,
+        boot_file: None,
     };
     Ok(crate::infrastructure::dhcp::render_client_ipxe(
         &reservation,

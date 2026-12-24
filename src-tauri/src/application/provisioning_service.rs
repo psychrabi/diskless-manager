@@ -15,6 +15,7 @@ fn boot_reservation(
     client: &Client,
     server_ip: &str,
     storage_spec: &ClientStorageSpec,
+    boot_file: Option<&'static str>,
 ) -> BootReservation {
     BootReservation {
         client_name: client.name.clone(),
@@ -29,6 +30,7 @@ fn boot_reservation(
         chap: storage_spec.chap.clone(),
         super_boot: None,
         assigned_windows: false,
+        boot_file,
     }
 }
 
@@ -123,6 +125,7 @@ impl ProvisioningService {
         candidate_snapshot: &str,
         storage_spec: ClientStorageSpec,
         server_ip: &str,
+        boot_file: Option<&'static str>,
     ) -> Result<Client> {
         let service = self.clone();
         let client_id = client_id.to_owned();
@@ -137,6 +140,7 @@ impl ProvisioningService {
                 &candidate_snapshot,
                 storage_spec,
                 &server_ip,
+                boot_file,
             ))
         })
         .await
@@ -150,6 +154,7 @@ impl ProvisioningService {
         candidate_snapshot: &str,
         storage_spec: ClientStorageSpec,
         server_ip: &str,
+        boot_file: Option<&'static str>,
     ) -> Result<Client> {
         let id = ClientId::from_string(client_id.to_owned())?;
         let mut client = self
@@ -169,7 +174,7 @@ impl ProvisioningService {
             && client.target_iqn.is_some()
             && client.writeback.is_some();
         if assigned {
-            let reservation = boot_reservation(&client, server_ip, &storage_spec);
+            let reservation = boot_reservation(&client, server_ip, &storage_spec, boot_file);
             self.boot.publish(&reservation).await?;
             return Ok(client);
         }
@@ -195,7 +200,7 @@ impl ProvisioningService {
         }
         client.mark_ready();
 
-        let reservation = boot_reservation(&client, server_ip, &storage_spec);
+        let reservation = boot_reservation(&client, server_ip, &storage_spec, boot_file);
         if let Err(error) = self.boot.publish(&reservation).await {
             let rollback = self.storage.destroy_client_storage(&storage);
             return match rollback {
@@ -285,6 +290,7 @@ impl ProvisioningService {
             chap: storage_spec.chap.clone(),
             assigned_windows: false,
             super_boot: None,
+            boot_file: None,
         };
         if let Err(error) = self.boot.publish(&reservation).await {
             let rollback = self.storage.destroy_client_storage(&storage);

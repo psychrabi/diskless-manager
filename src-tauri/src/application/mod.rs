@@ -2,6 +2,7 @@ pub mod alarm_service;
 pub mod boot_handoff_service;
 pub mod boot_history_service;
 pub mod client_boot;
+pub mod client_boot_loader;
 pub mod client_groups;
 pub mod client_lifecycle;
 pub mod client_personalization;

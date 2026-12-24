@@ -79,6 +79,19 @@ export async function clearClientPersonalization(id) {
   });
 }
 
+/** The iPXE build this client's UEFI firmware loads first. */
+export function getClientBootLoader(id) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/boot-loader`);
+}
+
+/** Resolves to `{ boot_loader, note }`; `note` is set when DHCP could not be refreshed. */
+export function setClientBootLoader(id, bootLoader) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/boot-loader`, {
+    method: "PUT",
+    body: JSON.stringify({ boot_loader: bootLoader }),
+  });
+}
+
 /**
  * Read-only boot/iBFT inputs the server will use on this client's next PXE boot.
  */

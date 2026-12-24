@@ -12,7 +12,9 @@ static HOST_BLOCK_REMOVAL: Lazy<Regex> = Lazy::new(|| {
         .expect("host block removal pattern is valid")
 });
 static HOST_BLOCK_MATCH: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?s)host\s+(\S+)\s*\{.*?\}").expect("host block match pattern is valid")
+    // One level of nested braces: a client's boot file rule is a block.
+    Regex::new(r"host\s+(\S+)\s*\{(?:[^{}]|\{[^{}]*\})*\}")
+        .expect("host block match pattern is valid")
 });
 
 pub async fn update_dhcp_config(
@@ -222,6 +224,22 @@ option host-name "{formatted_name}";
     entry
 }
 
+/// Give one host entry its own first-stage loader for x86-64 UEFI firmware.
+///
+/// The host scope overrides the subnet's `filename`, so the rule leaves iPXE
+/// itself alone: once loaded, iPXE must still receive the subnet's boot script. The
+/// rule stays on one line because host blocks end at the first line that
+/// starts with a closing brace.
+pub fn with_uefi_x64_boot_file(entry: String, boot_file: Option<&str>) -> String {
+    let (Some(boot_file), Some(body)) = (boot_file, entry.strip_suffix('}')) else {
+        return entry;
+    };
+    format!(
+        r#"{body}if exists user-class and option user-class = "iPXE" {{ }} elsif option client-architecture = 00:07 or option client-architecture = 00:09 {{ filename "{boot_file}"; }}
+}}"#
+    )
+}
+
 /// Check whether a client's DHCP host block exactly matches the desired entry.
 pub fn dhcp_entry_matches(content: &str, client_name: &str, desired_entry: &str) -> bool {
     let formatted_name = format_client_name(client_name);
@@ -281,6 +299,24 @@ mod tests {
         assert!(entry.contains("fixed-address 192.168.1.150;"));
         assert!(entry.contains("option host-name \"CLIENT_AABBCCDDEEFF\";"));
         assert!(!entry.contains("option root-path"));
+    }
+
+    #[test]
+    fn a_client_boot_file_survives_matching_and_replacement() {
+        let plain = create_pending_dhcp_entry("pc-a", "aa:bb:cc:dd:ee:ff", "192.168.1.150");
+        assert_eq!(with_uefi_x64_boot_file(plain.clone(), None), plain);
+        let custom = with_uefi_x64_boot_file(plain.clone(), Some("dir/loader.efi"));
+        assert!(custom.contains(r#"{ filename "dir/loader.efi"; }"#));
+
+        let other = create_pending_dhcp_entry("pc-b", "aa:bb:cc:dd:ee:00", "192.168.1.151");
+        let content = reconcile_client_entry(&format!("{other}\n"), "pc-a", Some(&custom));
+        assert!(dhcp_entry_matches(&content, "pc-a", &custom));
+        assert!(!dhcp_entry_matches(&content, "pc-a", &plain));
+        assert!(dhcp_entry_matches(&content, "pc-b", &other));
+
+        // Going back to the default leaves nothing of the rule behind.
+        let restored = reconcile_client_entry(&content, "pc-a", Some(&plain));
+        assert_eq!(restored, format!("{other}\n\n{plain}\n"));
     }
 
     #[test]

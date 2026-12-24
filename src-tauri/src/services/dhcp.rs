@@ -1,6 +1,7 @@
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
+use crate::application::client_boot_loader::{self, BootLoader};
 use crate::application::ClientService;
 use crate::core::client::ClientManager;
 use crate::core::config::{DhcpConfig, Settings};
@@ -19,6 +20,7 @@ struct DhcpClientView {
     ip: String,
     target_iqn: Option<String>,
     enabled: bool,
+    boot_loader: BootLoader,
 }
 
 pub struct DhcpService {
@@ -35,11 +37,13 @@ impl DhcpService {
     }
 
     async fn load_clients_for_dhcp(&self) -> anyhow::Result<Vec<DhcpClientView>> {
+        let loaders = client_boot_loader::overrides(&self.db_pool).await?;
         let service = ClientService::new(ClientRepository::new(self.db_pool.clone()));
         match service.list().await {
             Ok(clients) => Ok(clients
                 .into_iter()
                 .map(|client| DhcpClientView {
+                    boot_loader: loaders.get(client.id.as_str()).copied().unwrap_or_default(),
                     name: client.name,
                     mac: client.mac.to_string(),
                     ip: client.ip.to_string(),
@@ -60,6 +64,7 @@ impl DhcpService {
                 Ok(clients
                     .into_iter()
                     .map(|client| DhcpClientView {
+                        boot_loader: loaders.get(&client.id).copied().unwrap_or_default(),
                         name: client.name,
                         mac: client.mac,
                         ip: client.ip,
@@ -288,7 +293,7 @@ impl DhcpService {
             .into_iter()
             .filter(|client| client.enabled && !client.ip.is_empty() && client.ip != "N/A")
             .map(|client| {
-                match client
+                let entry = match client
                     .target_iqn
                     .as_deref()
                     .filter(|iqn| !iqn.trim().is_empty())
@@ -310,7 +315,11 @@ impl DhcpService {
                         &client.mac,
                         &client.ip,
                     ),
-                }
+                };
+                crate::infrastructure::dhcp::with_uefi_x64_boot_file(
+                    entry,
+                    client.boot_loader.boot_file(),
+                )
             })
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -895,7 +904,15 @@ mod tests {
         let clients_path = root.join("clients.conf");
         let config_path = root.join("dhcpd.conf");
         for reserved in [vec![100, 150, 200], (100..=200).collect::<Vec<_>>()] {
-            let clients = reserved.into_iter().map(|ip| format!("host PC{ip} {{ hardware ethernet 02:00:00:00:00:{ip:02x}; fixed-address 192.168.1.{ip}; }}\n")).collect::<String>();
+            let mut clients = reserved.into_iter().map(|ip| format!("host PC{ip} {{ hardware ethernet 02:00:00:00:00:{ip:02x}; fixed-address 192.168.1.{ip}; }}\n")).collect::<String>();
+            clients.push_str(&crate::infrastructure::dhcp::with_uefi_x64_boot_file(
+                crate::infrastructure::dhcp::create_pending_dhcp_entry(
+                    "custom",
+                    "02:00:00:00:01:00",
+                    "192.168.1.90",
+                ),
+                BootLoader::PatchedSnponly.boot_file(),
+            ));
             let config = crate::infrastructure::dhcp::reconcile_dynamic_pool(
                 &render_dhcp_config(&DhcpConfig::default()),
                 &clients,
