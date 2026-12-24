@@ -22,6 +22,7 @@ import { readConfig } from "@/api/modules/config";
 import ClientGameDiskPicker from "./ClientGameDiskPicker";
 import BootLoaderSection from "./BootLoaderSection";
 import BootDiagnosticsSection from "./BootDiagnosticsSection";
+import HardwareSection from "./HardwareSection";
 import { clientSchema } from "@/schema";
 import { useAuth } from "@/contexts/auth";
 import { useAppStore } from "@/store/useAppStore";
@@ -50,6 +51,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner } from "@/components/ui/spinner";
 import { Progress } from "@/components/ui/progress";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useConfirm } from "@/contexts/confirmDialog";
 import { ChapSection } from "./ClientForm/ChapSection";
 import { DangerZone } from "./ClientForm/DangerZone";
@@ -74,6 +76,27 @@ const formDefaults = {
   use_game_disk: false,
   game_disks: [],
 };
+
+const FORM_TABS = [
+  { value: "general", label: "General", fields: ["name", "mac", "ip", "enabled"] },
+  { value: "boot", label: "Boot", fields: ["master", "snapshot"] },
+  { value: "storage", label: "Storage", fields: ["keep_writeback", "use_game_disk", "game_disks"] },
+  { value: "advanced", label: "Advanced", fields: ["chap_enabled"] },
+  { value: "hardware", label: "Hardware", fields: [], savedClientOnly: true },
+  { value: "diagnostics", label: "Diagnostics", fields: [], savedClientOnly: true },
+];
+
+// Every panel stays mounted so switching tabs keeps unsaved choices and loaded
+// status. The height is fixed so the tabs and Save do not move between tabs.
+const FormTabPanel = ({ value, children }) => (
+  <TabsContent
+    value={value}
+    keepMounted
+    className="-mx-1 h-[min(32rem,55dvh)] space-y-4 overflow-y-auto px-1 [&>[data-slot=form-section]:first-child]:border-t-0 [&>[data-slot=form-section]:first-child]:pt-0"
+  >
+    {children}
+  </TabsContent>
+);
 
 const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) => {
   const { success, error, info } = useToastStore();
@@ -380,6 +403,8 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
     }
   };
 
+  const formValues = useWatch({ control });
+
   const selectedMaster = useWatch({
     control,
     name: "master",
@@ -551,6 +576,22 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
   const canDeleteWriteback =
     user?.role === "admin" && client?.id && client?.snapshot && client?.writeback;
 
+  const showWindowsIdentity =
+    Boolean(client?.id) && selectedMasterOs === "windows" && Boolean(personalizationDraft);
+  // Read-only pages about the machine itself, which the server gives only to
+  // administrators.
+  const showMachineTabs = Boolean(client?.id) && user?.role === "admin";
+  const showNvme = Boolean(client?.id) && nvmeFeatureEnabled;
+
+  // Save stays disabled until every tab is valid, so mark the tabs that still
+  // need input, including required fields nobody has touched yet.
+  const incompleteTabs = new Set(
+    (clientSchema.safeParse(formValues).error?.issues ?? []).map(
+      (issue) => FORM_TABS.find((tab) => tab.fields.includes(issue.path[0]))?.value,
+    ),
+  );
+  if (showWindowsIdentity && personalizationNameError) incompleteTabs.add("advanced");
+
   return (
     <Dialog
       open={isOpen}
@@ -572,308 +613,345 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
               </AlertDescription>
             </Alert>
           )}
-          <FormSection title="Identity" className="border-t-0 pt-0">
-            {groups.length > 0 && (
-              <Field>
-                <FieldLabel htmlFor="client-group">Group</FieldLabel>
-                <FieldContent>
-                  <NativeSelect
-                    id="client-group"
-                    value={groupId}
-                    onChange={(e) => handleGroupChange(e.target.value)}
-                  >
-                    <NativeSelectOption value="">No group</NativeSelectOption>
-                    {groups.map((group) => (
-                      <NativeSelectOption key={group.id} value={group.id}>
-                        {group.name}
-                      </NativeSelectOption>
-                    ))}
-                  </NativeSelect>
-                  <FieldDescription className="text-xs">
-                    A member takes its image, writeback policy, game disks and an address in
-                    the group's range from the group. A running client takes them at its next boot.
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-            )}
-            <Field>
-              <FieldLabel htmlFor="name">Client Name</FieldLabel>
-              <FieldContent>
-                <Input
-                  id="name"
-                  type="text"
-                  placeholder="enter client name"
-                  aria-invalid={!!errors.name}
-                  {...register("name")}
+          <Tabs defaultValue="general">
+            <TabsList aria-label="Client settings">
+              {FORM_TABS.filter((tab) => showMachineTabs || !tab.savedClientOnly).map(({ value, label }) => (
+                <TabsTrigger key={value} value={value}>
+                  {label}
+                  {incompleteTabs.has(value) && (
+                    <>
+                      <span aria-hidden="true" className="size-1.5 rounded-full bg-destructive" />
+                      <span className="sr-only">(needs attention)</span>
+                    </>
+                  )}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            <FormTabPanel value="general">
+              <FormSection title="Identity">
+                {groups.length > 0 && (
+                  <Field>
+                    <FieldLabel htmlFor="client-group">Group</FieldLabel>
+                    <FieldContent>
+                      <NativeSelect
+                        id="client-group"
+                        value={groupId}
+                        onChange={(e) => handleGroupChange(e.target.value)}
+                      >
+                        <NativeSelectOption value="">No group</NativeSelectOption>
+                        {groups.map((group) => (
+                          <NativeSelectOption key={group.id} value={group.id}>
+                            {group.name}
+                          </NativeSelectOption>
+                        ))}
+                      </NativeSelect>
+                      <FieldDescription className="text-xs">
+                        A member takes its image, writeback policy, game disks and an address in
+                        the group's range from the group. A running client takes them at its next boot.
+                      </FieldDescription>
+                    </FieldContent>
+                  </Field>
+                )}
+                <Field>
+                  <FieldLabel htmlFor="name">Client Name</FieldLabel>
+                  <FieldContent>
+                    <Input
+                      id="name"
+                      type="text"
+                      placeholder="enter client name"
+                      aria-invalid={!!errors.name}
+                      {...register("name")}
+                    />
+                    <FieldError>{errors.name?.message}</FieldError>
+                  </FieldContent>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="mac">MAC Address</FieldLabel>
+                  <FieldContent>
+                    <Input
+                      id="mac"
+                      type="text"
+                      placeholder="XX:XX:XX:XX:XX:XX"
+                      aria-invalid={!!errors.mac}
+                      {...register("mac")}
+                    />
+                    <FieldError>{errors.mac?.message}</FieldError>
+                  </FieldContent>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="ip">IP Address</FieldLabel>
+                  <FieldContent>
+                    <Input
+                      id="ip"
+                      type="text"
+                      placeholder="X.X.X.X"
+                      aria-invalid={!!errors.ip}
+                      {...register("ip")}
+                    />
+                    <FieldError>{errors.ip?.message}</FieldError>
+                  </FieldContent>
+                </Field>
+
+                <Field orientation="horizontal">
+                  <Checkbox
+                    id="client-enabled"
+                    checked={clientEnabled ?? true}
+                    onCheckedChange={(checked) =>
+                      setValue("enabled", Boolean(checked), {
+                        shouldValidate: true,
+                        shouldDirty: true,
+                      })
+                    }
+                  />
+                  <FieldContent>
+                    <FieldLabel htmlFor="client-enabled" className="cursor-pointer">
+                      Enabled
+                    </FieldLabel>
+                    <FieldDescription>
+                      If unchecked, this machine is denied at boot even when it is fully provisioned
+                    </FieldDescription>
+                  </FieldContent>
+                </Field>
+              </FormSection>
+            </FormTabPanel>
+
+            <FormTabPanel value="boot">
+              <FormSection title="Boot image">
+                <Field>
+                  <FieldLabel htmlFor="master">Select Image</FieldLabel>
+                  <FieldContent>
+                    <NativeSelect
+                      id="master"
+                      disabled={imageFromGroup}
+                      aria-invalid={!!errors.master}
+                      {...masterRegRest}
+                      onChange={(e) => {
+                        masterRegOnChange(e);
+                        setValue("snapshot", "", {
+                          shouldValidate: true,
+                          shouldDirty: true,
+                        });
+                      }}
+                    >
+                      <NativeSelectOption value="">Select image ...</NativeSelectOption>
+                      {masters?.map((master) => (
+                        <NativeSelectOption key={master.name} value={master.name}>
+                          {master.name}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                    <FieldError>{errors.master?.message}</FieldError>
+                    {selectedMasterOs === "windows" && !client?.id && (
+                      <p className="text-xs text-muted-foreground" data-testid="windows-driver-hint">
+                        Boot tests do not block assignment. {checkWindowsDrivers
+                          ? "The image is assigned as it is. Tick the option below if this client's network adapter needs drivers the image does not have."
+                          : "Configure the Windows servicing worker in System Settings to prepare catalog NIC drivers automatically."}
+                      </p>
+                    )}
+                  </FieldContent>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="snapshot">Select Snapshot</FieldLabel>
+                  <FieldContent>
+                    <NativeSelect
+                      id="snapshot"
+                      aria-invalid={!!errors.snapshot}
+                      disabled={!selectedMaster || imageFromGroup}
+                      {...register("snapshot")}
+                    >
+                      <NativeSelectOption value="">Use master directly</NativeSelectOption>
+                      {masters?.find((m) => m.name === selectedMaster)
+                        ?.snapshots?.map((snap) => {
+                          const label = snap.name.includes("@")
+                            ? snap.name.split("@").pop()
+                            : snap.name;
+                          const snapshotSource = snap.name.includes("@")
+                            ? snap.name
+                            : `${selectedMaster}@${snap.name}`;
+                          return (
+                            <NativeSelectOption key={snap.name} value={snapshotSource}>
+                              {label} ({snap.created}, {snap.size})
+                            </NativeSelectOption>
+                          );
+                        })}
+                    </NativeSelect>
+                    <FieldError>{errors.snapshot?.message}</FieldError>
+                  </FieldContent>
+                </Field>
+
+                {selectedGroup?.master && (
+                  <Field orientation="horizontal">
+                    <Checkbox
+                      id="follow-group-image"
+                      checked={followGroupImage}
+                      onCheckedChange={handleFollowGroupImage}
+                    />
+                    <FieldContent>
+                      <FieldLabel htmlFor="follow-group-image" className="cursor-pointer">
+                        Use the group's image
+                      </FieldLabel>
+                      <FieldDescription>
+                        {selectedGroup.name} boots {selectedGroup.master} (
+                        {selectedGroup.snapshot?.split("@").pop()}). Untick to give this client an
+                        image of its own.
+                      </FieldDescription>
+                    </FieldContent>
+                  </Field>
+                )}
+
+                {selectedMasterOs === "windows" && checkWindowsDrivers && (
+                  <Field orientation="horizontal">
+                    <Checkbox
+                      id="refresh-windows-boot-drivers"
+                      checked={refreshBootDrivers}
+                      onCheckedChange={(checked) => setRefreshBootDrivers(Boolean(checked))}
+                    />
+                    <FieldContent>
+                      <FieldLabel htmlFor="refresh-windows-boot-drivers" className="cursor-pointer">
+                        Prepare Windows Boot NIC drivers for this client
+                      </FieldLabel>
+                      <FieldDescription>
+                        Leave this off when the image already boots on this client's network adapter.
+                        Tick it for a machine with a different adapter; this can take several minutes.
+                        A revision already prepared for this client is reused.
+                      </FieldDescription>
+                    </FieldContent>
+                  </Field>
+                )}
+              </FormSection>
+
+              {showMachineTabs && <BootLoaderSection clientId={client.id} />}
+            </FormTabPanel>
+
+            <FormTabPanel value="storage">
+              <FormSection title="Writeback and game disks">
+                <Field orientation="horizontal">
+                  <Checkbox
+                    id="keep-writeback"
+                    disabled={Boolean(selectedGroup)}
+                    checked={Boolean(keepWriteback)}
+                    onCheckedChange={(checked) =>
+                      setValue("keep_writeback", Boolean(checked), {
+                        shouldValidate: true,
+                        shouldDirty: true,
+                      })
+                    }
+                  />
+                  <FieldContent>
+                    <FieldLabel htmlFor="keep-writeback" className="cursor-pointer">
+                      Keep Writeback (Persistent Mode)
+                    </FieldLabel>
+                    <FieldDescription>
+                      If unchecked, the clone resets after the offline delay configured in Settings
+                      (non-persistent mode)
+                    </FieldDescription>
+                  </FieldContent>
+                </Field>
+
+                <div>
+                  <Field orientation="horizontal">
+                    <Checkbox
+                      id="use-game-disk"
+                      disabled={Boolean(selectedGroup)}
+                      checked={Boolean(useGameDisk)}
+                      onCheckedChange={handleGameDiskSwitch}
+                    />
+                    <FieldContent>
+                      <FieldLabel htmlFor="use-game-disk" className="cursor-pointer">
+                        Use Game Disk
+                      </FieldLabel>
+                      <FieldDescription>
+                        If checked, each selected game disk gets a private writable
+                        clone attached to this client via iSCSI
+                      </FieldDescription>
+                    </FieldContent>
+                  </Field>
+                  {selectedGroup && (
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      Writeback and game disks are set by the group {selectedGroup.name}.
+                    </p>
+                  )}
+                  {Boolean(useGameDisk) && !selectedGroup && (
+                    <div className="mt-3">
+                      <ClientGameDiskPicker
+                        masters={gameDisks ?? []}
+                        loading={gameDisks === null}
+                        selected={selectedGameDisks ?? []}
+                        onToggle={toggleGameDisk}
+                        onNavigateAway={onClose}
+                      />
+                    </div>
+                  )}
+                </div>
+              </FormSection>
+
+              {canDeleteWriteback && (
+                <DangerZone
+                  online={client.status?.toLowerCase() === "online"}
+                  deleting={deletingWriteback}
+                  onDeleteWriteback={handleDeleteWriteback}
                 />
-                <FieldError>{errors.name?.message}</FieldError>
-              </FieldContent>
-            </Field>
+              )}
+            </FormTabPanel>
 
-            <Field>
-              <FieldLabel htmlFor="mac">MAC Address</FieldLabel>
-              <FieldContent>
-                <Input
-                  id="mac"
-                  type="text"
-                  placeholder="XX:XX:XX:XX:XX:XX"
-                  aria-invalid={!!errors.mac}
-                  {...register("mac")}
+            <FormTabPanel value="advanced">
+              {showWindowsIdentity && (
+                <WindowsIdentitySection
+                  draft={personalizationDraft}
+                  nameError={personalizationNameError}
+                  status={personalizationStatus}
+                  onChange={updatePersonalization}
                 />
-                <FieldError>{errors.mac?.message}</FieldError>
-              </FieldContent>
-            </Field>
+              )}
 
-            <Field>
-              <FieldLabel htmlFor="ip">IP Address</FieldLabel>
-              <FieldContent>
-                <Input
-                  id="ip"
-                  type="text"
-                  placeholder="X.X.X.X"
-                  aria-invalid={!!errors.ip}
-                  {...register("ip")}
-                />
-                <FieldError>{errors.ip?.message}</FieldError>
-              </FieldContent>
-            </Field>
-
-            <Field orientation="horizontal">
-              <Checkbox
-                id="client-enabled"
-                checked={clientEnabled ?? true}
-                onCheckedChange={(checked) =>
-                  setValue("enabled", Boolean(checked), {
-                    shouldValidate: true,
-                    shouldDirty: true,
-                  })
-                }
-              />
-              <FieldContent>
-                <FieldLabel htmlFor="client-enabled" className="cursor-pointer">
-                  Enabled
-                </FieldLabel>
-                <FieldDescription>
-                  If unchecked, this machine is denied at boot even when it is fully provisioned
-                </FieldDescription>
-              </FieldContent>
-            </Field>
-          </FormSection>
-
-          <FormSection title="Boot image">
-            <Field>
-              <FieldLabel htmlFor="master">Select Image</FieldLabel>
-              <FieldContent>
-                <NativeSelect
-                  id="master"
-                  disabled={imageFromGroup}
-                  aria-invalid={!!errors.master}
-                  {...masterRegRest}
-                  onChange={(e) => {
-                    masterRegOnChange(e);
-                    setValue("snapshot", "", {
+              {chapFeatureEnabled && (
+                <ChapSection
+                  showSecret={Boolean(client?.id)}
+                  enabled={chapEnabled ?? false}
+                  onEnabledChange={(checked) =>
+                    setValue("chap_enabled", checked, {
                       shouldValidate: true,
                       shouldDirty: true,
-                    });
-                  }}
-                >
-                  <NativeSelectOption value="">Select image ...</NativeSelectOption>
-                  {masters?.map((master) => (
-                    <NativeSelectOption key={master.name} value={master.name}>
-                      {master.name}
-                    </NativeSelectOption>
-                  ))}
-                </NativeSelect>
-                <FieldError>{errors.master?.message}</FieldError>
-                {selectedMasterOs === "windows" && !client?.id && (
-                  <p className="text-xs text-muted-foreground" data-testid="windows-driver-hint">
-                    Boot tests do not block assignment. {checkWindowsDrivers
-                      ? "The image is assigned as it is. Tick the option below if this client's network adapter needs drivers the image does not have."
-                      : "Configure the Windows servicing worker in System Settings to prepare catalog NIC drivers automatically."}
-                  </p>
-                )}
-              </FieldContent>
-            </Field>
-
-            <Field>
-              <FieldLabel htmlFor="snapshot">Select Snapshot</FieldLabel>
-              <FieldContent>
-                <NativeSelect
-                  id="snapshot"
-                  aria-invalid={!!errors.snapshot}
-                  disabled={!selectedMaster || imageFromGroup}
-                  {...register("snapshot")}
-                >
-                  <NativeSelectOption value="">Use master directly</NativeSelectOption>
-                  {masters?.find((m) => m.name === selectedMaster)
-                    ?.snapshots?.map((snap) => {
-                      const label = snap.name.includes("@")
-                        ? snap.name.split("@").pop()
-                        : snap.name;
-                      const snapshotSource = snap.name.includes("@")
-                        ? snap.name
-                        : `${selectedMaster}@${snap.name}`;
-                      return (
-                        <NativeSelectOption key={snap.name} value={snapshotSource}>
-                          {label} ({snap.created}, {snap.size})
-                        </NativeSelectOption>
-                      );
-                    })}
-                </NativeSelect>
-                <FieldError>{errors.snapshot?.message}</FieldError>
-              </FieldContent>
-            </Field>
-
-            {selectedGroup?.master && (
-              <Field orientation="horizontal">
-                <Checkbox
-                  id="follow-group-image"
-                  checked={followGroupImage}
-                  onCheckedChange={handleFollowGroupImage}
+                    })
+                  }
+                  username={chapUsername}
+                  secret={chapSecret}
+                  revealed={chapRevealed}
+                  onToggleRevealed={() => setChapRevealed((value) => !value)}
+                  onCopy={handleCopyChapSecret}
+                  canRotate={user?.role === "admin"}
+                  rotating={chapRotating}
+                  onRotate={handleRotateChap}
                 />
-                <FieldContent>
-                  <FieldLabel htmlFor="follow-group-image" className="cursor-pointer">
-                    Use the group's image
-                  </FieldLabel>
-                  <FieldDescription>
-                    {selectedGroup.name} boots {selectedGroup.master} (
-                    {selectedGroup.snapshot?.split("@").pop()}). Untick to give this client an
-                    image of its own.
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-            )}
+              )}
 
-            {selectedMasterOs === "windows" && checkWindowsDrivers && (
-              <Field orientation="horizontal">
-                <Checkbox
-                  id="refresh-windows-boot-drivers"
-                  checked={refreshBootDrivers}
-                  onCheckedChange={(checked) => setRefreshBootDrivers(Boolean(checked))}
-                />
-                <FieldContent>
-                  <FieldLabel htmlFor="refresh-windows-boot-drivers" className="cursor-pointer">
-                    Prepare Windows Boot NIC drivers for this client
-                  </FieldLabel>
-                  <FieldDescription>
-                    Leave this off when the image already boots on this client's network adapter.
-                    Tick it for a machine with a different adapter; this can take several minutes.
-                    A revision already prepared for this client is reused.
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-            )}
-          </FormSection>
+              {showNvme && (
+                <NvmeSection client={client} {...nvmeExport} />
+              )}
 
-          {client?.id && selectedMasterOs === "windows" && personalizationDraft && (
-            <WindowsIdentitySection
-              draft={personalizationDraft}
-              nameError={personalizationNameError}
-              status={personalizationStatus}
-              onChange={updatePersonalization}
-            />
-          )}
-
-          {client?.id && user?.role === "admin" && (
-            <>
-              <BootLoaderSection clientId={client.id} />
-              <BootDiagnosticsSection clientId={client.id} />
-            </>
-          )}
-
-          <FormSection title="Storage">
-            <Field orientation="horizontal">
-              <Checkbox
-                id="keep-writeback"
-                disabled={Boolean(selectedGroup)}
-                checked={Boolean(keepWriteback)}
-                onCheckedChange={(checked) =>
-                  setValue("keep_writeback", Boolean(checked), {
-                    shouldValidate: true,
-                    shouldDirty: true,
-                  })
-                }
-              />
-              <FieldContent>
-                <FieldLabel htmlFor="keep-writeback" className="cursor-pointer">
-                  Keep Writeback (Persistent Mode)
-                </FieldLabel>
-                <FieldDescription>
-                  If unchecked, the clone resets after the offline delay configured in Settings
-                  (non-persistent mode)
-                </FieldDescription>
-              </FieldContent>
-            </Field>
-
-            <div>
-              <Field orientation="horizontal">
-                <Checkbox
-                  id="use-game-disk"
-                  disabled={Boolean(selectedGroup)}
-                  checked={Boolean(useGameDisk)}
-                  onCheckedChange={handleGameDiskSwitch}
-                />
-                <FieldContent>
-                  <FieldLabel htmlFor="use-game-disk" className="cursor-pointer">
-                    Use Game Disk
-                  </FieldLabel>
-                  <FieldDescription>
-                    If checked, each selected game disk gets a private writable
-                    clone attached to this client via iSCSI
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-              {selectedGroup && (
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Writeback and game disks are set by the group {selectedGroup.name}.
+              {!(showWindowsIdentity || chapFeatureEnabled || showNvme) && (
+                <p className="text-sm text-muted-foreground">
+                  No advanced settings apply to this client. Windows identity appears here for a saved
+                  client with a Windows image. iSCSI security and NVMe/TCP appear once they are turned
+                  on in Settings.
                 </p>
               )}
-              {Boolean(useGameDisk) && !selectedGroup && (
-                <div className="mt-3">
-                  <ClientGameDiskPicker
-                    masters={gameDisks ?? []}
-                    loading={gameDisks === null}
-                    selected={selectedGameDisks ?? []}
-                    onToggle={toggleGameDisk}
-                    onNavigateAway={onClose}
-                  />
-                </div>
-              )}
-            </div>
-          </FormSection>
+            </FormTabPanel>
 
-          {chapFeatureEnabled && (
-            <ChapSection
-              showSecret={Boolean(client?.id)}
-              enabled={chapEnabled ?? false}
-              onEnabledChange={(checked) =>
-                setValue("chap_enabled", checked, {
-                  shouldValidate: true,
-                  shouldDirty: true,
-                })
-              }
-              username={chapUsername}
-              secret={chapSecret}
-              revealed={chapRevealed}
-              onToggleRevealed={() => setChapRevealed((value) => !value)}
-              onCopy={handleCopyChapSecret}
-              canRotate={user?.role === "admin"}
-              rotating={chapRotating}
-              onRotate={handleRotateChap}
-            />
-          )}
-
-          {client?.id && nvmeFeatureEnabled && (
-            <NvmeSection client={client} {...nvmeExport} />
-          )}
-
-          {canDeleteWriteback && (
-            <DangerZone
-              online={client.status?.toLowerCase() === "online"}
-              deleting={deletingWriteback}
-              onDeleteWriteback={handleDeleteWriteback}
-            />
-          )}
+            {showMachineTabs && (
+              <>
+                <FormTabPanel value="hardware">
+                  <HardwareSection clientId={client.id} />
+                </FormTabPanel>
+                <FormTabPanel value="diagnostics">
+                  <BootDiagnosticsSection clientId={client.id} />
+                </FormTabPanel>
+              </>
+            )}
+          </Tabs>
 
           <DialogFooter className="pt-2">
             <Button type="button" variant="ghost" disabled={deletingWriteback} onClick={() => onClose()}>

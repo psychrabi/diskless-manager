@@ -8,6 +8,7 @@ pub mod client_delete;
 pub mod client_enabled_update;
 pub mod client_game_update;
 pub mod client_groups;
+pub mod client_hardware;
 pub mod client_identity_update;
 pub mod client_network_diagnostics;
 pub mod client_personalization;

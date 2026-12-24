@@ -28,6 +28,7 @@ use crate::api::handlers::{
         create_client_group, delete_client_group, list_client_groups, set_client_group,
         update_client_group,
     },
+    client_hardware::get_client_hardware,
     client_network_diagnostics,
     client_personalization::{delete_personalization, get_personalization, put_personalization},
     client_storage::delete_client_writeback,
@@ -435,6 +436,7 @@ fn client_routes() -> Router<AppState> {
             "/api/clients/{id}/boot-diagnostics",
             get(get_boot_diagnostics),
         )
+        .route("/api/clients/{id}/hardware", get(get_client_hardware))
         .route(
             "/api/clients/{id}/network-diagnostics-boot",
             post(client_network_diagnostics::queue),
