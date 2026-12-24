@@ -554,9 +554,10 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
     const fill = (field, value) =>
       setValue(field, value, { shouldValidate: true, shouldDirty: true });
     if (group.next_free_ip) fill("ip", group.next_free_ip);
-    if (withImage && group.master && masters?.some((master) => master.name === group.master)) {
+    const snapshot = group.snapshot ?? group.latest_snapshot;
+    if (withImage && snapshot && masters?.some((master) => master.name === group.master)) {
       fill("master", group.master);
-      fill("snapshot", group.snapshot ?? "");
+      fill("snapshot", snapshot);
     }
     fill("keep_writeback", group.keep_writeback);
     fill("use_game_disk", group.use_game_disk);
@@ -797,7 +798,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
                       </FieldLabel>
                       <FieldDescription>
                         {selectedGroup.name} boots {selectedGroup.master} (
-                        {selectedGroup.snapshot?.split("@").pop()}). Untick to give this client an
+                        {selectedGroup.snapshot?.split("@").pop() ?? "latest snapshot"}). Untick to give this client an
                         image of its own.
                       </FieldDescription>
                     </FieldContent>

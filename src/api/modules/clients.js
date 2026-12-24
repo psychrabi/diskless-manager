@@ -36,11 +36,15 @@ export function enterSuper(id, options) {
   });
 }
 
-export function saveSuper(id, snapshotName) {
+/** `updateGroup` also moves the client's group to the saved snapshot. */
+export function saveSuper(id, snapshotName, updateGroup = false) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/super/save`, {
     method: "POST",
-    ...(snapshotName === undefined ? {} : {
-      body: JSON.stringify({ snapshot_name: snapshotName }),
+    ...(snapshotName === undefined && !updateGroup ? {} : {
+      body: JSON.stringify({
+        snapshot_name: snapshotName,
+        ...(updateGroup && { update_group: true }),
+      }),
     }),
   });
 }

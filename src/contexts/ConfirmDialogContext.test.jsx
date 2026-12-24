@@ -102,3 +102,29 @@ it("copies the selected value when the Clipboard API is unavailable", async () =
     else delete document.execCommand;
   }
 });
+
+function CheckboxTrigger({ onChange }) {
+  const confirm = useConfirm();
+  return (
+    <button onClick={() => confirm({ checkboxLabel: "Also the group", onCheckboxChange: onChange })}>
+      Ask
+    </button>
+  );
+}
+
+it("reports the optional checkbox and clears it for the next question", async () => {
+  const onChange = vi.fn();
+  render(
+    <ConfirmDialogProvider>
+      <CheckboxTrigger onChange={onChange} />
+    </ConfirmDialogProvider>,
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Ask" }));
+  await userEvent.click(await screen.findByRole("checkbox", { name: "Also the group" }));
+  expect(onChange).toHaveBeenLastCalledWith(true);
+
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await userEvent.click(screen.getByRole("button", { name: "Ask" }));
+  expect(await screen.findByRole("checkbox", { name: "Also the group" })).not.toBeChecked();
+});

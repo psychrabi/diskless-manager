@@ -3,6 +3,7 @@ use axum::{
     body::Bytes,
     extract::{Multipart, Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use chrono::Utc;
@@ -13,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     api::error::{api_error, ApiResult},
-    application::super_client_service::SuperSessionConflict,
+    application::{client_groups, super_client_service::SuperSessionConflict},
     domain::ClientId,
     persistence::repositories::installer_media::{
         BootVerification, InstallerMedia, InstallerMediaType, SuperImageReserved,
@@ -437,7 +438,7 @@ pub async fn super_status(
                 "Unable to read client status",
             )
         })?;
-    let Some((mode, _)) = row else {
+    let Some((mode, master)) = row else {
         return Err(reply(StatusCode::NOT_FOUND, "Client not found"));
     };
     let session = state
@@ -453,6 +454,11 @@ pub async fn super_status(
         })?;
     let value = if let Some(s) = session {
         let mut value = json!({"id":s.id,"client_id":s.client_id,"prior_image_id":s.prior_image_id,"prior_snapshot":s.prior_snapshot,"installer_media_id":s.installer_media_id,"verification_only":s.verification_only,"direct_master":s.master_checkpoint().is_some(),"isolated":s.isolated_base().is_some(),"state":format!("{:?}",s.state).to_lowercase(),"resume_state":s.resume_state.map(|state| state.as_str()),"created_at":s.created_at,"updated_at":s.updated_at});
+        if let (false, Some(master)) = (s.verification_only, master.as_deref()) {
+            value["rollout"] = json!(client_groups::snapshot_rollout(&state.db_pool, &id, master)
+                .await
+                .map_err(|error| safe_error(&error.into()))?);
+        }
         if s.state == SuperSessionState::Active && !s.verification_only {
             let check = state
                 .application
@@ -499,11 +505,15 @@ pub async fn enter_super(
     admin(&claims)?;
     state.super_client_service().await.enter(&id, req.verification_only, req.confirmed).await.map(|s| Json(json!({"id":s.id,"client_id":s.client_id,"state":format!("{:?}",s.state).to_lowercase(),"verification_only":s.verification_only}))).map_err(|e| safe_error(&e))
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct SaveSuperRequest {
     /// Name of the release snapshot created from the updated master image.
-    #[serde(alias = "undo_snapshot_name")]
-    snapshot_name: String,
+    /// A retry of a pending save sends none.
+    #[serde(default, alias = "undo_snapshot_name")]
+    snapshot_name: Option<String>,
+    /// Also move the client's group to the new snapshot.
+    #[serde(default)]
+    update_group: bool,
 }
 
 pub async fn save_super(
@@ -511,27 +521,44 @@ pub async fn save_super(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
     body: Bytes,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     admin(&claims)?;
     // Existing callers send an empty body with the JSON content type.
-    let snapshot_name = if body.is_empty() {
-        None
+    let request: SaveSuperRequest = if body.is_empty() {
+        SaveSuperRequest::default()
     } else {
-        let request: SaveSuperRequest = serde_json::from_slice(&body).map_err(|_| {
+        serde_json::from_slice(&body).map_err(|_| {
             reply(
                 StatusCode::BAD_REQUEST,
                 "Expected a snapshot_name in the request body",
             )
-        })?;
-        Some(request.snapshot_name)
+        })?
     };
     state
         .super_client_service()
         .await
-        .save(&id, snapshot_name)
+        .save(&id, request.snapshot_name)
         .await
-        .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| safe_error(&e))
+        .map_err(|e| safe_error(&e))?;
+    if !request.update_group {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    // The save is already complete, so a group that cannot follow is a warning.
+    let outcome = match client_groups::use_client_snapshot_for_group(&state.db_pool, &id).await {
+        Ok(Some(group)) => json!({"message": format!(
+            "Super changes saved. Group {group} takes the new snapshot at its members' next boot."
+        )}),
+        Ok(None) => json!({"warning":
+            "Super changes saved, but the client's group no longer has a snapshot to update."
+        }),
+        Err(error) => {
+            tracing::error!(%error, client_id = %id, "saved, but could not update the group snapshot");
+            json!({"warning":
+                "Super changes saved, but the group could not be updated. Select the new snapshot in Groups."
+            })
+        }
+    };
+    Ok(Json(outcome).into_response())
 }
 pub async fn discard_super(
     State(state): State<AppState>,

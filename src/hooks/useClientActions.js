@@ -9,6 +9,26 @@ import { getSuperActionState } from "@/lib/superClientActions";
 const TITLE = "Client Management";
 const describeError = (error) => error?.message || String(error);
 
+// Whether the client's group would put its own snapshot back at the next boot.
+function returnsToGroupImage(client, group) {
+  return client.keep_writeback === false && (group?.reach === "fixed" || group?.reach === "other_image");
+}
+
+function rolloutDescription(client, { group, latest_groups: latest = [] } = {}) {
+  const sentences = [];
+  if (group?.reach === "fixed") {
+    sentences.push(returnsToGroupImage(client, group)
+      ? `${client.name} follows group "${group.name}", which boots a fixed snapshot: unless the group uses the new one, ${client.name} returns to the old snapshot at its next boot.`
+      : `Members of group "${group.name}" stay on its fixed snapshot unless the group uses the new one.`);
+  } else if (returnsToGroupImage(client, group)) {
+    sentences.push(`${client.name} follows group "${group.name}", which boots another image: it returns to that image at its next boot.`);
+  }
+  if (latest.length > 0) {
+    sentences.push(`Groups following the latest snapshot (${latest.join(", ")}) take this one at their members' next boot; members that keep changes stay on their disk.`);
+  }
+  return sentences.join(" ");
+}
+
 function saveDescription(client, session) {
   const publication = session.direct_master
     ? "Create a new snapshot of the updated master image and boot this client from it. The pre-session checkpoint is removed."
@@ -16,7 +36,9 @@ function saveDescription(client, session) {
   const previousDisk = client.keep_writeback === false
     ? "The client's previous disk is deleted."
     : "The client starts on a fresh disk; its previous one, with its own changes, is kept.";
-  const description = `${publication} ${previousDisk}`;
+  const description = [publication, previousDisk, rolloutDescription(client, session.rollout)]
+    .filter(Boolean)
+    .join(" ");
   const check = session.boot_nic_check;
   if (check === null) {
     return `${description} This session has no boot NIC check. After driver changes, run diskless-windows-servicer.exe check-boot-nic before shutting down the Super Client.`;
@@ -51,8 +73,10 @@ export function useClientActions({ refresh, openEdit, openPower } = {}) {
       showError(TITLE, `${failureMessage}: ${describeError(error)}`);
       return;
     }
-    const message = response?.message || successMessage;
+    // A warning replaces the success message: it says what did succeed.
+    const message = response?.warning ? "" : response?.message || successMessage;
     if (message) success(TITLE, message);
+    if (response?.warning) showError(TITLE, response.warning);
     try {
       await refresh?.();
     } catch (error) {
@@ -181,15 +205,28 @@ export function useClientActions({ refresh, openEdit, openPower } = {}) {
           return;
         }
         const snapshotRequired = !retrySave;
+        const group = session.rollout?.group;
+        let updateGroup = false;
         return runConfirmed({
           prompt: {
             title: retrySave ? "Retry Super Save" : "Save Super Changes",
             description: saveDescription(client, session),
             ...(snapshotRequired && { showInput: true, inputLabel: "Snapshot name", inputPlaceholder: "driver-update-2" }),
+            ...(group?.reach === "fixed" && {
+              checkboxLabel: `Use this snapshot for the whole group "${group.name}"`,
+              onCheckboxChange: (checked) => { updateGroup = checked; },
+            }),
             confirmText: "Save Changes",
           },
           snapshotRequired,
-          execute: (input) => snapshotRequired ? saveSuperSession(client.id, input) : saveSuperSession(client.id),
+          execute: async (input) => {
+            const snapshot = snapshotRequired ? input : undefined;
+            if (updateGroup) return saveSuperSession(client.id, snapshot, true);
+            const response = await (snapshotRequired ? saveSuperSession(client.id, snapshot) : saveSuperSession(client.id));
+            return returnsToGroupImage(client, group)
+              ? { message: `Super changes saved. ${client.name} returns to its group's image at its next boot.` }
+              : response;
+          },
           successMessage: "Super changes saved. The client now boots from the new snapshot.",
           failureMessage: "Failed to save Super changes",
         });

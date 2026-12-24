@@ -9,7 +9,7 @@ The program that runs inside a booted client and reports to the server. The Wind
 _Avoid_: servicer, reporter or agent in text users read; those name parts of the Windows program's code.
 
 **Client group**:
-A named set of clients that take their image snapshot, writeback policy, game disks and IP range from the group. A member takes them at its next boot, or at once when it is powered off.
+A named set of clients that take their image snapshot (a named one, or the image's latest), writeback policy, game disks and IP range from the group. A member takes them at its next boot, or at once when it is powered off.
 _Avoid_: profile or template; the group is the source of the settings, not a one-time default.
 
 **Game disk version**:

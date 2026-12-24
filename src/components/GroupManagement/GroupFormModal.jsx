@@ -12,7 +12,7 @@ import { Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { z } from "zod";
-import { snapshotSource } from "./groupSettings";
+import { LATEST_SNAPSHOT, snapshotSource } from "./groupSettings";
 
 const ipv4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const ipValue = (ip) => ip.split(".").reduce((value, part) => value * 256 + Number(part), 0);
@@ -32,7 +32,7 @@ const groupSchema = z
     const issue = (path, message) =>
       context.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
     if (value.master && !value.snapshot) {
-      issue("snapshot", "Select the snapshot the group's clients share");
+      issue("snapshot", "Select Latest or the snapshot the group's clients share");
     }
     for (const field of ["ip_start", "ip_end"]) {
       if (value[field] && !ipv4.test(value[field])) issue(field, "Enter a valid IPv4 address");
@@ -64,7 +64,7 @@ const GroupFormModal = ({ group, masters, isOpen, onClose, refresh, onNotes }) =
     defaultValues: {
       name: group?.name ?? "",
       master: group?.master ?? "",
-      snapshot: group?.snapshot ?? "",
+      snapshot: group?.snapshot ?? (group?.master ? LATEST_SNAPSHOT : ""),
       ip_start: group?.ip_start ?? "",
       ip_end: group?.ip_end ?? "",
       keep_writeback: group?.keep_writeback ?? false,
@@ -88,9 +88,9 @@ const GroupFormModal = ({ group, masters, isOpen, onClose, refresh, onNotes }) =
     };
   }, []);
 
-  const [selectedMaster, keepWriteback, useGameDisk, selectedGameDisks] = useWatch({
+  const [selectedMaster, selectedSnapshot, keepWriteback, useGameDisk, selectedGameDisks] = useWatch({
     control,
-    name: ["master", "keep_writeback", "use_game_disk", "game_disks"],
+    name: ["master", "snapshot", "keep_writeback", "use_game_disk", "game_disks"],
   });
   const snapshots = masters?.find((master) => master.name === selectedMaster)?.snapshots ?? [];
   const change = (field, value) =>
@@ -108,7 +108,7 @@ const GroupFormModal = ({ group, masters, isOpen, onClose, refresh, onNotes }) =
     const request = {
       ...data,
       master: data.master || null,
-      snapshot: data.master ? data.snapshot : null,
+      snapshot: data.master && data.snapshot !== LATEST_SNAPSHOT ? data.snapshot : null,
       ip_start: data.ip_start || null,
       ip_end: data.ip_end || null,
       game_disks: data.use_game_disk ? data.game_disks : [],
@@ -167,6 +167,7 @@ const GroupFormModal = ({ group, masters, isOpen, onClose, refresh, onNotes }) =
             error={errors.snapshot?.message}
           >
             <NativeSelectOption value="">Select snapshot</NativeSelectOption>
+            <NativeSelectOption value={LATEST_SNAPSHOT}>Latest</NativeSelectOption>
             {snapshots.map((snapshot) => {
               const value = snapshotSource(selectedMaster, snapshot.name);
               return (
@@ -176,6 +177,12 @@ const GroupFormModal = ({ group, masters, isOpen, onClose, refresh, onNotes }) =
               );
             })}
           </Select>
+        )}
+        {selectedMaster && selectedSnapshot === LATEST_SNAPSHOT && (
+          <p className="text-xs text-muted-foreground">
+            Members take the newest snapshot at their next boot, whether or not it has been tested:
+            a Super save, adaptation, Diskless Client update or manual snapshot.
+          </p>
         )}
 
         <div className="grid gap-4 sm:grid-cols-2">

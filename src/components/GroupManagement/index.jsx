@@ -169,7 +169,11 @@ export default function GroupManagement() {
                         <>
                           {group.master}
                           <div className="text-xs text-muted-foreground">
-                            {group.snapshot?.split("@").pop()}
+                            {group.snapshot
+                              ? group.snapshot.split("@").pop()
+                              : group.latest_snapshot
+                                ? `Latest (${group.latest_snapshot.split("@").pop()})`
+                                : "Latest: no snapshot yet"}
                           </div>
                         </>
                       ) : (

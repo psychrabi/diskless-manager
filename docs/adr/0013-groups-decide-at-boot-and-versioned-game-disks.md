@@ -10,7 +10,7 @@ Clients were configured one at a time: each stored its own image, writeback poli
 
 ## Decision
 
-**Groups.** A client group is the source of its members' image snapshot, writeback policy, game-disk selection and, through its IP range, address. The group's settings are written into the member's own record through the ordinary client assignment path, which keeps every existing lock and safety check:
+**Groups.** A client group is the source of its members' image snapshot, writeback policy, game-disk selection and, through its IP range, address. A group names one snapshot, or only the image and then follows its newest published snapshot; publishing a change reaches such members at their next boot, untested or not. The group's settings are written into the member's own record through the ordinary client assignment path, which keeps every existing lock and safety check:
 
 - at the start of the member's PXE boot, before its storage is made ready (never its IP address: the boot already holds a lease);
 - when a client joins a group or a group is saved, for members with no active iSCSI session, including a move into the group's IP range.

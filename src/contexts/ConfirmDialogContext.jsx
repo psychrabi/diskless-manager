@@ -1,6 +1,7 @@
 import { Label } from "@/components/ui/label";
 import { Input as TextInput } from "@/components/ui/input";
 import { Button, Modal } from "@/components/ui";
+import { Checkbox } from "@/components/ui/checkbox";
 import { useToastStore } from "@/store/useToastStore";
 import { Copy } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
@@ -9,6 +10,7 @@ import { ConfirmDialogContext } from "./confirmDialog";
 export const ConfirmDialogProvider = ({ children }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [inputValue, setInputValue] = useState("");
+  const [checked, setChecked] = useState(false);
   const [options, setOptions] = useState({
     title: "Confirm",
     description: "",
@@ -23,6 +25,8 @@ export const ConfirmDialogProvider = ({ children }) => {
     inputType: "text",
     requireTyping: false,
     typingValue: "",
+    checkboxLabel: "",
+    onCheckboxChange: null,
   });
 
   const resolverRef = useRef(null);
@@ -46,9 +50,12 @@ export const ConfirmDialogProvider = ({ children }) => {
         inputType: "text",
         requireTyping: false,
         typingValue: "",
+        checkboxLabel: "",
+        onCheckboxChange: null,
         ...opts,
       }));
       setInputValue(opts.defaultValue || "");
+      setChecked(false);
       setIsOpen(true);
     });
   }, []);
@@ -158,6 +165,22 @@ export const ConfirmDialogProvider = ({ children }) => {
                   </Button>
                 </div>
               )}
+            </div>
+          )}
+
+          {options.checkboxLabel && (
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="confirmation-checkbox"
+                checked={checked}
+                onCheckedChange={(value) => {
+                  setChecked(Boolean(value));
+                  options.onCheckboxChange?.(Boolean(value));
+                }}
+              />
+              <Label htmlFor="confirmation-checkbox" className="cursor-pointer text-sm">
+                {options.checkboxLabel}
+              </Label>
             </div>
           )}
 

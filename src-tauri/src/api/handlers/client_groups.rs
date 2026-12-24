@@ -346,7 +346,7 @@ mod tests {
                 json!({ "name": "D", "ip_start": "10.0.0.0", "ip_end": "10.1.0.0" }),
                 StatusCode::BAD_REQUEST,
             ),
-            // A master without a release snapshot cannot be shared.
+            // Nothing to follow: the master has no snapshot yet.
             (
                 json!({ "name": "E", "master": "win11" }),
                 StatusCode::BAD_REQUEST,

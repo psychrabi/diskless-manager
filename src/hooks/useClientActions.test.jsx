@@ -248,3 +248,43 @@ it("waits for reset-to-clean refresh and reports a refresh failure separately", 
   expect(mocks.success).toHaveBeenCalledOnce();
   expect(mocks.error).toHaveBeenCalledWith("Client Management", "Action completed, but client data could not be refreshed: list unavailable");
 });
+
+const fixedGroup = {
+  session: {
+    state: "active",
+    verification_only: false,
+    isolated: true,
+    rollout: { group: { name: "Lab", reach: "fixed" }, latest_groups: ["Staff"] },
+  },
+};
+const member = { id: "client-1", name: "PC001", status: "Offline", keep_writeback: false };
+
+it("warns that a fixed group puts its snapshot back unless it takes the new one", async () => {
+  const { result } = renderHook(() => useClientActions());
+
+  await act(() => result.current.saveSuper(member, fixedGroup));
+
+  const [{ description }] = mocks.confirm.mock.calls[0];
+  expect(description).toContain('PC001 follows group "Lab"');
+  expect(description).toContain("(Staff)");
+  expect(mocks.saveSuper).toHaveBeenCalledWith("client-1", "save-now");
+  expect(mocks.success).toHaveBeenCalledWith(
+    "Client Management",
+    "Super changes saved. PC001 returns to its group's image at its next boot.",
+  );
+});
+
+it("moves the group to the saved snapshot when asked to", async () => {
+  mocks.confirm.mockImplementation(async (prompt) => {
+    prompt.onCheckboxChange(true);
+    return "save-now";
+  });
+  mocks.saveSuper.mockResolvedValue({ warning: "Super changes saved, but the group could not be updated." });
+  const { result } = renderHook(() => useClientActions());
+
+  await act(() => result.current.saveSuper(member, fixedGroup));
+
+  expect(mocks.saveSuper).toHaveBeenCalledWith("client-1", "save-now", true);
+  expect(mocks.error).toHaveBeenCalledWith("Client Management", "Super changes saved, but the group could not be updated.");
+  expect(mocks.success).not.toHaveBeenCalled();
+});

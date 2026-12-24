@@ -40,3 +40,13 @@ it("sends the release snapshot name when saving direct master changes", async ()
     { method: "POST", body: JSON.stringify({ snapshot_name: "release-2" }) },
   );
 });
+
+it("asks for the group to move to the saved snapshot", async () => {
+  await saveSuper("client/1", "release-3", true);
+  await saveSuper("client/1", undefined, true);
+
+  expect(apiRequest.mock.calls.map(([, options]) => options.body)).toEqual([
+    JSON.stringify({ snapshot_name: "release-3", update_group: true }),
+    JSON.stringify({ update_group: true }),
+  ]);
+});

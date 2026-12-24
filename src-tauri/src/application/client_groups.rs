@@ -62,7 +62,11 @@ pub struct GroupView {
     /// its own it gives members the default image.
     pub is_default: bool,
     pub master: Option<String>,
+    /// The snapshot members share. With an image and no snapshot, the group
+    /// follows the image's latest one.
     pub snapshot: Option<String>,
+    /// What a group that follows the latest snapshot gives its members now.
+    pub latest_snapshot: Option<String>,
     pub ip_start: Option<String>,
     pub ip_end: Option<String>,
     pub keep_writeback: bool,
@@ -119,13 +123,8 @@ fn validate(input: GroupInput) -> Result<ValidGroup, GroupError> {
                 "A snapshot needs its image to be selected".into(),
             ))
         }
-        // Clients share a release snapshot. A master without one can only be
-        // booted exclusively, so it is never a group default.
-        (Some(_), None) => {
-            return Err(GroupError::Invalid(
-                "Select a snapshot: group members share a published snapshot of the image".into(),
-            ))
-        }
+        // Follow the image's latest snapshot.
+        (Some(_), None) => {}
         (Some(master), Some(snapshot)) => {
             // Snapshots are named `<image>@<label>`, where the image part is
             // either the image name or its full dataset path.
@@ -255,6 +254,11 @@ async fn ensure_assignable_image(pool: &SqlitePool, group: &ValidGroup) -> Resul
             "Only published ready images can be assigned".into(),
         ));
     }
+    if group.snapshot.is_none() && newest_snapshot(pool, master).await?.is_none() {
+        return Err(GroupError::Invalid(
+            "Publish a snapshot of this image before a group can follow its latest one".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -338,36 +342,54 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
         }
     }
 
-    sqlx::query(
+    let rows = sqlx::query(
         "SELECT id, name, is_default, master, snapshot, ip_start, ip_end, keep_writeback, use_game_disk FROM client_groups ORDER BY name COLLATE NOCASE",
     )
     .fetch_all(pool)
-    .await?
-    .into_iter()
-    .map(|row| {
-        let id: String = row.try_get("id")?;
-        let ip_start: Option<String> = row.try_get("ip_start")?;
-        let ip_end: Option<String> = row.try_get("ip_end")?;
-        let next_free_ip = stored_range(ip_start.as_deref(), ip_end.as_deref())
-            .and_then(|range| next_free_ip(range, &used_ips))
-            .map(|ip| ip.to_string());
-        Ok(GroupView {
-            name: row.try_get("name")?,
-            is_default: row.try_get("is_default")?,
-            master: row.try_get("master")?,
-            snapshot: row.try_get("snapshot")?,
-            ip_start,
-            ip_end,
-            keep_writeback: row.try_get("keep_writeback")?,
-            use_game_disk: row.try_get("use_game_disk")?,
-            game_disks: game_disks.remove(&id).unwrap_or_default(),
-            client_ids: members.remove(&id).unwrap_or_default(),
-            overriding_client_ids: overriding.remove(&id).unwrap_or_default(),
-            next_free_ip,
-            id,
+    .await?;
+    let mut latest: HashMap<String, String> = HashMap::new();
+    for row in &rows {
+        let master: Option<String> = row.try_get("master")?;
+        let snapshot: Option<String> = row.try_get("snapshot")?;
+        if let (Some(master), None) = (master, snapshot) {
+            if let Some(newest) = newest_snapshot(pool, &master).await? {
+                latest.insert(master, newest);
+            }
+        }
+    }
+
+    rows.into_iter()
+        .map(|row| {
+            let id: String = row.try_get("id")?;
+            let ip_start: Option<String> = row.try_get("ip_start")?;
+            let ip_end: Option<String> = row.try_get("ip_end")?;
+            let next_free_ip = stored_range(ip_start.as_deref(), ip_end.as_deref())
+                .and_then(|range| next_free_ip(range, &used_ips))
+                .map(|ip| ip.to_string());
+            let master: Option<String> = row.try_get("master")?;
+            let snapshot: Option<String> = row.try_get("snapshot")?;
+            let latest_snapshot = match (&master, &snapshot) {
+                (Some(master), None) => latest.get(master).cloned(),
+                _ => None,
+            };
+            Ok(GroupView {
+                name: row.try_get("name")?,
+                is_default: row.try_get("is_default")?,
+                master,
+                snapshot,
+                latest_snapshot,
+                ip_start,
+                ip_end,
+                keep_writeback: row.try_get("keep_writeback")?,
+                use_game_disk: row.try_get("use_game_disk")?,
+                game_disks: game_disks.remove(&id).unwrap_or_default(),
+                client_ids: members.remove(&id).unwrap_or_default(),
+                overriding_client_ids: overriding.remove(&id).unwrap_or_default(),
+                next_free_ip,
+                id,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 async fn view(pool: &SqlitePool, id: &str) -> Result<GroupView, GroupError> {
@@ -480,9 +502,9 @@ pub async fn keep_own_image(pool: &SqlitePool, client_id: &str) -> Result<(), sq
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberDefaults {
     pub group_name: String,
-    /// The group's image and snapshot (for a default group without one,
-    /// the default image), unless there is none or the member keeps an
-    /// image of its own.
+    /// The group's image and snapshot (the latest one when the group names
+    /// none; for a default group without an image, the default image),
+    /// unless there is none or the member keeps an image of its own.
     pub image: Option<(String, String)>,
     pub keep_writeback: bool,
     pub use_game_disk: bool,
@@ -536,10 +558,13 @@ pub async fn member_defaults(
     let master: Option<String> = row.try_get("master")?;
     let snapshot: Option<String> = row.try_get("snapshot")?;
     let follows: bool = row.try_get("follow_group_image")?;
-    let image = match master.zip(snapshot) {
-        Some(image) => Some(image),
-        None if row.try_get::<bool, _>("is_default")? => default_image(pool).await?,
-        None => None,
+    let image = match (master, snapshot) {
+        (Some(master), Some(snapshot)) => Some((master, snapshot)),
+        (Some(master), None) => newest_snapshot(pool, &master)
+            .await?
+            .map(|snapshot| (master, snapshot)),
+        (None, _) if row.try_get::<bool, _>("is_default")? => default_image(pool).await?,
+        (None, _) => None,
     };
     Ok(Some(MemberDefaults {
         group_name: row.try_get("name")?,
@@ -554,12 +579,125 @@ pub async fn member_defaults(
 /// The default image and its newest snapshot, when a default image with at
 /// least one snapshot is published.
 pub async fn default_image(pool: &SqlitePool) -> Result<Option<(String, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT m.name, m.name || '@' || s.name FROM images m
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM images WHERE is_default = 1 AND kind != 'snapshot'")
+            .fetch_optional(pool)
+            .await?;
+    let Some(name) = name else { return Ok(None) };
+    Ok(newest_snapshot(pool, &name)
+        .await?
+        .map(|snapshot| (name, snapshot)))
+}
+
+/// The newest published snapshot of `image`, as `<image>@<label>`. Snapshots
+/// Super sessions keep for their own recovery are never offered.
+async fn newest_snapshot(pool: &SqlitePool, image: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT m.name || '@' || s.name FROM images m
          JOIN images s ON s.parent_id = m.id AND s.kind = 'snapshot'
-         WHERE m.is_default = 1 AND m.kind != 'snapshot'
+         WHERE m.name = ? AND m.kind != 'snapshot' AND s.status = 'ready'
+           AND s.name NOT LIKE 'super-%' AND s.name NOT LIKE 'pre-super-%'
          ORDER BY s.created_at DESC, s.id DESC LIMIT 1",
     )
+    .bind(image)
+    .fetch_optional(pool)
+    .await
+}
+
+/// How a member's group treats a new snapshot of `image`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotReach {
+    /// The group follows the latest snapshot, so it takes the new one.
+    Latest,
+    /// The group names a snapshot and stays on it until it is changed.
+    Fixed,
+    /// The group boots another image.
+    OtherImage,
+}
+
+/// What publishing a new snapshot of an image means for groups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SnapshotRollout {
+    /// The publishing client's group, when that group decides its image.
+    pub group: Option<MemberGroup>,
+    /// Groups that take the new snapshot at their members' next boot.
+    pub latest_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemberGroup {
+    pub name: String,
+    pub reach: SnapshotReach,
+}
+
+/// Who a new snapshot of `image`, published from `client_id`, would reach.
+pub async fn snapshot_rollout(
+    pool: &SqlitePool,
+    client_id: &str,
+    image: &str,
+) -> Result<SnapshotRollout, sqlx::Error> {
+    let default = default_image(pool).await?.map(|(name, _)| name);
+    let own: Option<String> =
+        sqlx::query_scalar("SELECT group_id FROM clients WHERE id = ? AND follow_group_image = 1")
+            .bind(client_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    let mut rollout = SnapshotRollout {
+        group: None,
+        latest_groups: Vec::new(),
+    };
+    for row in sqlx::query(
+        "SELECT id, name, is_default, master, snapshot FROM client_groups ORDER BY name COLLATE NOCASE",
+    )
+    .fetch_all(pool)
+    .await?
+    {
+        let master: Option<String> = row.try_get("master")?;
+        let fixed = row.try_get::<Option<String>, _>("snapshot")?.is_some();
+        // A default group without an image follows the default image.
+        let boots = match &master {
+            Some(master) => Some(master.as_str()),
+            None if row.try_get::<bool, _>("is_default")? => default.as_deref(),
+            None => None,
+        };
+        let Some(boots) = boots else { continue };
+        let reach = if boots != image {
+            SnapshotReach::OtherImage
+        } else if fixed {
+            SnapshotReach::Fixed
+        } else {
+            SnapshotReach::Latest
+        };
+        let name: String = row.try_get("name")?;
+        if reach == SnapshotReach::Latest {
+            rollout.latest_groups.push(name.clone());
+        }
+        if own.as_deref() == Some(row.try_get::<String, _>("id")?.as_str()) {
+            rollout.group = Some(MemberGroup { name, reach });
+        }
+    }
+    Ok(rollout)
+}
+
+/// Moves the fixed snapshot of `client_id`'s group to the one the client now
+/// boots. Returns the group's name, or `None` when the client does not follow
+/// a group with a fixed snapshot of the same image.
+pub async fn use_client_snapshot_for_group(
+    pool: &SqlitePool,
+    client_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE client_groups SET snapshot = c.snapshot, updated_at = ?
+         FROM clients c
+         WHERE c.id = ? AND c.follow_group_image = 1 AND c.snapshot IS NOT NULL
+           AND client_groups.id = c.group_id AND client_groups.master = c.master
+           AND client_groups.snapshot IS NOT NULL
+         RETURNING name",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(client_id)
     .fetch_optional(pool)
     .await
 }
@@ -638,5 +776,85 @@ mod default_group_tests {
             Err(GroupError::Conflict(_))
         ));
         assert!(default_group_id(&pool).await.unwrap().is_some());
+    }
+
+    const IMAGES: &str = "
+        INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, is_default, created_at, updated_at)
+        VALUES ('m', 'win', 'master', 'windows', 1, '', 'raw', 'ready', 1, '', ''),
+               ('o', 'other', 'master', 'windows', 1, '', 'raw', 'ready', 0, '', '');
+        INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, parent_id, created_at, updated_at)
+        VALUES ('s1', 'v1', 'snapshot', 'windows', 1, '', 'raw', 'ready', 'm', '2026-01-01T00:00:00Z', ''),
+               ('s2', 'v2', 'snapshot', 'windows', 1, '', 'raw', 'ready', 'm', '2026-01-02T00:00:00Z', ''),
+               ('o1', 'v1', 'snapshot', 'windows', 1, '', 'raw', 'ready', 'o', '2026-01-01T00:00:00Z', ''),
+               ('x1', 'super-base-1', 'snapshot', 'windows', 1, '', 'raw', 'ready', 'm', '2026-01-03T00:00:00Z', ''),
+               ('x2', 'pre-super-1', 'snapshot', 'windows', 1, '', 'raw', 'ready', 'm', '2026-01-04T00:00:00Z', ''),
+               ('x3', 'half-made', 'snapshot', 'windows', 1, '', 'raw', 'creating', 'm', '2026-01-05T00:00:00Z', '');
+        INSERT INTO clients (id, name, mac, ip, master, snapshot, enabled, created_at, updated_at)
+        VALUES ('c', 'PC', '02:00:00:00:00:01', '192.0.2.10', 'win', 'win@v2', 1, '', '');";
+
+    fn input(name: &str, master: &str, snapshot: Option<&str>) -> GroupInput {
+        GroupInput {
+            name: name.into(),
+            master: Some(master.into()),
+            snapshot: snapshot.map(Into::into),
+            ..GroupInput::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_group_without_a_snapshot_follows_the_latest_published_one() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        sqlx::raw_sql(IMAGES).execute(&pool).await.unwrap();
+        let group = create(&pool, input("Lab", "win", None)).await.unwrap();
+        assert_eq!(group.latest_snapshot.as_deref(), Some("win@v2"));
+        set_client_group(&pool, "c", Some(&group.id), true)
+            .await
+            .unwrap();
+
+        sqlx::query("INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, parent_id, created_at, updated_at) VALUES ('s3', 'v3', 'snapshot', 'windows', 1, '', 'raw', 'ready', 'm', '2026-02-01T00:00:00Z', '')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let defaults = member_defaults(&pool, "c").await.unwrap().unwrap();
+        assert_eq!(defaults.image, Some(("win".into(), "win@v3".into())));
+    }
+
+    #[tokio::test]
+    async fn only_a_followed_fixed_snapshot_of_the_same_image_is_moved() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        sqlx::raw_sql(IMAGES).execute(&pool).await.unwrap();
+        let fixed = create(&pool, input("Fixed", "win", Some("win@v1")))
+            .await
+            .unwrap();
+        let latest = create(&pool, input("Latest", "win", None)).await.unwrap();
+        let other = create(&pool, input("Other", "other", None)).await.unwrap();
+        let default = default_group_id(&pool).await.unwrap().unwrap();
+
+        // (group, follows it) -> what a save means, and what may be moved.
+        for (group, follows, reach, moved) in [
+            (&fixed.id, false, None, None),
+            (&latest.id, true, Some(SnapshotReach::Latest), None),
+            (&other.id, true, Some(SnapshotReach::OtherImage), None),
+            (&default, true, Some(SnapshotReach::Latest), None),
+            (&fixed.id, true, Some(SnapshotReach::Fixed), Some("Fixed")),
+        ] {
+            set_client_group(&pool, "c", Some(group), follows)
+                .await
+                .unwrap();
+            let rollout = snapshot_rollout(&pool, "c", "win").await.unwrap();
+            assert_eq!(rollout.group.map(|group| group.reach), reach);
+            assert_eq!(rollout.latest_groups, ["Default", "Latest"]);
+            assert_eq!(
+                use_client_snapshot_for_group(&pool, "c")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                moved
+            );
+        }
+        assert_eq!(
+            view(&pool, &fixed.id).await.unwrap().snapshot.as_deref(),
+            Some("win@v2")
+        );
     }
 }
