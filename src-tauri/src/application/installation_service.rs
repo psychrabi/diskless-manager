@@ -26,6 +26,11 @@ mod winpe_assets;
 pub struct CreateInstallation {
     pub recipe: String,
     #[serde(default)]
+    pub capture_windows: bool,
+    pub raw_capture_source: Option<String>,
+    #[serde(default)]
+    pub raw_capture_sparse: bool,
+    #[serde(default)]
     pub media_id: String,
     pub image_name: Option<String>,
     pub size_gb: Option<u64>,
@@ -619,20 +624,25 @@ impl InstallationService {
         if request.recipe == "interactive" {
             self.ensure_assigned_volume_unmounted(&client).await?;
         }
-        let media_id = if request.media_id.is_empty() {
-            client
-                .installer_media_id
-                .as_deref()
-                .context("select installer media")?
+        let media = if request.capture_windows {
+            None
         } else {
-            request.media_id.as_str()
+            let media_id = if request.media_id.is_empty() {
+                client
+                    .installer_media_id
+                    .as_deref()
+                    .context("select installer media")?
+            } else {
+                request.media_id.as_str()
+            };
+            Some(
+                self.state
+                    .installer_media_service()
+                    .await
+                    .verify_integrity(media_id)
+                    .await?,
+            )
         };
-        let media = self
-            .state
-            .installer_media_service()
-            .await
-            .verify_integrity(media_id)
-            .await?;
         let source = match (&request.source_image_id, &request.source_snapshot) {
             (Some(image), Some(snapshot)) => Some(
                 self.state
@@ -643,8 +653,14 @@ impl InstallationService {
             ),
             _ => None,
         };
-        self.prerequisites(&request.recipe, &client, &media, source.is_some())
-            .await?;
+        if request.raw_capture_source.is_some() {
+            self.prerequisites("ubuntu", &client, media.as_ref(), false)
+                .await?;
+            self.prerequisites("windows", &client, None, false).await?;
+        } else {
+            self.prerequisites(&request.recipe, &client, media.as_ref(), source.is_some())
+                .await?;
+        }
         let assigned = self
             .state
             .application
@@ -744,8 +760,8 @@ impl InstallationService {
             client_id: id.to_owned(),
             kind: kind.to_owned(),
             recipe: request.recipe.clone(),
-            media_id: media.id,
-            media_checksum: media.checksum,
+            media_id: media.as_ref().map(|media| media.id.clone()),
+            media_checksum: media.as_ref().map(|media| media.checksum.clone()),
             image_name: Some(shown_name),
             size_gb: Some(i64::try_from(size_gb)?),
             prior_master: Some(client.master.clone()),
@@ -757,7 +773,7 @@ impl InstallationService {
             token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             config_json: json!({"username":request.username,"password_hash":request.password_hash,
                 "profile":request.profile.as_ref(),
-                "adapt_existing":source.is_some(), "source_image_id":source.as_ref().map(|image| &image.id),
+                "capture_windows":request.capture_windows, "raw_capture_source":request.raw_capture_source, "raw_capture_sparse":request.raw_capture_sparse, "adapt_existing":source.is_some(), "source_image_id":source.as_ref().map(|image| &image.id),
                 "source_image_name":source.as_ref().map(|image| &image.name), "source_snapshot":request.source_snapshot,
                 "publish_snapshot":release,
                 "shared_boot_nic_groups":request.shared_boot_nic_groups,
@@ -857,18 +873,19 @@ impl InstallationService {
                 .await?;
             return Err(error).context("failed to record session draft size");
         }
-        let target = IscsiTargetSpec::with_luns(
-            &target_iqn,
-            vec![
-                IscsiLunSpec::new(0, format!("install_{short}"), &draft.path),
-                IscsiLunSpec::readonly_file(
-                    1,
-                    format!("install_media_{short}"),
-                    media.managed_path,
-                ),
-            ],
-        )?;
-        let mut target = target;
+        let mut luns = vec![IscsiLunSpec::new(
+            0,
+            format!("install_{short}"),
+            &draft.path,
+        )];
+        if let Some(media) = media.filter(|_| request.raw_capture_source.is_none()) {
+            luns.push(IscsiLunSpec::readonly_file(
+                1,
+                format!("install_media_{short}"),
+                media.managed_path,
+            ));
+        }
+        let mut target = IscsiTargetSpec::with_luns(&target_iqn, luns)?;
         target.initiator_iqn = Some(crate::infrastructure::pxe::client_initiator_iqn(
             &client.name,
         ));
@@ -1037,7 +1054,7 @@ impl InstallationService {
         &self,
         recipe: &str,
         c: &Client,
-        media: &crate::persistence::InstallerMedia,
+        media: Option<&crate::persistence::InstallerMedia>,
         adapt_existing: bool,
     ) -> Result<()> {
         use crate::persistence::InstallerMediaType;
@@ -1049,17 +1066,20 @@ impl InstallationService {
             "unattended recipes support UEFI amd64 only; use interactive mode for BIOS"
         );
         if recipe == "windows" {
-            ensure!(
-                media.media_type == InstallerMediaType::WindowsIso,
-                "Windows unattended requires cataloged Windows ISO media"
-            );
             let root =
                 PathBuf::from(&self.state.settings.read().await.http.root_dir).join("boot/winpe");
             winpe_assets::validate(&root).await?;
-            if !adapt_existing {
-                installation::member_size(&media.managed_path, "sources/install.wim").await?;
+            if let Some(media) = media {
+                ensure!(
+                    media.media_type == InstallerMediaType::WindowsIso,
+                    "Windows unattended requires cataloged Windows ISO media"
+                );
+                if !adapt_existing {
+                    installation::member_size(&media.managed_path, "sources/install.wim").await?;
+                }
             }
         } else {
+            let media = media.context("installation media missing")?;
             ensure!(
                 media.media_type == InstallerMediaType::LinuxIso,
                 "Linux unattended requires cataloged Linux ISO media"
@@ -1201,17 +1221,21 @@ impl InstallationService {
             c.ip.to_string() == s.source_ip && c.pxe_mode.as_str() == s.firmware,
             "installation client boot identity changed; recovery required"
         );
-        let media = self
-            .state
-            .application
-            .installer_media
-            .get(&s.media_id)
-            .await?
-            .context("installation media missing")?;
-        ensure!(
-            media.checksum == s.media_checksum,
-            "installation media revision changed"
-        );
+        if let Some(media_id) = &s.media_id {
+            let media = self
+                .state
+                .application
+                .installer_media
+                .get(media_id)
+                .await?
+                .context("installation media missing")?;
+            ensure!(
+                s.media_checksum.as_deref() == Some(media.checksum.as_str()),
+                "installation media revision changed"
+            );
+        } else {
+            ensure!(s.captures_windows(), "installation media missing");
+        }
         ensure!(
             self.disk_bytes(
                 s.draft_image_id
@@ -1293,6 +1317,22 @@ impl InstallationService {
             .lock_client(&first.client_id)
             .await;
         let s = self.authorize(id, token, ip).await?;
+        if r.state == "sparse_capture_started" {
+            return self.repository.begin_sparse_capture(&s).await;
+        }
+        if r.state == "raw_captured" {
+            if s.raw_capture_source().is_some()
+                && !s.raw_capture_pending()
+                && s.state == "installing"
+            {
+                return Ok(());
+            }
+            return self.repository.complete_raw_capture(&s).await;
+        }
+        ensure!(
+            !s.raw_capture_pending() || matches!(r.state.as_str(), "installing" | "failed"),
+            "complete the raw disk copy before preparing Windows"
+        );
         if r.state == "installed" {
             ensure!(
                 s.kind == "factory" && matches!(s.state.as_str(), "installing" | "adapting"),
@@ -1714,8 +1754,18 @@ impl InstallationService {
                 });
                 context.boot_with_wim(boot_wim, console.as_ref())
             }
-            "startnet.cmd" if s.recipe == "windows" => context.windows_startnet(),
-            "install.ps1" if s.recipe == "windows" => context.windows_script(),
+            "raw-capture.sh" if s.raw_capture_pending() => context.raw_capture_script(),
+            "disk-gate.sh" if s.raw_capture_pending() => context.linux_gate(),
+            "user-data" if s.raw_capture_pending() => context.raw_capture_cloud_config(),
+            "meta-data" if s.raw_capture_pending() => {
+                format!("instance-id: raw-capture-{}\n", s.id)
+            }
+            "startnet.cmd" if s.recipe == "windows" && !s.raw_capture_pending() => {
+                context.windows_startnet()
+            }
+            "install.ps1" if s.recipe == "windows" && !s.raw_capture_pending() => {
+                context.windows_script()
+            }
             "linux-finalize.sh"
                 if matches!(s.recipe.as_str(), "ubuntu" | "rhel" | "fedora" | "debian") =>
             {
@@ -1747,7 +1797,9 @@ impl InstallationService {
     ) -> Result<serde_json::Value> {
         let session = self.authorize(id, token, ip).await?;
         ensure!(
-            session.kind == "factory" && session.recipe == "windows",
+            session.kind == "factory"
+                && session.recipe == "windows"
+                && !session.raw_capture_pending(),
             "adaptation manifest is only available for Windows factory sessions"
         );
         ensure!(
@@ -1980,12 +2032,16 @@ impl InstallationService {
     ) -> Result<(axum::body::Body, Option<u64>)> {
         let s = self.authorize(id, token, ip).await?;
         let c = self.client(&s.client_id).await?;
-        if asset == "media.iso" && s.recipe == "ubuntu" {
+        if asset == "media.iso" && (s.recipe == "ubuntu" || s.raw_capture_pending()) {
             let media = self
                 .state
                 .application
                 .installer_media
-                .get(&s.media_id)
+                .get(
+                    s.media_id
+                        .as_deref()
+                        .context("installation media missing")?,
+                )
                 .await?
                 .context("installation media missing")?;
             let file = tokio::fs::File::open(media.managed_path).await?;
@@ -2002,12 +2058,23 @@ impl InstallationService {
             });
             return Ok((axum::body::Body::from_stream(stream), Some(size)));
         }
-        if let Some(member) = installation::media_member(&s.recipe, asset) {
+        let media_recipe = if s.raw_capture_pending() {
+            "ubuntu"
+        } else {
+            &s.recipe
+        };
+        if let Some(member) = installation::media_member(media_recipe, asset)
+            .filter(|_| s.raw_capture_source().is_none() || s.raw_capture_pending())
+        {
             let media = self
                 .state
                 .application
                 .installer_media
-                .get(&s.media_id)
+                .get(
+                    s.media_id
+                        .as_deref()
+                        .context("installation media missing")?,
+                )
                 .await?
                 .context("installation media missing")?;
             let (body, size) = installation::member_body(&media.managed_path, &member).await?;
@@ -2021,6 +2088,7 @@ impl InstallationService {
 }
 pub(crate) fn winpe_console_active(session: &InstallationSession) -> bool {
     session.recipe == "windows"
+        && !session.raw_capture_pending()
         && !session.legacy
         && session.closed_at.is_none()
         && matches!(session.state.as_str(), "installing" | "adapting")
@@ -2066,6 +2134,38 @@ fn constant_token_eq(a: &str, b: &str) -> bool {
         == 0
 }
 fn validate_request(r: &CreateInstallation) -> Result<()> {
+    ensure!(
+        !r.raw_capture_sparse || r.raw_capture_source.is_some(),
+        "sparse NTFS copying requires whole-disk capture"
+    );
+    if let Some(source) = r.raw_capture_source.as_deref() {
+        ensure!(
+            r.recipe == "windows" && !r.capture_windows && !r.media_id.is_empty()
+                && r.source_image_id.is_none() && r.source_snapshot.is_none()
+                && r.username.is_none() && r.password_hash.is_none() && r.size_gb.is_some(),
+            "raw capture requires Ubuntu live media, an explicit draft size, and no other intake method"
+        );
+        ensure!(
+            (1..=200).contains(&source.len())
+                && !source.starts_with('.')
+                && !source.contains("-part")
+                && source.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'_' | b'-' | b'.' | b':')),
+            "raw capture requires the whole-disk name from /dev/disk/by-id"
+        );
+    }
+    if r.capture_windows {
+        ensure!(
+            r.recipe == "windows" && r.media_id.is_empty()
+                && r.source_image_id.is_none() && r.source_snapshot.is_none()
+                && r.username.is_none() && r.password_hash.is_none(),
+            "capture requires a Windows session without installer media, an adaptation source, or unattended credentials"
+        );
+        ensure!(
+            r.size_gb.is_some(),
+            "capture requires an explicit draft size"
+        );
+    }
     match (&r.source_image_id, &r.source_snapshot) {
         (None, None) => {}
         (Some(image), Some(snapshot)) => {
@@ -2334,6 +2434,9 @@ mod tests {
     fn requests_require_erasure_confirmation_and_do_not_accept_plaintext_or_yaml_injection() {
         let mut r = CreateInstallation {
             recipe: "ubuntu".into(),
+            capture_windows: false,
+            raw_capture_source: None,
+            raw_capture_sparse: false,
             media_id: "media-a".into(),
             image_name: Some("factory-image".into()),
             size_gb: Some(20),
@@ -2500,7 +2603,7 @@ mod tests {
             updated_at: Utc::now(),
         };
         assert!(service
-            .prerequisites("windows", &client, &media, true)
+            .prerequisites("windows", &client, Some(&media), true)
             .await
             .is_err());
         let winpe = root.path().join("boot/winpe");
@@ -2528,16 +2631,16 @@ mod tests {
         .await
         .unwrap();
         service
-            .prerequisites("windows", &client, &media, true)
+            .prerequisites("windows", &client, Some(&media), true)
             .await
             .unwrap();
         assert!(service
-            .prerequisites("windows", &client, &media, false)
+            .prerequisites("windows", &client, Some(&media), false)
             .await
             .is_err());
         media.media_type = crate::persistence::InstallerMediaType::WinPe;
         assert!(service
-            .prerequisites("windows", &client, &media, true)
+            .prerequisites("windows", &client, Some(&media), true)
             .await
             .is_err());
     }

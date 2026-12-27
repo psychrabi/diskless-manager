@@ -67,7 +67,7 @@ pub async fn list(
             .events(&session.id)
             .await
             .map_err(service_error)?;
-        result.push(json!({"console_available":winpe_console_active(&session),"session":session,"events":events,"actions":actions}));
+        result.push(json!({"console_available":winpe_console_active(&session),"capture_windows":session.captures_windows(),"raw_capture":session.raw_capture_source().is_some(),"session":session,"events":events,"actions":actions}));
     }
     Ok(Json(json!(result)))
 }

@@ -10,8 +10,8 @@ pub struct InstallationSession {
     pub client_id: String,
     pub kind: String,
     pub recipe: String,
-    pub media_id: String,
-    pub media_checksum: String,
+    pub media_id: Option<String>,
+    pub media_checksum: Option<String>,
     /// What the session publishes: an image name, or `image@snapshot` for an
     /// adaptation that adds to its source image.
     pub image_name: Option<String>,
@@ -56,6 +56,40 @@ pub struct InstallationSession {
     pub master: String,
     #[serde(skip)]
     pub expires_at: String,
+}
+
+impl InstallationSession {
+    pub fn raw_capture_pending(&self) -> bool {
+        self.raw_capture_source().is_some() && !self.capture_flag("raw_capture_complete")
+    }
+
+    pub fn raw_capture_sparse(&self) -> bool {
+        self.raw_capture_source().is_some() && self.capture_flag("raw_capture_sparse")
+    }
+
+    fn capture_flag(&self, key: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(&self.config_json)
+            .ok()
+            .and_then(|config| config[key].as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn raw_capture_source(&self) -> Option<String> {
+        if self.recipe != "windows" {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&self.config_json)
+            .ok()
+            .and_then(|config| config["raw_capture_source"].as_str().map(str::to_owned))
+    }
+
+    pub fn captures_windows(&self) -> bool {
+        self.recipe == "windows"
+            && serde_json::from_str::<serde_json::Value>(&self.config_json)
+                .ok()
+                .and_then(|config| config["capture_windows"].as_bool())
+                == Some(true)
+    }
 }
 
 #[derive(FromRow, Serialize)]
@@ -405,6 +439,47 @@ impl InstallationRepository {
         Ok(())
     }
     /// CAS keeps stale concurrent reports from reverting progress or resurrecting a cancelled operation.
+    /// Claim the fresh draft before writing any sparse ranges. A lost reply
+    /// also consumes the claim because the server cannot establish what was written.
+    pub async fn begin_sparse_capture(&self, session: &InstallationSession) -> Result<()> {
+        anyhow::ensure!(
+            session.raw_capture_pending()
+                && session.raw_capture_sparse()
+                && session.state == "installing"
+                && !session.capture_flag("sparse_capture_started"),
+            "sparse capture requires a fresh draft"
+        );
+        let changed = sqlx::query(
+            "UPDATE installation_sessions SET config_json=json_set(config_json,'$.sparse_capture_started',json('true')),updated_at=? WHERE id=? AND state='installing' AND closed_at IS NULL AND config_json=? AND updated_at=?",
+        ).bind(Utc::now().to_rfc3339()).bind(&session.id).bind(&session.config_json)
+            .bind(&session.updated_at).execute(&self.pool).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "sparse capture session changed");
+        Ok(())
+    }
+
+    /// Advance from the Linux copy to WinPE without releasing draft ownership.
+    pub async fn complete_raw_capture(&self, session: &InstallationSession) -> Result<()> {
+        anyhow::ensure!(
+            session.raw_capture_pending()
+                && session.state == "installing"
+                && (!session.raw_capture_sparse()
+                    || session.capture_flag("sparse_capture_started")),
+            "raw capture is not active"
+        );
+        let now = Utc::now();
+        let deadline = (now + chrono::Duration::minutes(30)).to_rfc3339();
+        let now = now.to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE installation_sessions SET config_json=json_set(config_json,'$.raw_capture_complete',json('true')), phase_deadline=?, updated_at=? WHERE id=? AND state='installing' AND closed_at IS NULL AND config_json=? AND updated_at=?",
+        ).bind(deadline).bind(&now).bind(&session.id).bind(&session.config_json).bind(&session.updated_at).execute(&mut *tx).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "raw capture session changed");
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'installing',?,'Whole-disk copy complete; booting WinPE to prepare Windows','client',?)")
+            .bind(&session.id).bind(session.progress).bind(&now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn transition(
         &self,
         s: &InstallationSession,
@@ -608,8 +683,8 @@ mod tests {
             client_id: "client-a".into(),
             kind: "factory".into(),
             recipe: "ubuntu".into(),
-            media_id: "media-a".into(),
-            media_checksum: "checksum-a".into(),
+            media_id: Some("media-a".into()),
+            media_checksum: Some("checksum-a".into()),
             draft_image_id: Some("image-a".into()),
             prior_master: Some("pool/image-a".into()),
             target_iqn: "iqn.example:client-a".into(),

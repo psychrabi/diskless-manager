@@ -7,6 +7,7 @@ pub mod installation;
 mod ipxe;
 pub mod linux_client_tools;
 pub mod live_boot;
+pub(crate) mod microsoft_nic_catalog;
 pub mod nic_inventory;
 pub mod nvmeof;
 pub mod proxy;

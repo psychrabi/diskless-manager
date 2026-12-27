@@ -7,9 +7,13 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use uuid::Uuid;
+
+static CATALOG_MUTATION: Mutex<()> = Mutex::new(());
 
 const MEDIA_DIR: &str = "pxe/network-drivers";
 const DRIVERS_DIR: &str = "drivers";
@@ -178,24 +182,66 @@ impl NetworkDriverInjectionPlugin {
 
     pub fn import_zip(&self, source: impl AsRef<Path>) -> Result<NetworkDriverPackage> {
         let source = source.as_ref();
-        if !source.is_file() {
-            bail!("driver archive does not exist: {}", source.display());
-        }
-
-        fs::create_dir_all(self.drivers_dir())?;
-
-        let id = Uuid::new_v4().to_string();
-        let package_dir = self.drivers_dir().join(&id);
-        // Private staging prevents concurrent access to untrusted extracted files.
-        let staging = tempfile::Builder::new()
-            .prefix(".import-")
-            .tempdir_in(self.media_dir())?;
-        let temp_dir = staging.path();
-
-        let result = (|| -> Result<NetworkDriverPackage> {
+        self.import_package(Uuid::new_v4(), |destination| {
+            if !source.is_file() {
+                bail!("driver archive does not exist: {}", source.display());
+            }
             preflight_zip(source)?;
             validate_zip_paths(source)?;
-            extract_zip(source, temp_dir)?;
+            extract_zip(source, destination)
+        })
+    }
+
+    /// Import only bytes already verified against a pinned Microsoft CAB digest.
+    pub(super) fn import_verified_cab(
+        &self,
+        id: Uuid,
+        bytes: &[u8],
+    ) -> Result<NetworkDriverPackage> {
+        self.import_package(id, |destination| {
+            let mut archive = tempfile::NamedTempFile::new()?;
+            archive.write_all(bytes)?;
+            let output = Command::new("7z")
+                .args(["x", "-tCab", "-y", "-bd", "-bso0", "-bsp0"])
+                .arg(format!("-o{}", destination.display()))
+                .arg("--")
+                .arg(archive.path())
+                .output()
+                .context("extracting Microsoft drivers requires 7z")?;
+            if !output.status.success() {
+                bail!("could not extract the Microsoft driver CAB");
+            }
+            Ok(())
+        })
+    }
+
+    fn import_package(
+        &self,
+        id: Uuid,
+        extract: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<NetworkDriverPackage> {
+        let _guard = CATALOG_MUTATION
+            .lock()
+            .map_err(|_| anyhow::anyhow!("driver catalog mutation lock is poisoned"))?;
+        let id = id.to_string();
+        let previous_catalog = self.load_catalog()?;
+        if let Some(existing) = previous_catalog
+            .drivers
+            .iter()
+            .find(|package| package.id == id)
+        {
+            if self.package_directory(&id).is_ok() {
+                return Ok(existing.clone());
+            }
+        }
+        fs::create_dir_all(self.drivers_dir())?;
+        let package_dir = self.drivers_dir().join(&id);
+        let staging = tempfile::tempdir()?;
+        let temp_dir = staging.path();
+
+        let mut catalog_published = false;
+        let result = (|| -> Result<NetworkDriverPackage> {
+            extract(temp_dir)?;
             collect_files(temp_dir, &mut |_| {})?;
 
             let metadata = find_metadata(temp_dir)?;
@@ -321,26 +367,43 @@ impl NetworkDriverInjectionPlugin {
                 imported_at: Utc::now(),
             };
 
-            let mut catalog = self.load_catalog()?;
+            let mut catalog = previous_catalog.clone();
             catalog.drivers.retain(|existing| existing.id != package.id);
             catalog.drivers.push(package.clone());
             catalog
                 .drivers
                 .sort_by_key(|driver| driver.name.to_lowercase());
             self.save_catalog(&catalog)?;
+            catalog_published = true;
             self.rebuild_media(&catalog)?;
 
             Ok(package)
         })();
 
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&package_dir);
+        if let Err(error) = result {
+            if catalog_published {
+                self.save_catalog(&previous_catalog).with_context(|| {
+                    format!("driver media rebuild failed ({error:#}); could not restore the previous catalog")
+                })?;
+            }
+            match fs::remove_dir_all(&package_dir) {
+                Ok(()) => {}
+                Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {}
+                Err(cleanup) => {
+                    return Err(error.context(format!(
+                        "could not remove the staged driver package: {cleanup}"
+                    )))
+                }
+            }
+            return Err(error);
         }
-
         result
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
+        let _guard = CATALOG_MUTATION
+            .lock()
+            .map_err(|_| anyhow::anyhow!("driver catalog mutation lock is poisoned"))?;
         let mut catalog = self.load_catalog()?;
         let before = catalog.drivers.len();
         catalog.drivers.retain(|driver| driver.id != id);
@@ -360,6 +423,9 @@ impl NetworkDriverInjectionPlugin {
     }
 
     pub fn rebuild(&self) -> Result<DriverInjectionStatus> {
+        let _guard = CATALOG_MUTATION
+            .lock()
+            .map_err(|_| anyhow::anyhow!("driver catalog mutation lock is poisoned"))?;
         let catalog = self.load_catalog()?;
         self.rebuild_media(&catalog)?;
         self.status()
@@ -543,10 +609,19 @@ endlocal
         let mut catalog = catalog.clone();
         catalog.version = 2;
         let content = serde_json::to_string_pretty(&catalog)?;
-        fs::write(self.catalog_path(), format!("{content}\n"))?;
-
+        let mut index = tempfile::NamedTempFile::new_in(self.media_dir())?;
+        writeln!(index, "{content}")?;
+        let manifest_file = tempfile::NamedTempFile::new_in(self.media_dir())?;
         let manifest = DriverManifest::from_packages(&catalog.drivers);
-        manifest.write(&self.media_dir().join(MANIFEST_FILE))?;
+        manifest.write(manifest_file.path())?;
+        manifest_file
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        index
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        manifest_file.persist(self.media_dir().join(MANIFEST_FILE))?;
+        index.persist(self.catalog_path())?;
         Ok(())
     }
 
@@ -562,13 +637,13 @@ endlocal
         fs::write(self.startnet_path(), self.startnet_script())?;
 
         let iso_path = self.iso_path();
-        if iso_path.exists() {
-            fs::remove_file(&iso_path)?;
-        }
-
         if catalog.drivers.is_empty() {
+            if iso_path.exists() {
+                fs::remove_file(&iso_path)?;
+            }
             return Ok(());
         }
+        let pending_iso = tempfile::NamedTempFile::new_in(&self.root_dir)?;
 
         let xorriso = find_executable("xorriso")
             .or_else(|| find_executable("genisoimage"))
@@ -582,13 +657,13 @@ endlocal
         let output = if xorriso.file_name() == Some(OsStr::new("xorriso")) {
             Command::new(&xorriso)
                 .args(["-as", "mkisofs", "-J", "-R", "-V", VOLUME_LABEL, "-o"])
-                .arg(&iso_path)
+                .arg(pending_iso.path())
                 .arg(self.media_dir())
                 .output()
         } else {
             Command::new(&xorriso)
                 .args(["-J", "-R", "-V", VOLUME_LABEL, "-o"])
-                .arg(&iso_path)
+                .arg(pending_iso.path())
                 .arg(self.media_dir())
                 .output()
         }
@@ -601,6 +676,10 @@ endlocal
             );
         }
 
+        pending_iso
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        pending_iso.persist(iso_path)?;
         Ok(())
     }
 }
@@ -1042,6 +1121,18 @@ mod tests {
 
         assert_eq!(package.associated_service_names, ["NetKVM"]);
         assert_eq!(package.service_name.as_deref(), Some("NetKVM"));
+    }
+
+    #[test]
+    fn failed_driver_media_build_restores_the_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("nic.zip");
+        write_zip(&archive, &[("nic.inf", NETWORK_INF), ("nic.cat", b"cat")]);
+        let plugin = NetworkDriverInjectionPlugin::new(root.path().join("media"));
+        fs::create_dir_all(plugin.iso_path()).unwrap();
+        assert!(plugin.import_zip(&archive).is_err());
+        assert!(plugin.list().unwrap().is_empty());
+        assert_eq!(fs::read_dir(plugin.drivers_dir()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]

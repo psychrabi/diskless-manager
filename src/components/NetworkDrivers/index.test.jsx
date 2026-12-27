@@ -46,3 +46,15 @@ it("reports a failed deletion and keeps the package visible", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("Driver media could not be updated");
   expect(screen.getByText("Example NIC")).toBeInTheDocument();
 });
+
+it("refreshes the catalog and shows failures from a partial Microsoft import", async () => {
+  apiRequest
+    .mockResolvedValueOnce({ packages: [{ id: "intel" }], failures: ["Realtek: unavailable"] })
+    .mockResolvedValueOnce([{ id: "intel", name: "Intel" }]);
+  render(<NetworkDrivers />);
+  await screen.findByText("Example NIC");
+  fireEvent.click(screen.getByRole("button", { name: "Import from Microsoft" }));
+  expect(await screen.findByText("Intel")).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("Realtek: unavailable");
+  expect(apiRequest).toHaveBeenCalledWith("/api/pxe/network-drivers/common", { method: "POST" });
+});

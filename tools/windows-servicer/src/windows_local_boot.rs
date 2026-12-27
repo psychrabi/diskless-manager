@@ -214,6 +214,8 @@ mod tests {
             existing_services: services.clone(),
             driver_services: services.into_iter().filter(|s| s != "MSiSCSI").collect(),
             driver_boot_flags: BTreeMap::from([("e1gexpress".into(), 4)]),
+            netadaptercx_nic_services: Default::default(),
+            netadaptercx_has_group: false,
             hive_dirty: false,
             msiscsi_image_path: None,
             wfp_lwf_start: Some(3),

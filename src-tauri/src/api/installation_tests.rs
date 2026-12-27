@@ -672,6 +672,240 @@ async fn interactive_iso_creates_target_before_verifying_readonly_file_lun() {
     assert!(fixture.iscsi.file_lun_verified.load(Ordering::SeqCst));
 }
 
+async fn install_fake_winpe_assets(fixture: &Fixture) {
+    let winpe = fixture_root(fixture).await.join("boot/winpe");
+    std::fs::create_dir_all(&winpe).unwrap();
+    for asset in ["wimboot", "boot.sdi"] {
+        std::fs::write(winpe.join(asset), b"synthetic").unwrap();
+    }
+    let mut bcd = r"\Boot\boot.wim\Boot\boot.sdi"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    bcd.resize(128, 0);
+    std::fs::write(winpe.join("BCD"), bcd).unwrap();
+    let mut wim = b"MSWIM\0".to_vec();
+    wim.resize(1024 * 1024 + 64, 0);
+    std::fs::write(winpe.join("boot.wim"), wim).unwrap();
+    std::fs::write(
+        winpe.join("installer-v1.json"),
+        br#"{"architecture":"amd64","powershell":true,"storage_wmi":true}"#,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn physical_windows_capture_prepares_private_draft_without_installer_media() {
+    let fixture = fixture().await;
+    install_fake_winpe_assets(&fixture).await;
+
+    let (status, session) = fixture
+        .management(
+            "POST",
+            &format!("/api/clients/{}/installation-sessions", fixture.client_id),
+            Some(json!({
+                "recipe": "windows",
+                "capture_windows": true,
+                "size_gb": 80,
+                "image_name": "reference-windows",
+                "confirm_erase": true
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["state"], "waiting");
+    assert!(session["media_id"].is_null());
+    assert!(session["published_image_id"].is_null());
+    {
+        let target = fixture.iscsi.target.lock().unwrap();
+        let luns = &target.as_ref().unwrap().luns;
+        assert_eq!(luns.len(), 1);
+        assert_eq!(luns[0].lun, 0);
+    }
+    let id = session["id"].as_str().unwrap();
+    let token: String = sqlx::query_scalar("SELECT token FROM installation_sessions WHERE id=?")
+        .bind(id)
+        .fetch_one(&fixture.state.db_pool)
+        .await
+        .unwrap();
+    let base = format!("/api/installer/{id}/{token}");
+    let (status, script) = fixture
+        .scoped_get(&format!("{base}/install.ps1"), CLIENT_IP)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{script}");
+    assert!(script.contains("$CaptureWindows = $true"));
+    assert!(script.contains("/Capture-Image"));
+    assert!(script.contains("/Apply-Image"));
+    assert_eq!(
+        fixture
+            .scoped_get(&format!("{base}/install.ps1"), "192.0.2.99")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn raw_capture_hands_off_to_winpe_only_after_scoped_copy_completion() {
+    raw_capture_handoff(false).await;
+}
+
+#[tokio::test]
+async fn sparse_raw_capture_claims_its_draft_exactly_once() {
+    raw_capture_handoff(true).await;
+}
+
+async fn raw_capture_handoff(sparse: bool) {
+    let fixture = fixture().await;
+    install_fake_winpe_assets(&fixture).await;
+    let root = fixture_root(&fixture).await;
+    let files = root.join("raw-capture-iso");
+    std::fs::create_dir_all(files.join(".disk")).unwrap();
+    std::fs::create_dir_all(files.join("casper")).unwrap();
+    std::fs::write(files.join(".disk/info"), b"Ubuntu-Server 24.04 LTS amd64\n").unwrap();
+    std::fs::write(files.join("casper/vmlinuz"), b"synthetic kernel").unwrap();
+    std::fs::write(files.join("casper/initrd"), b"synthetic initrd").unwrap();
+    let iso = root.join("installer-media/media-linux.iso");
+    let output = std::process::Command::new("xorriso")
+        .args(["-as", "mkisofs", "-quiet", "-r", "-J", "-o"])
+        .arg(&iso)
+        .arg(&files)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let bytes = std::fs::read(&iso).unwrap();
+    sqlx::query(
+        "UPDATE installer_media SET managed_path=?, byte_size=?, checksum=? WHERE id='media-linux'",
+    )
+    .bind(iso.to_str().unwrap())
+    .bind(i64::try_from(bytes.len()).unwrap())
+    .bind(format!("{:x}", Sha256::digest(&bytes)))
+    .execute(&fixture.state.db_pool)
+    .await
+    .unwrap();
+    let (status, created) = fixture
+        .management(
+            "POST",
+            &format!("/api/clients/{}/installation-sessions", fixture.client_id),
+            Some(json!({"recipe":"windows", "raw_capture_source":"nvme-eui.0025380000000000",
+                "raw_capture_sparse":sparse, "media_id":"media-linux", "size_gb":32, "image_name":"raw-reference", "confirm_erase":true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["state"], "waiting");
+    {
+        let target = fixture.iscsi.target.lock().unwrap();
+        let luns = &target.as_ref().unwrap().luns;
+        assert_eq!(luns.len(), 1);
+        assert_eq!(luns[0].lun, 0);
+    }
+    let id = created["id"].as_str().unwrap();
+    let token: String = sqlx::query_scalar("SELECT token FROM installation_sessions WHERE id=?")
+        .bind(id)
+        .fetch_one(&fixture.state.db_pool)
+        .await
+        .unwrap();
+    let base = format!("/api/installer/{id}/{token}");
+    let (status, boot) = fixture.scoped_get(&format!("{base}/boot"), CLIENT_IP).await;
+    assert_eq!(status, StatusCode::OK, "{boot}");
+    assert!(boot.contains("boot=casper"));
+    let (status, script) = fixture
+        .scoped_get(&format!("{base}/raw-capture.sh"), CLIENT_IP)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{script}");
+    assert!(script.contains("SOURCE='/dev/disk/by-id/nvme-eui.0025380000000000'"));
+    assert!(script.contains("blockdev --setro"));
+    assert!(script.contains(if sparse { "SPARSE='1'" } else { "SPARSE='0'" }));
+    assert!(script.contains("dd if=\"$SOURCE_DISK\" of=\"$TARGET_DISK\""));
+    assert_ne!(
+        fixture
+            .scoped_get(&format!("{base}/install.ps1"), CLIENT_IP)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let report = format!("{base}/report");
+    let premature = json!({"state":"installed","progress":88,"message":"premature completion"});
+    assert_eq!(
+        fixture.scoped(&report, CLIENT_IP, Some(premature)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let started = json!({"state":"installing","progress":10,"message":"target verified"});
+    assert_eq!(
+        fixture.scoped(&report, CLIENT_IP, Some(started)).await.0,
+        StatusCode::OK
+    );
+    let copied = json!({"state":"raw_captured","progress":10,"message":"copy complete"});
+    let claim = json!({"state":"sparse_capture_started","progress":10,"message":"claim draft"});
+    if sparse {
+        // A sparse copy cannot complete until it has claimed the draft.
+        assert_ne!(
+            fixture
+                .scoped(&report, CLIENT_IP, Some(copied.clone()))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            fixture
+                .scoped(&report, CLIENT_IP, Some(claim.clone()))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    // Rebooting into an interrupted sparse copy must not reuse the draft, and
+    // a full copy has nothing to claim.
+    assert_ne!(
+        fixture.scoped(&report, CLIENT_IP, Some(claim)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture
+            .scoped(&report, "192.0.2.99", Some(copied.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fixture
+            .scoped(&report, CLIENT_IP, Some(copied.clone()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture.scoped(&report, CLIENT_IP, Some(copied)).await.0,
+        StatusCode::OK
+    );
+
+    let (status, boot) = fixture.scoped_get(&format!("{base}/boot"), CLIENT_IP).await;
+    assert_eq!(status, StatusCode::OK, "{boot}");
+    assert!(boot.contains("wimboot") && boot.contains("service-image.ps1"));
+    let (status, script) = fixture
+        .scoped_get(&format!("{base}/install.ps1"), CLIENT_IP)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{script}");
+    assert!(script.contains("$RawCapture = $true"));
+    assert!(script.contains("$AdaptExisting = $true"));
+    assert_ne!(
+        fixture
+            .scoped_get(&format!("{base}/raw-capture.sh"), CLIENT_IP)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let session = crate::persistence::repositories::installation::InstallationRepository::new(
+        fixture.state.db_pool.clone(),
+    )
+    .get(id)
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(session.state, "installing");
+    assert!(session.published_image_id.is_none());
+}
+
 #[tokio::test]
 async fn missing_writeback_does_not_block_factory_prerequisite_checks() {
     let fixture = fixture().await;
@@ -1213,6 +1447,7 @@ async fn unattended_linux_payloads_are_recipe_scoped_and_token_bound() {
     assert_eq!(status, StatusCode::OK);
     assert!(finalize.contains("/api/pxe/installation-verifications"));
     assert!(finalize.contains("diskless-verify-boot.service"));
+    assert!(finalize.contains("--retry 3 --retry-connrefused"));
     assert!(finalize.contains("systemctl poweroff --no-block"));
     assert!(!finalize.contains("python3"));
     assert!(!finalize.contains("$6$salt$"));
@@ -1876,6 +2111,25 @@ async fn windows_boot_payload_uses_the_plain_http_boot_server() {
     assert!(
         !script.contains("https://"),
         "WinPE payloads must stay on the plain HTTP vhost: {script}"
+    );
+}
+
+#[tokio::test]
+async fn linux_client_download_serves_the_published_file() {
+    let fixture = fixture().await;
+    let path =
+        crate::infrastructure::pxe::linux_client_tools::program_path(&fixture_root(&fixture).await);
+    let url = "/api/pxe/diskless-client/download";
+    assert_eq!(
+        fixture.scoped_get_bytes(url, CLIENT_IP).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let program = vec![0xA5; 200 * 1024];
+    std::fs::write(path, &program).unwrap();
+    assert_eq!(
+        fixture.scoped_get_bytes(url, CLIENT_IP).await,
+        (StatusCode::OK, program)
     );
 }
 

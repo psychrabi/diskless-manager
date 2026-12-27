@@ -7,6 +7,8 @@ $ExpectedIqn = '@@IQN@@'
 $ExpectedBootMac = '@@BOOT_NIC_MAC@@'
 $ExpectedBytes = [UInt64]'@@BYTES@@'
 $AdaptExisting = @@ADAPT_EXISTING@@
+$CaptureWindows = @@CAPTURE_WINDOWS@@
+$RawCapture = @@RAW_CAPTURE@@
 $Portal = '@@PORTAL@@'
 $InitiatorIqn = '@@INITIATOR@@'
 $ChapUser = '@@CHAP_USER@@'
@@ -53,6 +55,29 @@ function Get-FirmwareIbftMac([string]$Path) {
 function Report([string]$State, [int]$Progress, [string]$Message) {
     Invoke-RestMethod -Uri "$Base/report" -Method Post -ContentType 'application/json' -Body (@{state=$State;progress=$Progress;message=$Message} | ConvertTo-Json -Compress) | Out-Null
     if ($OperatorGui) { Write-Output "DISKLESS_GUI_STATUS $Message" }
+}
+function Receive-WinPeFile([string]$Uri, [string]$Destination, [string]$Description) {
+    for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec 120 -ErrorAction Stop
+            return
+        } catch {
+            if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
+            $Failure = $_.Exception
+            $StatusCode = if ($Failure.Response) { [int]$Failure.Response.StatusCode } else { 0 }
+            $Transient = if ($StatusCode) {
+                $StatusCode -in @(408, 429, 500, 502, 503, 504)
+            } else {
+                $Failure -is [Net.WebException] -and $Failure.Status -in @(
+                    'Timeout', 'ConnectFailure', 'ConnectionClosed', 'KeepAliveFailure',
+                    'NameResolutionFailure', 'ReceiveFailure', 'SendFailure'
+                )
+            }
+            if (-not $Transient -or $Attempt -eq 3) { throw }
+            Write-Warning "Could not download $Description (attempt $Attempt of 3); retrying"
+            Start-Sleep -Seconds (2 * $Attempt)
+        }
+    }
 }
 function Run([string]$File, [string[]]$Arguments, [string]$Operation = $File) {
     & $File @Arguments
@@ -859,15 +884,47 @@ try {
         }
         $WindowsRoot = $Candidates[0]
     } else {
-    # Confirm the image is served before the first destructive instruction. The
-    # image itself cannot be staged on X: because WinPE's RAM disk is sized from
-    # boot.wim and has far less free space than a Windows image, so it is
-    # downloaded to the new Windows volume that was just sized for it.
-    try { $Available = Invoke-WebRequest -UseBasicParsing -Method Head -Uri "$Base/install.wim" }
-    catch { throw "install.wim is unavailable, refusing to repartition the target: $($_.Exception.Message)" }
-    if ($Available.StatusCode -ne 200) { throw "install.wim is unavailable, refusing to repartition the target ($($Available.StatusCode))" }
-    $ImageBytes = [Int64]([string]@($Available.Headers['Content-Length'])[0])
-    if ($ImageBytes -le 0) { throw 'install.wim has no size, refusing to repartition the target' }
+    if ($CaptureWindows) {
+        # Only a single Windows installation on an internal disk is eligible.
+        # The capture source is read through its existing WinPE drive letter.
+        $CaptureSources = @(foreach ($LocalDisk in Get-Disk) {
+            if ($LocalDisk.Number -eq $Disk.Number -or $LocalDisk.IsOffline -or
+                [string]$LocalDisk.BusType -notin @('SATA', 'ATA', 'NVMe', 'SAS', 'RAID')) { continue }
+            foreach ($Partition in Get-Partition -DiskNumber $LocalDisk.Number) {
+                $Letter = [string]$Partition.DriveLetter
+                if ($Letter -notmatch '^[A-WYZ]$') { continue }
+                $Root = "${Letter}:\"
+                if (Test-Path -LiteralPath (Join-Path $Root 'Windows\System32\config\SYSTEM') -PathType Leaf) {
+                    [pscustomobject]@{ DiskNumber = $LocalDisk.Number; Letter = $Letter; Root = $Root }
+                }
+            }
+        })
+        if ($CaptureSources.Count -ne 1) { throw 'Capture needs exactly one accessible Windows installation on an internal disk' }
+        $CaptureSource = $CaptureSources[0]
+        $Volume = Get-Volume -DriveLetter $CaptureSource.Letter
+        if ($Volume.FileSystem -ne 'NTFS' -or $Volume.Size -le 0) { throw 'Capture requires an accessible NTFS Windows volume' }
+        $UsedBytes = $Volume.Size - $Volume.SizeRemaining
+        if ($UsedBytes -le 0 -or $ExpectedBytes -lt (2 * $UsedBytes + 2GB)) {
+            throw 'The capture draft must hold twice the used space on the source Windows volume plus 2 GiB'
+        }
+        $UsedLetters = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name })
+        $FreeLetters = @(('E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','Y','Z') | Where-Object { $_ -notin $UsedLetters })
+        if ($FreeLetters.Count -lt 2) { throw 'Capture needs two free WinPE drive letters for the private draft' }
+        $EspDrive = $FreeLetters[0]
+        $WindowsDrive = $FreeLetters[1]
+    } else {
+        # Confirm the image is served before the first destructive instruction. The
+        # image itself cannot be staged on X: because WinPE's RAM disk is sized from
+        # boot.wim and has far less free space than a Windows image, so it is
+        # downloaded to the new Windows volume that was just sized for it.
+        try { $Available = Invoke-WebRequest -UseBasicParsing -Method Head -Uri "$Base/install.wim" }
+        catch { throw "install.wim is unavailable, refusing to repartition the target: $($_.Exception.Message)" }
+        if ($Available.StatusCode -ne 200) { throw "install.wim is unavailable, refusing to repartition the target ($($Available.StatusCode))" }
+        $ImageBytes = [Int64]([string]@($Available.Headers['Content-Length'])[0])
+        if ($ImageBytes -le 0) { throw 'install.wim has no size, refusing to repartition the target' }
+        $EspDrive = 'E'
+        $WindowsDrive = 'W'
+    }
     $Again = @(Get-TargetDisks $Sessions[0] | Where-Object { $_.Number -eq $Disk.Number -and $_.BusType -eq 'iSCSI' -and $_.Size -eq $ExpectedBytes })
     if ($Again.Count -ne 1 -or $Again[0].IsBoot -or $Again[0].IsSystem) { throw 'Target identity changed before partition' }
     $Disk | Set-Disk -IsOffline $false
@@ -881,26 +938,38 @@ try {
         'convert gpt',
         'create partition efi size=260',
         'format fs=fat32 quick',
-        'assign letter=E',
+        "assign letter=$EspDrive",
         'create partition msr size=16',
         'create partition primary',
         'format fs=ntfs quick',
-        'assign letter=W'
+        "assign letter=$WindowsDrive"
     ) -join "`r`n"
     Set-Content -LiteralPath 'X:\diskpart.txt' -Value $DpScript -Encoding Ascii
     Run 'diskpart.exe' @('/s', 'X:\diskpart.txt')
-    $EspDrive = 'E'
-    $WindowsDrive = 'W'
-    Report 'installing' 35 'Assigned target partitioned; downloading and applying Windows image index 1'
     $WindowsRoot = "${WindowsDrive}:\"
-    $ImagePath = Join-Path $WindowsRoot 'install.wim'
-    $Scratch = Join-Path $WindowsRoot 'dism-scratch'
-    New-Item -ItemType Directory -Path $Scratch -Force | Out-Null
-    # WebClient streams straight to disk; Invoke-WebRequest buffers the whole image in memory.
-    $Client = New-Object System.Net.WebClient
-    try { $Client.DownloadFile("$Base/install.wim", $ImagePath) } finally { $Client.Dispose() }
-    $Received = (Get-Item -LiteralPath $ImagePath).Length
-    if ($Received -ne $ImageBytes) { throw "install.wim download is incomplete: $Received of $ImageBytes bytes" }
+    if ($CaptureWindows) {
+        if ((Get-Partition -DriveLetter $WindowsDrive).DiskNumber -ne $Disk.Number -or
+            (Get-Partition -DriveLetter $EspDrive).DiskNumber -ne $Disk.Number -or
+            (Get-Partition -DriveLetter $CaptureSource.Letter).DiskNumber -ne $CaptureSource.DiskNumber) {
+            throw 'Capture source or private draft drive letters changed'
+        }
+        $Scratch = Join-Path $WindowsRoot ("diskless-capture-" + [Guid]::NewGuid().ToString('N'))
+        $ImagePath = Join-Path $Scratch 'capture.wim'
+        New-Item -ItemType Directory -Path $Scratch | Out-Null
+        Report 'installing' 35 'Capturing the local Windows volume into the private draft'
+        Run 'dism.exe' @('/Capture-Image',"/ImageFile:$ImagePath","/CaptureDir:$($CaptureSource.Root)",'/Name:Captured Windows','/Compress:fast',"/ScratchDir:$Scratch",'/Verify')
+        Report 'installing' 50 'Applying the captured Windows volume to the private draft'
+    } else {
+        Report 'installing' 35 'Assigned target partitioned; downloading and applying Windows image index 1'
+        $ImagePath = Join-Path $WindowsRoot 'install.wim'
+        $Scratch = Join-Path $WindowsRoot 'dism-scratch'
+        New-Item -ItemType Directory -Path $Scratch -Force | Out-Null
+        # WebClient streams straight to disk; Invoke-WebRequest buffers the whole image in memory.
+        $Client = New-Object System.Net.WebClient
+        try { $Client.DownloadFile("$Base/install.wim", $ImagePath) } finally { $Client.Dispose() }
+        $Received = (Get-Item -LiteralPath $ImagePath).Length
+        if ($Received -ne $ImageBytes) { throw "install.wim download is incomplete: $Received of $ImageBytes bytes" }
+    }
     Run 'dism.exe' @('/Apply-Image',"/ImageFile:$ImagePath",'/Index:1',"/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch",'/Verify')
     # The staged image and DISM scratch are not part of the installed system.
     Remove-Item $ImagePath -Force
@@ -917,8 +986,68 @@ try {
             if ($ServiceType -ne 1 -and $ServiceType -ne 2) { throw "$Service is not a driver service" }
             Set-ItemProperty $Key Start 0
         }
+        if ($CaptureWindows) {
+            # The captured SYSTEM hive still maps C: to the physical source.
+            $LiveMappings = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\MountedDevices')
+            if (-not $LiveMappings) { throw 'WinPE did not record the source and draft volume identities' }
+            try {
+                $SourceMapping = $LiveMappings.GetValue("\DosDevices\$($CaptureSource.Letter):")
+                $DraftMapping = $LiveMappings.GetValue("\DosDevices\${WindowsDrive}:")
+            } finally { $LiveMappings.Dispose() }
+            if ($SourceMapping -isnot [byte[]] -or $DraftMapping -isnot [byte[]]) {
+                throw 'WinPE did not record the source and draft volume identities'
+            }
+            $DraftMappings = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('DM_INSTALL_SYSTEM\MountedDevices', $true)
+            if (-not $DraftMappings) { throw 'The captured Windows volume has no saved drive mappings' }
+            try {
+                $OriginalSystem = $DraftMappings.GetValue('\DosDevices\C:')
+                if ($OriginalSystem -isnot [byte[]] -or
+                    [Convert]::ToBase64String($OriginalSystem) -ne [Convert]::ToBase64String($SourceMapping)) {
+                    throw 'Capture requires Windows installed as C: on the source volume'
+                }
+                $DraftMappings.SetValue('\DosDevices\C:', $DraftMapping, [Microsoft.Win32.RegistryValueKind]::Binary)
+            } finally { $DraftMappings.Dispose() }
+        }
     } finally { [GC]::Collect(); Run 'reg.exe' @('unload','HKLM\DM_INSTALL_SYSTEM') }
     Run 'bcdboot.exe' @("${WindowsRoot}Windows",'/s',"${EspDrive}:",'/f','UEFI')
+    }
+    if ($RawCapture) {
+        # The raw copy has new GPT IDs so the physical source can stay connected.
+        # Rebind Windows C: and build a BCD store against the draft partitions.
+        $WindowsDrive = $WindowsRoot.Substring(0, 1)
+        $Partitions = @(Get-Partition -DiskNumber $Disk.Number)
+        $Esp = @($Partitions | Where-Object { [string]$_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' })
+        if ($Esp.Count -ne 1 -or (Get-Partition -DriveLetter $WindowsDrive).DiskNumber -ne $Disk.Number) {
+            throw 'The captured draft must have exactly one EFI partition and a verified Windows volume'
+        }
+        $EspDrive = [string]$Esp[0].DriveLetter
+        if ($EspDrive -notmatch '^[A-WYZ]$') {
+            $UsedLetters = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name })
+            $EspDrive = ('E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','Y','Z' |
+                Where-Object { $_ -notin $UsedLetters } | Select-Object -First 1)
+            if (-not $EspDrive) { throw 'No drive letter is free for the captured EFI partition' }
+            $DiskPart = @("select disk $($Disk.Number)", "select partition $($Esp[0].PartitionNumber)", "assign letter=$EspDrive")
+            Set-Content -LiteralPath 'X:\raw-esp.txt' -Value $DiskPart -Encoding Ascii
+            Run 'diskpart.exe' @('/s', 'X:\raw-esp.txt')
+        }
+        $MountedEsp = Get-Partition -DriveLetter $EspDrive
+        if ($MountedEsp.DiskNumber -ne $Disk.Number -or $MountedEsp.PartitionNumber -ne $Esp[0].PartitionNumber) {
+            throw 'The captured EFI partition did not mount on the draft'
+        }
+        $DraftMapping = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\MountedDevices' -Name "\DosDevices\${WindowsDrive}:")."\DosDevices\${WindowsDrive}:"
+        if ($DraftMapping -isnot [byte[]] -or $DraftMapping.Length -eq 0) { throw 'WinPE did not record the captured draft volume identity' }
+        Run 'reg.exe' @('load','HKLM\DM_RAW_SYSTEM',"${WindowsRoot}Windows\System32\config\SYSTEM")
+        try {
+            $Mappings = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('DM_RAW_SYSTEM\MountedDevices', $true)
+            if (-not $Mappings) { throw 'Captured Windows has no mounted-device registry key' }
+            try {
+                if ($Mappings.GetValue('\DosDevices\C:') -isnot [byte[]]) {
+                    throw 'Raw capture requires Windows installed as C:'
+                }
+                $Mappings.SetValue('\DosDevices\C:', $DraftMapping, [Microsoft.Win32.RegistryValueKind]::Binary)
+            } finally { $Mappings.Dispose() }
+        } finally { Run 'reg.exe' @('unload','HKLM\DM_RAW_SYSTEM') }
+        Run 'bcdboot.exe' @("${WindowsRoot}Windows",'/s',"${EspDrive}:",'/f','UEFI','/c')
     }
     Report 'adapting' 78 'Arming the installed Windows volume for firmware iBFT boot and normal-boot verification'
     $NicInventory = @{ boot_nic_ids = $NicIds; boot_nic_mac = $NicMac }
@@ -930,7 +1059,7 @@ try {
     # with an older baked copy cannot silently service a clone with stale code.
     if ($Manifest.servicer_url) {
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri $Manifest.servicer_url -OutFile $Servicer
+            Receive-WinPeFile $Manifest.servicer_url $Servicer 'the Windows servicer'
             if ((Get-Item $Servicer).Length -ne [Int64]$Manifest.servicer_bytes) { throw 'Windows servicer size does not match the manifest' }
             $Stream = [IO.File]::OpenRead($Servicer)
             try { $Actual = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($Stream))).Replace('-','').ToLower() } finally { $Stream.Dispose() }
@@ -943,7 +1072,7 @@ try {
         throw 'WinPE shared Windows servicer is missing and the server did not advertise one'
     }
     if ($Manifest.driver_bundle_url) {
-        Invoke-WebRequest -UseBasicParsing -Uri $Manifest.driver_bundle_url -OutFile 'X:\drivers.zip'
+        Receive-WinPeFile $Manifest.driver_bundle_url 'X:\drivers.zip' 'the driver bundle'
         if ((Get-Item 'X:\drivers.zip').Length -ne [Int64]$Manifest.driver_bundle_bytes) { throw 'Driver bundle size does not match the manifest' }
         $Stream = [IO.File]::OpenRead('X:\drivers.zip')
         try { $Actual = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($Stream))).Replace('-','').ToLower() } finally { $Stream.Dispose() }
@@ -959,7 +1088,7 @@ try {
         commit = $true
         boot_arm = $Manifest.boot_arm
         reporter = $Manifest.reporter
-        prefer_installed_boot_drivers = [bool]$OperatorGui
+        prefer_installed_boot_drivers = ($OperatorGui -or $CaptureWindows -or $RawCapture)
     } | ConvertTo-Json -Depth 8 -Compress
     $AdaptRequest | & $Servicer adapt-volume | Set-Content -Path 'X:\adapt-result.json' -Encoding ASCII
     if ($LASTEXITCODE -ne 0) {
@@ -973,7 +1102,7 @@ try {
         # Installed Windows gets the desktop window beside the reporter.
         $DesktopGui = Join-Path $WindowsRoot 'Program Files\Diskless Manager\diskless-windows-servicer-gui.exe'
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri $Manifest.servicer_gui_url -OutFile $DesktopGui
+            Receive-WinPeFile $Manifest.servicer_gui_url $DesktopGui 'the Windows client window'
             if ((Get-FileHash -LiteralPath $DesktopGui -Algorithm SHA256).Hash -ne $Manifest.servicer_gui_sha256) { throw 'Windows client window checksum does not match the manifest' }
         } catch {
             Remove-Item -LiteralPath $DesktopGui -Force -ErrorAction SilentlyContinue

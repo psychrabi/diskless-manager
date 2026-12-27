@@ -266,6 +266,15 @@ running, ISC DHCP is stopped and the installed file matches saved settings.
 Regenerate, validate, reinstall and restart the proxy after changing network
 or loader settings. Disable and stop the proxy before returning to ISC DHCP.
 
+### Import common Windows network drivers
+
+In **Network Drivers**, choose **Import from Microsoft** to add common Realtek
+RTL8111/8168 and RTL8125/8126/8127 drivers and Intel I217/I218/I219 and I225/I226
+drivers to the catalog. The server needs internet access, `7z`, and a driver ISO
+builder such as `xorriso`. The server verifies each download against its pinned
+SHA-256 before importing it. Imported packages are available for selection
+during Windows image preparation.
+
 ### Windows preparation evidence
 
 In **Image Management → Prepare Windows Network-Boot Image**, check the

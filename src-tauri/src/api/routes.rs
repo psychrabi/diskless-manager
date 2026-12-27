@@ -59,9 +59,10 @@ use crate::api::handlers::{
     linux_image_builder::{build as build_linux_image, preflight as preflight_linux_image},
     logs::{clear_all_logs, clear_logs, get_logs, list_log_dates},
     network_drivers::{
-        import as import_network_driver, list as list_network_drivers,
-        rebuild as rebuild_network_drivers, remove as remove_network_driver,
-        status as network_driver_status, submit_report as submit_network_driver_report,
+        import as import_network_driver, import_common as import_common_network_drivers,
+        list as list_network_drivers, rebuild as rebuild_network_drivers,
+        remove as remove_network_driver, status as network_driver_status,
+        submit_report as submit_network_driver_report,
     },
     nvmeof::{inspect_nvmeof_boot, prepare_nvmeof_boot, remove_nvmeof_boot},
     pxe::{manage_pxe, proxy_status, select_network_drivers},
@@ -708,6 +709,10 @@ fn network_driver_routes() -> Router<AppState> {
         .route(
             "/api/pxe/network-drivers",
             get(list_network_drivers).post(import_network_driver),
+        )
+        .route(
+            "/api/pxe/network-drivers/common",
+            post(import_common_network_drivers),
         )
         .route(
             "/api/pxe/network-drivers/status",

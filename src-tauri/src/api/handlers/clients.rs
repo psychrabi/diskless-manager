@@ -1345,7 +1345,7 @@ mod error_contract_tests {
         let session = crate::persistence::repositories::installation::InstallationSession {
             id: "session".into(),
             client_id: client.id.to_string(),
-            media_id: "media".into(),
+            media_id: Some("media".into()),
             kind: "factory".into(),
             recipe: "windows".into(),
             firmware: "uefi".into(),

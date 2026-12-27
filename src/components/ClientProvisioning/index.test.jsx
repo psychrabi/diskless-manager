@@ -40,7 +40,7 @@ vi.mock("@/api/modules/images", () => ({ listMasters: vi.fn().mockResolvedValue(
   { id: "not-ready", name: "pool/draft", os_type: "windows", status: "draft", snapshots: [] },
   { id: "linux", name: "pool/linux", os_type: "linux", status: "ready", snapshots: [] },
 ]) }));
-vi.mock("@/api/modules/installerMedia", () => ({ listInstallerMedia: vi.fn().mockResolvedValue([{ id: "media-1", display_name: "Ubuntu ISO", media_type: "ubuntu_iso", validation_state: "valid" }]) }));
+vi.mock("@/api/modules/installerMedia", () => ({ listInstallerMedia: vi.fn().mockResolvedValue([{ id: "media-1", display_name: "Ubuntu ISO", media_type: "linux_iso", validation_state: "valid" }]) }));
 // A stable fetchClients identity keeps the mount effect from re-running each render.
 vi.mock("@/store/useAppStore", () => {
   const fetchClients = vi.fn().mockResolvedValue([]);
@@ -109,6 +109,55 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Client provisioning page", () => {
+  it("starts a raw capture for a specific whole disk using Ubuntu live media", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await selectClient(user);
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows_raw_capture");
+    await user.selectOptions(screen.getByLabelText("Ubuntu Server 24.04 live ISO"), "media-1");
+    await user.type(screen.getByLabelText("Published image name"), "whole-windows");
+    await user.type(screen.getByLabelText("Size in GiB"), "256");
+    const prepare = screen.getByRole("button", { name: "Prepare PXE capture" });
+    expect(prepare).toBeDisabled();
+    await user.type(screen.getByLabelText("Source disk ID"), "nvme-eui.0025380000000000");
+    await user.click(prepare);
+    expect(api.start).toHaveBeenCalledWith(client.id, {
+      recipe: "windows", media_id: "media-1", raw_capture_source: "nvme-eui.0025380000000000",
+      image_name: "whole-windows", size_gb: 256, assign_on_ready: false, confirm_erase: true,
+    });
+  });
+
+  it("requests a sparse NTFS copy only when the administrator opts in", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await selectClient(user);
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows_raw_capture");
+    await user.selectOptions(screen.getByLabelText("Ubuntu Server 24.04 live ISO"), "media-1");
+    await user.type(screen.getByLabelText("Published image name"), "whole-windows");
+    await user.type(screen.getByLabelText("Source disk ID"), "nvme-eui.0025380000000000");
+    await user.type(screen.getByLabelText("Size in GiB"), "256");
+    await user.click(screen.getByLabelText("Skip unused NTFS clusters"));
+    await user.click(screen.getByRole("button", { name: "Prepare PXE capture" }));
+    expect(api.start).toHaveBeenCalledWith(client.id, expect.objectContaining({ raw_capture_sparse: true }));
+  });
+
+  it("starts a Windows capture with an explicit draft size and no installer media", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await selectClient(user);
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows_capture");
+    expect(screen.queryByLabelText("Installer media")).not.toBeInTheDocument();
+    const prepare = screen.getByRole("button", { name: "Prepare PXE capture" });
+    expect(prepare).toBeDisabled();
+    await user.type(screen.getByLabelText("Published image name"), "windows-reference");
+    await user.type(screen.getByLabelText("Size in GiB"), "80");
+    await user.click(prepare);
+    expect(api.start).toHaveBeenCalledWith(client.id, {
+      recipe: "windows", capture_windows: true, image_name: "windows-reference",
+      size_gb: 80, assign_on_ready: false, confirm_erase: true,
+    });
+  });
+
   it("adapts an explicitly selected source snapshot without using the assignment or size", async () => {
     const user = userEvent.setup();
     renderPage();

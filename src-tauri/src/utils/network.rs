@@ -41,6 +41,77 @@ pub fn get_interface_ip_and_mask(interface: &str) -> (Option<String>, Option<Str
     }
 }
 
+/// Check a proposed LAN address with iputils ARP probes. Reapplying an address
+/// already present on the selected interface needs no probe.
+pub async fn duplicate_ipv4(interface: &str, ip: &str) -> anyhow::Result<bool> {
+    let check = async {
+        let addresses = tokio::process::Command::new("ip")
+            .args(["-o", "-4", "addr", "show", "dev", interface])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            addresses.status.success(),
+            "could not read interface IPv4 addresses"
+        );
+        if interface_owns_ipv4(&String::from_utf8_lossy(&addresses.stdout), ip) {
+            return Ok(false);
+        }
+        let version = tokio::process::Command::new("arping")
+            .arg("-V")
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            version.status.success()
+                && String::from_utf8_lossy(&version.stdout).contains("arping from iputils"),
+            "duplicate-address probing requires iputils arping"
+        );
+        let probe = tokio::process::Command::new("arping")
+            .args(["-D", "-q", "-f", "-c", "2", "-w", "3", "-I", interface, ip])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        interpret_arp_probe(probe.status.code(), &probe.stderr)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), check).await?
+}
+
+fn interface_owns_ipv4(addresses: &str, ip: &str) -> bool {
+    addresses.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.nth(2) == Some("inet")
+            && fields
+                .next()
+                .and_then(|cidr| cidr.split_once('/'))
+                .is_some_and(|(local, _)| local == ip)
+    })
+}
+
+fn interpret_arp_probe(code: Option<i32>, stderr: &[u8]) -> anyhow::Result<bool> {
+    match (code, stderr.is_empty()) {
+        (Some(0), true) => Ok(false),
+        (Some(1), true) => Ok(true),
+        _ => anyhow::bail!(
+            "ARP probe could not run: {}",
+            String::from_utf8_lossy(stderr).trim()
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_probe_distinguishes_conflicts_from_command_failures() {
+    let addresses = "2: eth0 inet 192.0.2.1/24 scope global eth0\n2: eth0 inet 192.0.2.10/24 scope global secondary eth0";
+    assert!(interface_owns_ipv4(addresses, "192.0.2.10"));
+    assert!(!interface_owns_ipv4(addresses, "192.0.2.100"));
+    assert!(interpret_arp_probe(Some(1), b"").unwrap());
+    assert!(!interpret_arp_probe(Some(0), b"").unwrap());
+    assert!(interpret_arp_probe(Some(1), b"permission denied").is_err());
+    assert!(interpret_arp_probe(Some(0), b"interface is down").is_err());
+    assert!(interpret_arp_probe(None, b"").is_err());
+}
+
 fn cidr_to_netmask(prefix: u32) -> String {
     let mask: u32 = if prefix == 0 {
         0

@@ -236,6 +236,11 @@ impl RenderContext<'_> {
     ) -> String {
         let s = self.session;
         let url = self.url();
+        if s.raw_capture_pending() {
+            return format!(
+                "#!ipxe\ndhcp || goto failed\niseq ${{platform}} efi || goto failed\niseq ${{buildarch}} x86_64 || goto failed\necho Loading the raw disk capture environment...\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n:failed\necho Could not start the raw disk capture environment.\nifstat ||\nshell\n"
+            );
+        }
         let chap = if self.client.chap_enabled {
             format!(
                 "set username {}\nset password {}\n",
@@ -246,11 +251,11 @@ impl RenderContext<'_> {
             String::new()
         };
         let prefix = format!(
-            "#!ipxe\ndhcp\nset initiator-iqn {}\n{chap}set keep-san 1\n",
+            "#!ipxe\nset boot-step configuring the network\ndhcp || goto failed\nset initiator-iqn {}\n{chap}set keep-san 1\n",
             crate::infrastructure::pxe::client_initiator_iqn(&self.client.name)
         );
         let firmware_gate = if s.recipe != "interactive" {
-            "iseq ${platform} efi || goto failed\niseq ${buildarch} x86_64 || goto failed\n"
+            "set boot-step checking for x86_64 UEFI firmware\niseq ${platform} efi || goto failed\niseq ${buildarch} x86_64 || goto failed\n"
         } else {
             ""
         };
@@ -259,7 +264,7 @@ impl RenderContext<'_> {
         // not need until the scoped installer script runs, and the script logs
         // in to the same target itself from inside WinPE.
         let commands=match s.recipe.as_str() {
-            "interactive"=>format!("sanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nsanboot --no-describe iscsi:{}:::1:{} || goto failed\n",self.server,s.target_iqn,self.server,s.target_iqn),
+            "interactive"=>format!("set boot-step loading the installer\nsanhook --drive 0x81 iscsi:{}:::0:{} || goto failed\nsanboot --no-describe iscsi:{}:::1:{} || goto failed\n",self.server,s.target_iqn,self.server,s.target_iqn),
             // The installer WIM declares ROOT\ISCSIPRT itself, so WinPE
             // starts the port driver and the initiator service logs in to the
             // session's target without a firmware SAN hook.
@@ -278,15 +283,58 @@ impl RenderContext<'_> {
                             .collect::<String>()
                     })
                     .unwrap_or_default();
-                format!("kernel {}/boot/winpe/wimboot || goto failed\ninitrd {}/boot/winpe/BCD BCD || goto failed\ninitrd {}/boot/winpe/boot.sdi boot.sdi || goto failed\ninitrd --name boot.wim {}/boot/winpe/{boot_wim} boot.wim || goto failed\ninitrd {url}/startnet.cmd startnet.cmd || goto failed\ninitrd --name {script} {url}/install.ps1 {script} || goto failed\n{console}boot || goto failed\n",self.base,self.base,self.base,self.base)
+                format!(
+                    "set boot-step downloading wimboot\n\
+                     kernel {base}/boot/winpe/wimboot || goto failed\n\
+                     set boot-step downloading BCD\n\
+                     initrd {base}/boot/winpe/BCD BCD || goto failed\n\
+                     set boot-step downloading boot.sdi\n\
+                     initrd {base}/boot/winpe/boot.sdi boot.sdi || goto failed\n\
+                     set boot-step downloading the WinPE image\n\
+                     initrd --name boot.wim {base}/boot/winpe/{boot_wim} boot.wim || goto failed\n\
+                     set boot-step downloading the WinPE startup command\n\
+                     initrd {url}/startnet.cmd startnet.cmd || goto failed\n\
+                     set boot-step downloading the installer script\n\
+                     initrd --name {script} {url}/install.ps1 {script} || goto failed\n\
+                     set boot-step downloading optional WinPE console files\n\
+                     {console}set boot-step starting WinPE\nboot || goto failed\n",
+                    base = self.base,
+                )
             }
-            "ubuntu"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
-            "rhel" | "fedora"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
-            "debian"=>format!("sanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp auto=true priority=critical preseed/url={url}/preseed.cfg netcfg/choose_interface=auto --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
+            "ubuntu"=>format!("set boot-step loading the installer\nsanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp boot=casper url={url}/media.iso autoinstall ds=nocloud-net;s={url}/ --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
+            "rhel" | "fedora"=>format!("set boot-step loading the installer\nsanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp rd.iscsi.firmware=1 inst.ks={url}/ks.cfg inst.repo={url}/ inst.stage2={url}/ || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
+            "debian"=>format!("set boot-step loading the installer\nsanhook --drive 0x80 iscsi:{}:::0:{} || goto failed\nkernel {url}/vmlinuz ip=dhcp auto=true priority=critical preseed/url={url}/preseed.cfg netcfg/choose_interface=auto --- || goto failed\ninitrd {url}/initrd || goto failed\nboot || goto failed\n",self.server,s.target_iqn),
             _=>"goto failed\n".to_owned(),
         };
-        format!("{prefix}{firmware_gate}{commands}:failed\necho Installer boot failed; consult installation session events.\nshell\n")
+        format!("{prefix}{firmware_gate}{commands}:failed\necho Installer boot failed while ${{boot-step}}.\nifstat ||\necho Consult installation session events.\nshell\n")
     }
+    pub(crate) fn raw_capture_cloud_config(&self) -> String {
+        let url = self.url();
+        // Never continue to Subiquity's installation steps, even if reboot fails.
+        format!(
+            "#cloud-config\nautoinstall:\n  version: 1\n  refresh-installer:\n    update: false\n  early-commands:\n    - >-\n      umask 077;\n      wget -q -T 15 -t 3 -O /run/diskless-raw-capture.sh {url}/raw-capture.sh &&\n      sh /run/diskless-raw-capture.sh;\n      exit 1\n  storage:\n    config: []\n"
+        )
+    }
+
+    pub(crate) fn raw_capture_script(&self) -> String {
+        include_str!("installer/raw-capture.sh")
+            .replace(
+                "@@SPARSE@@",
+                if self.session.raw_capture_sparse() {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .replace(
+                "@@SOURCE@@",
+                &self.session.raw_capture_source().unwrap_or_default(),
+            )
+            .replace("@@URL@@", &self.url())
+            .replace("@@IQN@@", &self.session.target_iqn)
+            .replace("@@PORTAL@@", self.server)
+    }
+
     pub fn linux_gate(&self) -> String {
         self.linux_template(include_str!("installer/disk-gate.sh"))
     }
@@ -328,6 +376,9 @@ impl RenderContext<'_> {
         script
     }
     pub(crate) fn adapts_existing_windows(&self) -> bool {
+        if self.session.raw_capture_source().is_some() {
+            return !self.session.raw_capture_pending();
+        }
         self.session.recipe == "windows"
             && serde_json::from_str::<serde_json::Value>(&self.session.config_json)
                 .ok()
@@ -340,7 +391,9 @@ impl RenderContext<'_> {
     }
 
     pub(crate) fn windows_startnet(&self) -> String {
-        if self.adapts_existing_windows() {
+        if self.session.raw_capture_source().is_some() {
+            "@echo off\r\nwpeinit\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File X:\\Windows\\System32\\service-image.ps1\r\n".to_owned()
+        } else if self.adapts_existing_windows() {
             "@echo off\r\nwpeinit\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File X:\\Windows\\System32\\service-image.ps1 -OfferGui\r\n".to_owned()
         } else {
             "@echo off\r\nwpeinit\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File X:\\Windows\\System32\\install.ps1\r\n".to_owned()
@@ -362,6 +415,24 @@ impl RenderContext<'_> {
             .replace(
                 "@@VNC_PASSWORD@@",
                 &winpe_console_password(&self.session.token),
+            )
+            .replace(
+                "@@RAW_CAPTURE@@",
+                if self.session.raw_capture_source().is_some()
+                    && !self.session.raw_capture_pending()
+                {
+                    "$true"
+                } else {
+                    "$false"
+                },
+            )
+            .replace(
+                "@@CAPTURE_WINDOWS@@",
+                if self.session.captures_windows() {
+                    "$true"
+                } else {
+                    "$false"
+                },
             )
             .replace(
                 "@@ADAPT_EXISTING@@",
@@ -623,6 +694,16 @@ mod tests {
             "{script}"
         );
         assert!(script.contains("initrd http://installer/api/installer/"));
+        assert!(
+            script.contains("set boot-step downloading the WinPE image\ninitrd --name boot.wim")
+        );
+        assert!(
+            script.contains(":failed\necho Installer boot failed while ${boot-step}.\nifstat ||\n")
+        );
+        assert!(script
+            .lines()
+            .filter(|line| line.starts_with("set boot-step"))
+            .all(|line| !line.contains("://")));
     }
 
     #[test]
@@ -971,7 +1052,12 @@ mod tests {
         assert!(script.contains("$Manifest.servicer_url"));
         assert!(script.contains("$Manifest.servicer_bytes"));
         assert!(script.contains("$Manifest.servicer_sha256"));
-        assert!(script.contains("-OutFile $Servicer"));
+        assert!(script.contains("Receive-WinPeFile $Manifest.servicer_url $Servicer"));
+        assert!(script.contains("Receive-WinPeFile $Manifest.driver_bundle_url"));
+        assert!(script.contains("Receive-WinPeFile $Manifest.servicer_gui_url $DesktopGui"));
+        assert!(script.contains("$Attempt -le 3"));
+        assert!(script.contains("-TimeoutSec 120"));
+        assert!(script.contains("if (-not $Transient -or $Attempt -eq 3) { throw }"));
         assert!(!script.contains("throw 'WinPE shared Windows servicer is missing'"));
     }
 

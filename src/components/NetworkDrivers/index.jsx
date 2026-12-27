@@ -72,6 +72,27 @@ export default function NetworkDrivers() {
     }
   };
 
+  const handleImportCommon = async () => {
+    setOperation("common");
+    setError(null);
+    try {
+      const result = await apiRequest(`${catalogUrl}/common`, { method: "POST" });
+      const updatedDrivers = await apiRequest(catalogUrl);
+      if (!Array.isArray(updatedDrivers)) throw new Error("Unexpected driver list format");
+      setDrivers(updatedDrivers);
+      if (result.failures.length > 0) setError(result.failures.join(" · "));
+      if (result.packages.length > 0) {
+        success("Driver Catalog", `${result.packages.length} Microsoft Catalog packages available.`);
+      }
+    } catch (e) {
+      const message = e?.message || "Microsoft Catalog import failed";
+      setError(message);
+      toastError("Driver Catalog", message);
+    } finally {
+      setOperation(null);
+    }
+  };
+
   const handleDelete = async (driver) => {
     setOperation("delete");
     try {
@@ -138,6 +159,7 @@ export default function NetworkDrivers() {
   return (
     <div className="space-y-6">
       <PageHeader title="Network Driver Catalog" description="Manage driver packages for Windows network-boot image preparation." />
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="table-panel empty:hidden">
         {loading && <p role="status" className="p-6 text-sm text-muted-foreground">Loading drivers...</p>}
 
@@ -198,6 +220,15 @@ export default function NetworkDrivers() {
         )}
       </div>
       <Card className="p-6">
+        <CardTitle>Common Network Adapters</CardTitle>
+        <CardDescription>
+          Import Windows drivers for common Realtek and Intel adapters from the Microsoft Update Catalog.
+        </CardDescription>
+        <Button className="self-start" disabled={busy} onClick={handleImportCommon}>
+          {operation === "common" ? "Downloading drivers…" : "Import from Microsoft"}
+        </Button>
+      </Card>
+      <Card className="p-6">
         <div>
           <CardTitle>Upload Driver Package</CardTitle>
           <CardDescription>
@@ -222,7 +253,6 @@ export default function NetworkDrivers() {
             />
           </div>
 
-          {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
           {operation === "import" && (
             <div className="mt-3">
               <p className="text-sm text-muted-foreground">

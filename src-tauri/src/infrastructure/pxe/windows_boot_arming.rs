@@ -523,7 +523,7 @@ pub fn boot_arm_policy_digest(config: &WindowsBootArmConfig) -> String {
         .collect::<Vec<_>>();
     nic_instances.sort();
     format!(
-        "disk_timeout={};task_offload={};crash_dump={};paging_files={};wfp_lwf={};cddb={};nic_groups={};nic_instances={};nic_stability={};nic_identity_policy=2",
+        "disk_timeout={};task_offload={};crash_dump={};paging_files={};wfp_lwf={};cddb={};nic_groups={};nic_instances={};nic_stability={};nic_identity_policy=2;network_boot_policy=2",
         flag(config.increase_disk_timeout),
         flag(config.disable_task_offload),
         flag(config.disable_crash_dump),
@@ -573,6 +573,10 @@ pub struct WindowsBootInventory {
     pub driver_services: Vec<String>,
     #[serde(default)]
     pub driver_boot_flags: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub netadaptercx_nic_services: BTreeSet<String>,
+    #[serde(default)]
+    pub netadaptercx_has_group: bool,
     pub hive_dirty: bool,
     #[serde(default)]
     pub msiscsi_image_path: Option<String>,
@@ -709,7 +713,12 @@ impl WindowsBootArmer {
         for service in services {
             validate_service_name(service)?;
         }
-        self.inspect_loaded("HKLM\\SYSTEM", false, services)
+        self.inspect_loaded(
+            "HKLM\\SYSTEM",
+            false,
+            services,
+            std::env::var_os("SystemRoot").as_deref().map(Path::new),
+        )
     }
 
     pub fn inspect(&self, system_hive: &Path) -> Result<WindowsBootInventory> {
@@ -734,7 +743,7 @@ impl WindowsBootArmer {
             validate_service_name(service)?;
         }
         self.with_offline_hive(system_hive, allow_dirty_hive, |mount, dirty| {
-            self.inspect_loaded(mount, dirty, services)
+            self.inspect_loaded(mount, dirty, services, system_hive.ancestors().nth(3))
         })
     }
 
@@ -847,7 +856,8 @@ impl WindowsBootArmer {
         }
         let allow_dirty = config.allow_dirty_hive;
         let plan = self.with_offline_hive(system_hive, allow_dirty, |mount, dirty| {
-            let mut inventory = self.inspect_loaded(mount, dirty, selected_services)?;
+            let windows = system_hive.ancestors().nth(3);
+            let mut inventory = self.inspect_loaded(mount, dirty, selected_services, windows)?;
             let mut reflected = Vec::new();
             for profile in profiles {
                 validate_service_name(&profile.name)?;
@@ -961,6 +971,11 @@ impl WindowsBootArmer {
                         reason: reason.into(),
                     });
                 }
+                if uses_netadaptercx(windows, &profile.binary)? {
+                    inventory
+                        .netadaptercx_nic_services
+                        .insert(profile.name.to_ascii_lowercase());
+                }
                 inventory.existing_services.push(profile.name.clone());
                 inventory.driver_services.push(profile.name.clone());
                 inventory
@@ -991,6 +1006,7 @@ impl WindowsBootArmer {
         mount: &str,
         dirty: bool,
         selected_services: &[String],
+        windows: Option<&Path>,
     ) -> Result<WindowsBootInventory> {
         let current = self
             .query_dword(&format!("{mount}\\Select"), "Current")?
@@ -1031,16 +1047,34 @@ impl WindowsBootArmer {
 
         let mut candidates = native_nic_services.clone();
         candidates.extend(selected_services.iter().cloned());
-        for service in ["iScsiPrt", "Tcpip", "ndis", "MSiSCSI", "disk"] {
+        let nic_candidates = candidates.clone();
+        for service in [
+            "iScsiPrt",
+            "Tcpip",
+            "ndis",
+            "MSiSCSI",
+            "disk",
+            "NetAdapterCx",
+            "Psched",
+        ] {
             candidates.insert(service.to_string());
         }
 
         let mut existing_services = BTreeSet::new();
         let mut driver_services = BTreeSet::new();
         let mut driver_boot_flags = BTreeMap::new();
+        let mut netadaptercx_nic_services = BTreeSet::new();
+        let mut netadaptercx_has_group = false;
         for service in candidates {
             let key = format!("{mount}\\{control_set}\\Services\\{service}");
-            if self.query(&["query", &key])?.status.success() {
+            let output = self.query(&["query", &key])?;
+            if output.status.success() {
+                let values = String::from_utf8_lossy(&output.stdout);
+                if service.eq_ignore_ascii_case("NetAdapterCx") {
+                    netadaptercx_has_group = values
+                        .lines()
+                        .any(|line| parse_reg_sz_value(line, "Group").is_some());
+                }
                 existing_services.insert(service.clone());
                 if let Some(service_type) = self.query_dword(&key, "Type")? {
                     if service_type & (SERVICE_KERNEL_DRIVER | SERVICE_FILE_SYSTEM_DRIVER) != 0 {
@@ -1048,6 +1082,20 @@ impl WindowsBootArmer {
                             service.to_ascii_lowercase(),
                             self.query_dword(&key, "BootFlags")?.unwrap_or(0),
                         );
+                        if nic_candidates.contains(&service) {
+                            if let Some(path) = values.lines().find_map(|line| {
+                                let (name, value) = line.trim().split_once(char::is_whitespace)?;
+                                if !name.eq_ignore_ascii_case("ImagePath") {
+                                    return None;
+                                }
+                                parse_reg_value(value, "REG_EXPAND_SZ")
+                                    .or_else(|| parse_reg_value(value, "REG_SZ"))
+                            }) {
+                                if uses_netadaptercx(windows, path)? {
+                                    netadaptercx_nic_services.insert(service.to_ascii_lowercase());
+                                }
+                            }
+                        }
                         driver_services.insert(service);
                     }
                 }
@@ -1193,6 +1241,8 @@ impl WindowsBootArmer {
             existing_services: existing_services.into_iter().collect(),
             driver_services: driver_services.into_iter().collect(),
             driver_boot_flags,
+            netadaptercx_nic_services,
+            netadaptercx_has_group,
             hive_dirty: dirty,
             msiscsi_image_path,
             wfp_lwf_start,
@@ -1573,6 +1623,36 @@ pub fn build_plan(
         .chain(&inventory.selected_nic_services)
         .map(|service| (service.to_ascii_lowercase(), service))
         .collect::<BTreeMap<_, _>>();
+    if nic_services
+        .keys()
+        .any(|service| inventory.netadaptercx_nic_services.contains(service))
+    {
+        if !drivers.contains("netadaptercx") {
+            bail!("A boot NIC needs NetAdapterCx, but its kernel driver service is missing");
+        }
+        let key = format!("{}\\Services\\NetAdapterCx", inventory.active_control_set);
+        push_dword(
+            &mut changes,
+            key.clone(),
+            "BootFlags",
+            inventory
+                .driver_boot_flags
+                .get("netadaptercx")
+                .copied()
+                .unwrap_or(0)
+                | CM_SERVICE_NETWORK_BOOT_LOAD,
+            "load the Windows framework required by the boot NIC",
+        );
+        if !inventory.netadaptercx_has_group {
+            push_string(
+                &mut changes,
+                key,
+                "Group",
+                "WdfLoadGroup".into(),
+                "load NetAdapterCx before the boot NIC driver",
+            );
+        }
+    }
     for service in nic_services.values() {
         if !existing.contains(&service.to_ascii_lowercase()) {
             warnings.push(format!(
@@ -1678,6 +1758,30 @@ pub fn build_plan(
                     | CM_SERVICE_NETWORK_BOOT_LOAD,
                 "mark existing iSCSI port driver for network boot",
             );
+            push_dword(
+                &mut changes,
+                format!(
+                    "{}\\Services\\iScsiPrt\\Parameters",
+                    inventory.active_control_set
+                ),
+                "DelayForNetworkAtBoot",
+                3,
+                "give the iSCSI boot disk time to appear without the default startup delay",
+            );
+            if drivers.contains("psched") {
+                push_dword(
+                    &mut changes,
+                    format!("{}\\Services\\Psched", inventory.active_control_set),
+                    "BootFlags",
+                    inventory
+                        .driver_boot_flags
+                        .get("psched")
+                        .copied()
+                        .unwrap_or(0)
+                        | CM_SERVICE_NETWORK_BOOT_LOAD,
+                    "load the QoS Packet Scheduler before NDIS waits for bound filters",
+                );
+            }
         }
         push_dword(
             &mut changes,
@@ -2478,6 +2582,57 @@ fn parse_reg_value<'a>(line: &'a str, reg_type: &str) -> Option<&'a str> {
     Some(line[marker + reg_type.len()..].trim())
 }
 
+pub(super) fn resolve_nic_driver_binary(windows: &Path, path: &str) -> Option<PathBuf> {
+    let path = path.trim_matches('"');
+    let path = path.strip_prefix(r"\??\").unwrap_or(path);
+    let windows_prefix = format!("{}\\", windows.display()).to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase();
+    let relative = if let Some(tail) = lower
+        .strip_prefix(r"\systemroot\")
+        .or_else(|| lower.strip_prefix(r"%systemroot%\"))
+        .or_else(|| lower.strip_prefix(&windows_prefix))
+    {
+        &path[path.len() - tail.len()..]
+    } else {
+        path
+    };
+    if !relative.to_ascii_lowercase().starts_with(r"system32\")
+        || !relative.to_ascii_lowercase().ends_with(".sys")
+        || relative
+            .split('\\')
+            .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(['/', ':']))
+    {
+        return None;
+    }
+    let candidate: PathBuf = relative.split('\\').collect();
+    let windows = windows.canonicalize().ok()?;
+    windows
+        .join(candidate)
+        .canonicalize()
+        .ok()
+        .filter(|binary| binary.starts_with(&windows) && binary.is_file())
+}
+
+fn uses_netadaptercx(windows: Option<&Path>, image_path: &str) -> Result<bool> {
+    let Some(binary) = windows.and_then(|windows| resolve_nic_driver_binary(windows, image_path))
+    else {
+        return Ok(false);
+    };
+    let bytes =
+        fs::read(&binary).with_context(|| format!("read NIC driver {}", binary.display()))?;
+    let name = "NetAdapterCx";
+    let wide = name
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    Ok(bytes
+        .windows(wide.len())
+        .any(|part| part.eq_ignore_ascii_case(&wide))
+        || bytes
+            .windows(name.len() + 4)
+            .any(|part| part.eq_ignore_ascii_case(b"NetAdapterCx.sys")))
+}
+
 fn parse_reg_sz_value(line: &str, name: &str) -> Option<String> {
     let mut fields = line.split_whitespace();
     if !fields.next()?.eq_ignore_ascii_case(name) || !fields.next()?.eq_ignore_ascii_case("REG_SZ")
@@ -2553,6 +2708,8 @@ mod tests {
             native_nic_services: vec!["e2fexpress".to_string(), "missingnic".to_string()],
             selected_nic_services: Vec::new(),
             driver_boot_flags: BTreeMap::new(),
+            netadaptercx_nic_services: BTreeSet::new(),
+            netadaptercx_has_group: false,
             existing_services: vec![
                 "e2fexpress".to_string(),
                 "iScsiPrt".to_string(),
@@ -2580,6 +2737,84 @@ mod tests {
 
     /// Image state for the identity tests: one installed adapter from the
     /// capture machine, so the plan has a network-class key to bind to.
+    #[test]
+    fn netadaptercx_is_armed_only_for_drivers_that_use_it() {
+        let windows = tempfile::tempdir().unwrap();
+        let directory = windows.path().join("System32").join("drivers");
+        fs::create_dir_all(&directory).unwrap();
+        let binary = directory.join("adapter.sys");
+        let image_path = r"\SystemRoot\System32\drivers\adapter.sys";
+        fs::write(&binary, b"ndis.sys").unwrap();
+        assert!(!uses_netadaptercx(Some(windows.path()), image_path).unwrap());
+        fs::write(&binary, b"MZ\0NETADAPTERCX.SYS\0").unwrap();
+        assert!(uses_netadaptercx(Some(windows.path()), image_path).unwrap());
+        let wide = "NetAdapterCx"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        fs::write(&binary, wide).unwrap();
+        assert!(uses_netadaptercx(Some(windows.path()), image_path).unwrap());
+
+        let mut state = inventory();
+        state.existing_services.push("NetAdapterCx".into());
+        state.driver_services.push("NetAdapterCx".into());
+        state.driver_boot_flags.insert("netadaptercx".into(), 4);
+        let config = WindowsBootArmConfig::default();
+        let plan = build_plan(&state, &config).unwrap();
+        assert!(!plan
+            .changes
+            .iter()
+            .any(|change| change.key.ends_with(r"Services\NetAdapterCx")));
+
+        state.netadaptercx_nic_services.insert("e2fexpress".into());
+        let plan = build_plan(&state, &config).unwrap();
+        assert!(plan.changes.iter().any(|change| {
+            change.key.ends_with(r"Services\NetAdapterCx")
+                && change.name == "BootFlags"
+                && matches!(change.value, RegistryArmValue::Dword(5))
+        }));
+        assert!(plan.changes.iter().any(|change| {
+            change.key.ends_with(r"Services\NetAdapterCx")
+                && change.name == "Group"
+                && matches!(&change.value, RegistryArmValue::String(group) if group == "WdfLoadGroup")
+        }));
+        state.netadaptercx_has_group = true;
+        let plan = build_plan(&state, &config).unwrap();
+        assert!(
+            !plan
+                .changes
+                .iter()
+                .any(|change| change.key.ends_with(r"Services\NetAdapterCx")
+                    && change.name == "Group")
+        );
+    }
+
+    #[test]
+    fn shortens_iscsi_wait_and_arms_installed_qos_filter() {
+        let mut state = inventory();
+        let config = WindowsBootArmConfig::default();
+        let plan = build_plan(&state, &config).unwrap();
+        assert!(plan.changes.iter().any(|change| {
+            change.key.ends_with(r"Services\iScsiPrt\Parameters")
+                && change.name == "DelayForNetworkAtBoot"
+                && matches!(change.value, RegistryArmValue::Dword(3))
+        }));
+        assert!(!plan
+            .changes
+            .iter()
+            .any(|change| change.key.ends_with(r"Services\Psched")));
+
+        state.existing_services.push("Psched".into());
+        state.driver_services.push("Psched".into());
+        state.driver_boot_flags.insert("psched".into(), 4);
+        let plan = build_plan(&state, &config).unwrap();
+        assert!(plan.changes.iter().any(|change| {
+            change.key.ends_with(r"Services\Psched")
+                && change.name == "BootFlags"
+                && matches!(change.value, RegistryArmValue::Dword(5))
+        }));
+    }
+
     fn identity_inventory() -> WindowsBootInventory {
         let donor = "ven_8086&dev_15f3&subsys_00008086&rev_11";
         let mut inventory = inventory();

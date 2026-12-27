@@ -440,6 +440,9 @@ pub(crate) async fn assignment_workflow(
             .create(
                 client_id,
                 CreateInstallation {
+                    capture_windows: false,
+                    raw_capture_source: None,
+                    raw_capture_sparse: false,
                     profile: None,
                     recipe: "windows".into(),
                     media_id,

@@ -5,9 +5,10 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Mutex, OnceLock};
 
-use crate::api::error::internal_status;
+use crate::api::error::{api_error, internal_status, ApiResult};
 use crate::state::AppState;
 
 /// Snapshot of cumulative ARC counters used to derive per-interval hit rates.
@@ -173,29 +174,57 @@ pub async fn detect_server_network(
 
 pub async fn apply_network_settings(
     State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> ApiResult<Json<serde_json::Value>> {
     let _client_guard = state.client_mutations.lock().await;
     let mut settings = state.settings.read().await.clone();
     let server = &settings.server;
-
-    if server.interface.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let interface = &server.interface[0];
+    let invalid = |message| api_error(StatusCode::BAD_REQUEST, message, serde_json::Value::Null);
+    let interface = server
+        .interface
+        .first()
+        .ok_or_else(|| invalid("Select a server interface"))?;
     let ip = &server.ip_address;
     let mask = &server.netmask;
     let gateway = &server.gateway;
     let dns = &server.dns;
+    let prefix = validate_static_network(interface, ip, mask, gateway, dns).map_err(invalid)?;
+    let device = std::path::Path::new("/sys/class/net").join(interface);
+    if !tokio::fs::try_exists(&device)
+        .await
+        .map_err(network_apply_error)?
+    {
+        return Err(invalid("The selected network interface does not exist"));
+    }
+    match tokio::fs::symlink_metadata(device.join("master")).await {
+        Ok(_) => {
+            return Err(invalid(
+                "Set the address on the bridge or bond instead of its member interface",
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(network_apply_error(error)),
+    }
 
-    // Convert dotted mask to prefix
-    let prefix = mask_to_prefix(mask).unwrap_or(24);
+    let duplicate_check_unavailable = match crate::utils::network::duplicate_ipv4(interface, ip)
+        .await
+    {
+        Ok(false) => false,
+        Ok(true) => {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                format!("{ip} is already in use on {interface}"),
+                serde_json::json!({ "interface": interface, "ip_address": ip }),
+            ))
+        }
+        Err(error) => {
+            tracing::warn!(%interface, %ip, %error, "Could not check for a duplicate IPv4 address");
+            true
+        }
+    };
 
     crate::platform::apply_static_network_config(interface, ip, prefix, gateway, dns)
         .await
-        .map_err(internal_status(
-            "Failed to apply static network configuration",
-        ))?;
+        .map_err(network_apply_error)?;
 
     // Update related service configurations with the new static IP
     settings.tftp.server_ip = ip.clone();
@@ -215,7 +244,9 @@ pub async fn apply_network_settings(
         settings.dhcp.broadcast_ip = broadcast;
     }
 
-    commit_settings(&state, settings.clone()).await?;
+    commit_settings(&state, settings.clone())
+        .await
+        .map_err(network_apply_error)?;
 
     // Regenerate and reload all services with the backend active at startup.
     let mut active_settings = settings;
@@ -225,17 +256,18 @@ pub async fn apply_network_settings(
     service_manager
         .generate_all_configs()
         .await
-        .map_err(internal_status(
-            "Failed to regenerate service configuration",
-        ))?;
+        .map_err(network_apply_error)?;
     service_manager
         .restart_all()
         .await
-        .map_err(internal_status("Failed to restart services"))?;
+        .map_err(network_apply_error)?;
 
-    Ok(Json(
-        serde_json::json!({ "message": "Network settings applied and services updated successfully" }),
-    ))
+    let message = if duplicate_check_unavailable {
+        "Network settings applied and services updated. The duplicate IPv4 check was unavailable."
+    } else {
+        "Network settings applied and services updated successfully"
+    };
+    Ok(Json(serde_json::json!({ "message": message })))
 }
 
 pub async fn get_settings(
@@ -441,16 +473,81 @@ pub async fn check_privileged_access() -> Result<Json<serde_json::Value>, Status
     ))
 }
 
-fn mask_to_prefix(mask: &str) -> Option<u32> {
-    let parts: Vec<u32> = mask.split('.').filter_map(|s| s.parse().ok()).collect();
-    if parts.len() != 4 {
-        return None;
+fn network_apply_error(error: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::error!(%error, "Failed to apply server network settings");
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Failed to apply server network settings",
+        serde_json::Value::Null,
+    )
+}
+
+fn validate_static_network(
+    interface: &str,
+    ip: &str,
+    mask: &str,
+    gateway: &str,
+    dns: &[String],
+) -> Result<u32, &'static str> {
+    if interface.is_empty()
+        || interface.len() > 15
+        || matches!(interface, "." | "..")
+        || !interface
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err("Invalid server network interface name");
     }
-    let mut full_mask = 0u32;
-    for part in parts {
-        full_mask = (full_mask << 8) | part;
+    let mask = u32::from(
+        mask.parse::<Ipv4Addr>()
+            .map_err(|_| "Invalid IPv4 subnet mask")?,
+    );
+    let prefix = mask.leading_ones();
+    if prefix == 0 || mask != u32::MAX << (32 - prefix) {
+        return Err("The IPv4 subnet mask must be contiguous with a nonzero prefix");
     }
-    Some(full_mask.count_ones())
+    for address in [ip, gateway] {
+        let address = address
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "Server address and gateway must be IPv4 addresses")?;
+        let first = address.octets()[0];
+        if first == 0 || first >= 224 || address.is_loopback() || address.is_link_local() {
+            return Err("Server address and gateway must be usable LAN addresses");
+        }
+        let host = u32::from(address) & !mask;
+        if prefix <= 30 && (host == 0 || host == !mask) {
+            return Err("Server address and gateway must be host addresses");
+        }
+    }
+    if dns.iter().any(|address| address.parse::<IpAddr>().is_err()) {
+        return Err("DNS servers must be IP addresses");
+    }
+    Ok(prefix)
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_unusable_static_network_settings() {
+    let validate =
+        |interface, ip, mask, gateway| validate_static_network(interface, ip, mask, gateway, &[]);
+    assert_eq!(
+        validate("br0", "192.0.2.5", "255.255.255.0", "192.0.2.1"),
+        Ok(24)
+    );
+    for ip in [
+        "127.0.0.1",
+        "169.254.1.1",
+        "224.0.0.1",
+        "0.1.2.3",
+        "240.1.2.3",
+        "192.0.2.255",
+        "192.0.2.0",
+    ] {
+        assert!(validate("br0", ip, "255.255.255.0", "192.0.2.1").is_err());
+    }
+    assert!(validate("../eth0", "192.0.2.5", "255.255.255.0", "192.0.2.1").is_err());
+    assert!(validate("br0", "192.0.2.5", "255.0.255.0", "192.0.2.1").is_err());
+    assert!(validate("br0", "192.0.2.5", "255.255.255.0", "255.255.255.255").is_err());
 }
 
 // ============================================================================

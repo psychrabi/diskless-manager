@@ -488,6 +488,7 @@ shell
 goto start
 
 :failed
+ifstat ||
 imgfetch http://${{next-server}}:{enroll_port}/boot/failed/${{client-mac}} || echo Could not report boot failure
 echo Booting failed, dropping to shell
 shell
@@ -600,6 +601,7 @@ echo ================================================
 :failed
 echo ================================================
 echo WinPE boot failed.
+ifstat ||
 echo ================================================
 shell
 "##,

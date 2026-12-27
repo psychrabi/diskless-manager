@@ -95,6 +95,8 @@ fn image_with_donor_adapter() -> WindowsBootInventory {
         existing_services: vec!["rt640x64".into(), "iScsiPrt".into(), "Tcpip".into()],
         driver_services: vec!["rt640x64".into(), "iScsiPrt".into()],
         driver_boot_flags: Default::default(),
+        netadaptercx_nic_services: Default::default(),
+        netadaptercx_has_group: false,
         hive_dirty: false,
         msiscsi_image_path: None,
         wfp_lwf_start: None,

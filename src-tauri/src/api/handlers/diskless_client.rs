@@ -13,6 +13,8 @@ use axum::{
 use serde::Serialize;
 use serde_json::Value;
 use std::net::SocketAddr;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
 
 use super::remote_console::{booted_client, normalize};
 use crate::api::error::{api_error, require_admin, ApiResult};
@@ -42,18 +44,29 @@ pub async fn check_in(
 
 /// `GET /api/pxe/diskless-client/download`: the program itself. It holds no
 /// secret, and a client needs it before it can check in.
-pub async fn download(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn download(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> ApiResult<Response> {
     let root = state.settings.read().await.http.root_dir.clone();
-    let bytes = tokio::fs::read(linux_client_tools::program_path(root.as_ref()))
+    let mime = header::HeaderValue::from_static("application/octet-stream");
+    let response = ServeFile::new(linux_client_tools::program_path(root.as_ref()))
+        .oneshot(request)
         .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Diskless Client is not published on this server",
-                Value::Null,
-            )
-        })?;
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+        .unwrap_or_else(|never| match never {});
+    if matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::INTERNAL_SERVER_ERROR
+    ) {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Diskless Client is not published on this server",
+            Value::Null,
+        ));
+    }
+    let mut response = response.into_response();
+    response.headers_mut().insert(header::CONTENT_TYPE, mime);
+    Ok(response)
 }
 
 /// `status` is null while the client has never run Diskless Client.

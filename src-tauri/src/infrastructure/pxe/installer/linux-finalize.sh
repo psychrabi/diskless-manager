@@ -80,7 +80,7 @@ UNIT
 chroot "$TARGET" systemctl enable diskless-verify-boot.service
 # Diskless Client is a convenience: without it the installation is still good.
 mkdir -p "$TARGET/usr/local/bin"
-if curl --fail --silent --show-error --max-time 60 -o "$TARGET/usr/local/bin/diskless-client" '@@API@@/api/pxe/diskless-client/download' \
+if curl --fail --silent --show-error --retry 3 --retry-connrefused --retry-max-time 30 --max-time 60 -o "$TARGET/usr/local/bin/diskless-client" '@@API@@/api/pxe/diskless-client/download' \
     && chmod 755 "$TARGET/usr/local/bin/diskless-client" \
     && chroot "$TARGET" /usr/local/bin/diskless-client install --server '@@API@@' --no-start; then
     :

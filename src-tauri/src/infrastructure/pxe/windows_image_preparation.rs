@@ -786,29 +786,7 @@ fn bind_installed_nics(
 }
 
 fn installed_driver_binary(windows: &Path, path: &str) -> bool {
-    let path = path.trim_matches('"');
-    let lower = path.to_ascii_lowercase();
-    let relative = if let Some(tail) = lower
-        .strip_prefix(r"\systemroot\")
-        .or_else(|| lower.strip_prefix(r"%systemroot%\"))
-    {
-        &path[path.len() - tail.len()..]
-    } else {
-        path
-    };
-    if !relative.to_ascii_lowercase().starts_with(r"system32\")
-        || !relative.to_ascii_lowercase().ends_with(".sys")
-        || relative
-            .split('\\')
-            .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(['/', ':']))
-    {
-        return false;
-    }
-    let candidate: PathBuf = relative.split('\\').collect();
-    windows
-        .join(candidate)
-        .canonicalize()
-        .is_ok_and(|binary| binary.starts_with(windows) && binary.is_file())
+    super::windows_boot_arming::resolve_nic_driver_binary(windows, path).is_some()
 }
 
 pub(crate) const REPORTER_SERVICE: &str = "DisklessManagerReporter";

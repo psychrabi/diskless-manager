@@ -97,6 +97,35 @@ pub async fn import(
         .map_err(internal_error)
 }
 
+pub async fn import_common(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+) -> crate::api::error::ApiResult<
+    Json<crate::infrastructure::pxe::microsoft_nic_catalog::CatalogImport>,
+> {
+    use crate::api::error::{api_error, require_admin};
+    require_admin(&claims)?;
+    let plugin = plugin(&state).await.map_err(|error| {
+        tracing::error!(%error, "Could not open the network driver catalog");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not open the network driver catalog",
+            serde_json::Value::Null,
+        )
+    })?;
+    crate::infrastructure::pxe::microsoft_nic_catalog::import_common(plugin)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::error!(%error, "Could not initialize the Microsoft Catalog import");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not initialize the Microsoft Catalog import",
+                serde_json::Value::Null,
+            )
+        })
+}
+
 async fn receive_archive(
     field: &mut axum::extract::multipart::Field<'_>,
 ) -> Result<tempfile::NamedTempFile, (StatusCode, Json<NetworkDriverError>)> {

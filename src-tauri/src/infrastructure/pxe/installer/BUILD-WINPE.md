@@ -43,6 +43,53 @@ When the start still fails, the installer's `failed` event names the service sta
 
 ## Optional browser console
 
+## Capture a reference PC
+
+In **Image factory**, select the registered reference PC and choose
+**Capture local Windows volume**. Use an amd64 UEFI PC with one accessible NTFS
+Windows installation originally installed as `C:` on an internal disk. Fully shut down Windows before PXE
+boot, and use a reference installation prepared for cloning. Captured files,
+applications and account data will be part of the published image.
+
+Enter a draft size of at least twice the source volume's used space plus 2 GiB.
+WinPE stages a temporary WIM and applies it on the same private draft, then
+creates UEFI boot files and runs the existing network-boot driver preparation.
+Capture uses the Windows volume and builds fresh EFI and MSR partitions on the
+draft. Recovery and other source partitions are outside the capture scope.
+The dedicated WinPE assets are required. The session does not need an installer
+ISO. A normal iSCSI verification boot is required before the image becomes
+assignable.
+
+### Capture a whole disk
+
+Choose **Capture whole Windows disk** for an amd64 UEFI reference PC. Select a
+cataloged Ubuntu Server 24.04 live ISO. Provide the source disk's whole-disk
+name from `/dev/disk/by-id` (without the directory prefix), and a private draft
+at least as large as the physical disk. The live environment needs `open-iscsi`,
+`curl`, and `sgdisk`. Supported sources are internal GPT SATA, SAS, or NVMe
+disks with 512-byte logical sectors. Fully shut down Windows and decrypt
+BitLocker before booting the capture environment. The original Windows
+installation must use `C:`.
+
+The Linux stage reads the entire disk, including unused ranges and all
+partitions, and writes it to the session's verified iSCSI LUN. The copy has the
+existing four-hour installation deadline. It assigns new
+GPT identities to the draft and relocates the backup GPT if the draft is larger.
+The PC reboots into WinPE to rebuild the draft's UEFI boot files and prepare the
+boot drivers. Keep PXE first through the subsequent normal iSCSI verification
+boot. The source filesystem and partition layout are preserved in the draft;
+the draft's boot identifiers change. Verify recovery and auxiliary-partition
+behavior on the resulting image before relying on it.
+
+Select **Skip unused NTFS clusters** to transfer less data. The environment also
+needs `ntfsclone`, `ntfsresize`, `blkid` and `sort`. Everything outside the NTFS
+partitions is still copied in full, then `ntfsclone` copies the allocated
+clusters of each NTFS partition. A volume that fails the `ntfsresize` check stops
+the capture before anything is written; run `chkdsk` and shut Windows down fully.
+Unused clusters are not written on the draft, so each sparse copy needs a fresh
+draft. If it is interrupted, close the session and start a new capture. The draft
+must still be at least as large as the physical disk.
+
 The installer WIM does not need UltraVNC. At startup the server downloads UltraVNC 1.8.3.2 from the official uvnc.eu mirror, verifies the archive against a pinned SHA-256 and extracts the amd64 server files into `<boot root>/tools/ultravnc/1.8.3.2/`. wimboot injects those files into WinPE at boot, and the installer moves them into `Windows\System32\diskless-ultravnc`, writes `ultravnc.ini` with the session's console password, admits TCP 5900 from the boot server in the WinPE firewall and starts UltraVNC in the WinPE desktop session. A WIM that already carries its own copy in `Windows\System32\diskless-ultravnc` keeps using it; keep that directory free of preconfigured credentials. If the server cannot download UltraVNC, installation still works without a console and the server log says why.
 
 In **Client provisioning**, open **Open WinPE console** on an active Windows installation session. The management server relays the browser connection to the client's TCP port 5900. UltraVNC accepts connections from the configured IPv4 boot server address only. The relay binds to that address. Any WinPE firewall rule should allow TCP 5900 only from that address. Keep VNC traffic on the isolated provisioning network and use HTTPS for management access.

@@ -20,6 +20,8 @@ import { cn } from "@/lib/utils";
 
 const recipes = [
   ["interactive", "Interactive ISO boot"], ["windows", "Windows installation"],
+  ["windows_raw_capture", "Capture whole Windows disk"],
+  ["windows_capture", "Capture local Windows volume"],
   ["windows_adapt", "Adapt existing Windows image"],
   ["ubuntu", "Ubuntu unattended installation"], ["rhel", "RHEL / compatible unattended installation"],
   ["fedora", "Fedora unattended installation"],
@@ -51,6 +53,8 @@ export default function ClientProvisioning() {
   const [mediaId, setMediaId] = useState("");
   const [imageName, setImageName] = useState("");
   const [sizeGb, setSizeGb] = useState("");
+  const [rawSource, setRawSource] = useState("");
+  const [sparseCapture, setSparseCapture] = useState(false);
   const [assignOnReady, setAssignOnReady] = useState(false);
   const [consoleId, setConsoleId] = useState(null);
   const [sessions, setSessions] = useState([]);
@@ -60,6 +64,8 @@ export default function ClientProvisioning() {
   const selectedClient = useRef(clientId);
   const client = clients.find((item) => item.id === clientId);
   const adapting = recipe === "windows_adapt";
+  const capturing = recipe === "windows_capture";
+  const rawCapturing = recipe === "windows_raw_capture";
   const sourceImage = images.find((image) => image.id === sourceImageId);
   const linux = ["ubuntu", "rhel", "fedora", "debian"].includes(recipe);
   const updateProfile = (field, value) => setProfile((current) => ({ ...current, [field]: value }));
@@ -79,8 +85,9 @@ export default function ClientProvisioning() {
   const buildRequest = () => {
     const installerProfile = linux ? profilePayload() : undefined;
     return {
-      recipe: adapting ? "windows" : recipe,
-      media_id: mediaId,
+      recipe: adapting || capturing || rawCapturing ? "windows" : recipe,
+      ...(capturing ? { capture_windows: true } : { media_id: mediaId }),
+      ...(rawCapturing ? { raw_capture_source: rawSource.trim(), ...(sparseCapture ? { raw_capture_sparse: true } : {}) } : {}),
       ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}),
       // An adaptation names the snapshot it adds; a fresh install names an image.
       ...(recipe !== "interactive" ? { [adapting ? "publish_snapshot" : "image_name"]: imageName } : {}),
@@ -142,8 +149,8 @@ export default function ClientProvisioning() {
     await startInstallation(clientId, buildRequest());
     setPasswordHash("");
   }, "Installation prepared. Boot the selected client to continue.", {
-    title: "Prepare client installation", destructive: true,
-    description: adapting ? `${client?.name} will adapt a private copy of the selected snapshot. After a verified boot, the result is added to the source image as a new snapshot; earlier snapshots stay unchanged. It is assigned only if you explicitly opt in.` : `${client?.name} will install to a new private draft image. Its current assignment and storage remain untouched. The draft is published only after a successful normal boot verification.`,
+    title: capturing || rawCapturing ? "Capture Windows from this PC" : "Prepare client installation", destructive: !capturing && !rawCapturing,
+    description: rawCapturing ? "The Linux capture stage reads the selected physical disk and copies every partition into a private draft. Use a fully shut-down reference installation. The draft preserves the partition layout and data on the selected disk." : capturing ? "WinPE will copy the local Windows volume, including its files and installed applications, into a private draft. Use a dedicated reference PC that has shut down fully. The image is published only after a normal network boot succeeds." : adapting ? `${client?.name} will adapt a private copy of the selected snapshot. After a verified boot, the result is added to the source image as a new snapshot; earlier snapshots stay unchanged. It is assigned only if you explicitly opt in.` : `${client?.name} will install to a new private draft image. Its current assignment and storage remain untouched. The draft is published only after a successful normal boot verification.`,
   });
 
   const loadPreview = async () => {
@@ -152,7 +159,7 @@ export default function ClientProvisioning() {
     catch (err) { toastError("Installer preview", err.message || "Could not render the installer files."); }
     finally { setBusy(false); }
   };
-  const canStart = !busy && !loading && mediaId && (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : recipe === "interactive" || client?.master && client.master !== "pending" ? true : sizeGb) && (!linux || (username && passwordHash));
+  const canStart = !busy && !loading && (rawCapturing ? sizeGb && rawSource.trim() && media.some((item) => item.id === mediaId && item.media_type === "linux_iso") : capturing ? sizeGb : mediaId) && (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : recipe === "interactive" || client?.master && client.master !== "pending" ? true : sizeGb) && (!linux || (username && passwordHash));
 
   return (
     <div className="flex flex-col gap-5">
@@ -252,17 +259,17 @@ export default function ClientProvisioning() {
           <Card>
             <CardHeader>
               <CardTitle>New image</CardTitle>
-              <CardDescription>The client’s assigned disk, writeback, and game storage are not used. Unattended recipes require compatible full installation media and UEFI.</CardDescription>
+              <CardDescription>{rawCapturing ? "Copy an internal GPT disk over PXE, then prepare and verify Windows before publishing." : capturing ? "Capture one accessible local Windows installation over PXE, then verify it before publishing." : "The client’s assigned disk, writeback, and game storage are not used. Unattended recipes require compatible full installation media and UEFI."}</CardDescription>
             </CardHeader>
             <CardContent className="grid gap-4">
               <div className="grid gap-3 sm:grid-cols-2">
-                <div className="grid gap-1.5">
-                  <label htmlFor="factory-media" className="text-xs font-medium text-muted-foreground">Installer media</label>
+                {!capturing && <div className="grid gap-1.5">
+                  <label htmlFor="factory-media" className="text-xs font-medium text-muted-foreground">{rawCapturing ? "Ubuntu Server 24.04 live ISO" : "Installer media"}</label>
                   <NativeSelect id="factory-media" value={mediaId} onChange={(event) => setMediaId(event.target.value)} disabled={busy}>
                     <NativeSelectOption value="">Select validated media</NativeSelectOption>
-                    {media.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.display_name} ({item.media_type})</NativeSelectOption>)}
+                    {media.filter((item) => !rawCapturing || item.media_type === "linux_iso").map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.display_name} ({item.media_type})</NativeSelectOption>)}
                   </NativeSelect>
-                </div>
+                </div>}
                 <div className="grid gap-1.5">
                   <label htmlFor="factory-method" className="text-xs font-medium text-muted-foreground">Installation method</label>
                   <NativeSelect id="factory-method" value={recipe} onChange={(event) => setRecipe(event.target.value)} disabled={busy}>
@@ -270,6 +277,19 @@ export default function ClientProvisioning() {
                   </NativeSelect>
                 </div>
               </div>
+
+              {rawCapturing && (
+                <div className="grid gap-1.5">
+                  <label htmlFor="factory-raw-source" className="text-xs font-medium text-muted-foreground">Source disk ID</label>
+                  <Input id="factory-raw-source" value={rawSource} onChange={(event) => setRawSource(event.target.value)} placeholder="nvme-eui.0025380000000000" />
+                  <p className="text-xs text-muted-foreground">Enter the whole-disk name from /dev/disk/by-id on the reference PC. Size the draft for the entire disk, including free space.</p>
+                  <label className="mt-1 flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={sparseCapture} onChange={(event) => setSparseCapture(event.target.checked)} disabled={busy} />
+                    Skip unused NTFS clusters
+                  </label>
+                  {sparseCapture && <p className="text-xs text-muted-foreground">Shut Windows down fully before capture. If the copy is interrupted, close this session and start a new draft.</p>}
+                </div>
+              )}
 
               {adapting && (
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -381,7 +401,7 @@ export default function ClientProvisioning() {
                   {adapting ? "Only a private clone is changed. The source snapshot remains untouched." : "A private draft is created first. The current assignment is not replaced."}
                 </p>
                 <Button variant="primary" className="w-full sm:w-auto" disabled={!canStart} onClick={start}>
-                  {recipe === "interactive" ? "Start manual boot" : "Create verified image"}
+                  {recipe === "interactive" ? "Start manual boot" : capturing || rawCapturing ? "Prepare PXE capture" : "Create verified image"}
                 </Button>
               </div>
 
@@ -400,13 +420,13 @@ export default function ClientProvisioning() {
                       })}
                     >Clear history</Button>
                   </div>
-                  {sessions.map(({ session, events, actions = [], console_available }) => {
+                  {sessions.map(({ session, events, actions = [], console_available, capture_windows, raw_capture }) => {
                     const phase = factoryPhaseIndex[session.state];
                     return (
                       <article key={session.id} className="grid gap-3 rounded-xl border border-border/80 bg-muted/10 p-4">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <p className="text-[13px] font-medium text-foreground">
-                            {recipes.find(([value]) => value === session.recipe)?.[1] || session.recipe}: {session.state} · {session.progress}%
+                            {raw_capture ? "Capture whole Windows disk" : capture_windows ? "Capture local Windows volume" : recipes.find(([value]) => value === session.recipe)?.[1] || session.recipe}: {session.state} · {session.progress}%
                           </p>
                           <Badge variant={session.state === "failed" ? "destructive" : "outline"}>
                             {session.kind === "factory" ? "Factory" : "Installer"}
