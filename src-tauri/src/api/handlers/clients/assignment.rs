@@ -119,7 +119,7 @@ pub(crate) async fn apply_assignment_locked(
     let (state, id) = (state.clone(), id.to_string());
     tokio::task::spawn_blocking(move || {
         runtime.block_on(update_client_assignment(
-            state, manager, id, existing, request, None,
+            state, manager, id, existing, request,
         ))
     })
     .await?
@@ -133,7 +133,6 @@ pub(super) async fn update_client_assignment(
     id: String,
     existing_client: Client,
     mut request: UpdateClientRequest,
-    installer_media: Option<crate::persistence::InstallerMedia>,
 ) -> ApiResult<Json<Client>> {
     let settings = state.settings.read().await;
 
@@ -330,10 +329,6 @@ pub(super) async fn update_client_assignment(
     )
     .await
     .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
-    storage_spec.installer_iso = installer_media
-        .as_ref()
-        .map(|media| media.managed_path.clone());
-
     // Resolve the game selection for the rebuild: explicit request wins,
     // otherwise the stored selection (empty + switch on = all discovered).
     let effective_game_flag = request

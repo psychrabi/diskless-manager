@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { useAppStore } from "../store/useAppStore";
 import AppLogs from "./Logs/AppLogs";
 import LogViewer from "./Logs/LogViewer";
-import { Activity, Button, Card, PageHeader, Select } from "./ui";
+import { Button, Card, PageHeader, Select } from "./ui";
 
 const Logs = () => {
   const [logUnit, setLogUnit] = useState("app_log");
@@ -65,14 +65,13 @@ const Logs = () => {
         description="Server output and per-service diagnostics, without leaving the console."
         actions={logOptions}
       />
-      <Activity mode={logUnit !== "app_log" ? "visible" : "hidden"}>
+      {logUnit !== "app_log" ? (
         <Card title={`${logUnit} Logs`}>
           <LogViewer content={logs} />
         </Card>
-      </Activity>
-      <Activity mode={logUnit === "app_log" ? "visible" : "hidden"}>
+      ) : (
         <AppLogs />
-      </Activity>
+      )}
     </div>
   );
 };

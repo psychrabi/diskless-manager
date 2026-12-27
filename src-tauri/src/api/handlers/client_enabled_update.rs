@@ -206,6 +206,33 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn installer_media_cannot_be_attached_with_a_partial_update() {
+            let (state, app, admin, _) = crate::api::security_tests::setup().await;
+            sqlx::query(
+                "INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at)
+                 VALUES ('pc', 'PC-01', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/windows', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+
+            let (status, error) = put(
+                &app,
+                &admin,
+                "pc",
+                serde_json::json!({
+                    "installer_media_id": "media",
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("isolated image session"));
+        }
+
+        #[tokio::test]
         async fn a_name_or_mac_cannot_bypass_the_pending_recovery_check() {
             let (state, app, admin, _user) = crate::api::security_tests::setup().await;
             sqlx::raw_sql(

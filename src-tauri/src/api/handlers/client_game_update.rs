@@ -7,10 +7,9 @@ use axum::{
 
 use serde_json::Value;
 
-use super::clients::{client_internal_error, domain_to_legacy};
+use super::clients::{client_internal_error, domain_to_legacy, resolve_effective_game_selection};
 use crate::{
     api::error::{api_error, ApiResult},
-    application::storage_service::resolve_game_selection,
     core::client::{Client, UpdateClientRequest},
     domain::UpdateClient,
     state::AppState,
@@ -51,26 +50,6 @@ fn is_actual_game_only_update(
             .game_disks
             .as_ref()
             .is_some_and(|selection| selection.as_slice() != existing.game_disks.as_slice())
-}
-
-fn resolve_effective_game_selection(
-    state: &AppState,
-    use_game_disk: bool,
-    stored_or_requested: &[String],
-) -> anyhow::Result<Vec<String>> {
-    let discovered = state
-        .application
-        .storage
-        .discover_game_masters()?
-        .into_iter()
-        .map(|master| master.dataset)
-        .collect::<Vec<_>>();
-
-    Ok(resolve_game_selection(
-        use_game_disk,
-        stored_or_requested,
-        &discovered,
-    ))
 }
 
 pub async fn update_client(

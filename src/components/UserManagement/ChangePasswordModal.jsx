@@ -1,3 +1,4 @@
+import { newAccountPassword } from "@/lib/newAccountPassword";
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -7,10 +8,7 @@ import { useUserManagement } from '@/hooks/useUserManagement';
 import { useToastStore } from '@/store/useToastStore';
 
 const changePasswordSchema = z.object({
-  password: z
-    .string()
-    .min(6, 'Password must be at least 6 characters')
-    .max(100, 'Password must be less than 100 characters'),
+  password: newAccountPassword,
   confirmPassword: z.string(),
 }).refine((data) => data.password === data.confirmPassword, {
   message: "Passwords don't match",

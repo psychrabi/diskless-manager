@@ -1,3 +1,4 @@
+import { newAccountPassword } from "@/lib/newAccountPassword";
 import { Label } from "@/components/ui/label";
 import { FieldError } from "@/components/ui/field";
 import { DialogFooter } from "@/components/ui/dialog";
@@ -21,10 +22,7 @@ const editUserSchema = z.object({
 });
 
 const createUserSchema = editUserSchema.extend({
-  password: z
-    .string()
-    .min(6, 'Password must be at least 6 characters')
-    .max(100, 'Password must be less than 100 characters'),
+  password: newAccountPassword,
   confirmPassword: z.string(),
 }).refine((data) => data.password === data.confirmPassword, {
   message: "Passwords don't match",

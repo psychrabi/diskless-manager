@@ -1,5 +1,3 @@
-import { CardSkeleton, LoadingSkeleton, TableSkeleton } from "./LoadingSkeleton.jsx";
-import { Activity } from "./Activity.jsx";
 import { Button } from "./AppButton.jsx";
 import { Card } from "./AppCard.jsx";
 import { ContextMenu } from "./ContextMenu.jsx";
@@ -14,24 +12,29 @@ import { StatusDot } from "./StatusDot.jsx";
 import { StatCard } from "./StatCard.jsx";
 import { ToastContainer } from "./ToastContainer.jsx";
 
-export * from "./AppTable.jsx";
+export {
+  Table,
+  TableHeader,
+  TableBody,
+  TableFooter,
+  TableRow,
+  TableHead,
+  TableCell,
+  TableCaption,
+} from "./table.jsx";
 
 export {
-  Activity,
   Button,
   Card,
-  CardSkeleton,
   ContextMenu,
   Error,
   Input,
   Loading,
-  LoadingSkeleton,
   Modal,
   PageHeader,
   Select,
   StatCard,
   StatusBadge,
   StatusDot,
-  TableSkeleton,
   ToastContainer,
 };

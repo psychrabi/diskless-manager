@@ -17,7 +17,8 @@ use crate::{
 };
 
 fn can_use_typed_update(request: &UpdateClientRequest) -> bool {
-    request.action.is_none()
+    request.installer_media_id.is_none()
+        && request.action.is_none()
         && request.make_super.is_none()
         && request.name.is_none()
         && request.master.is_none()

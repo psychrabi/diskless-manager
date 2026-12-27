@@ -287,60 +287,6 @@ fn storage_configuration_changed(client: &Client, request: &UpdateClientRequest)
         || (request.master.is_some() && request.installer_media_id != client.installer_media_id)
 }
 
-async fn installer_media_for_assignment(
-    state: &AppState,
-    media_id: Option<&str>,
-    verify_checksum: bool,
-) -> anyhow::Result<Option<crate::persistence::InstallerMedia>> {
-    let Some(media_id) = media_id else {
-        return Ok(None);
-    };
-    let media = if verify_checksum {
-        state
-            .installer_media_service()
-            .await
-            .verify_integrity(media_id)
-            .await?
-    } else {
-        state
-            .application
-            .installer_media
-            .get(media_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("installer media '{media_id}' is not cataloged"))?
-    };
-    anyhow::ensure!(
-        media.validation_state == crate::persistence::StructuralValidationState::Valid,
-        "installer media has not passed structural validation"
-    );
-    Ok(Some(media))
-}
-
-async fn ensure_installation_master_is_exclusive(
-    state: &AppState,
-    master: &str,
-    client_id: Option<&str>,
-) -> ApiResult<()> {
-    let assigned_client: Option<String> = if let Some(client_id) = client_id {
-        client::first_other_client_for_master(&state.db_pool, master, client_id).await
-    } else {
-        client::first_client_for_master(&state.db_pool, master).await
-    }
-    .map_err(|error| {
-        tracing::error!(%master, error = %format_args!("{error:#}"), "failed to check installation image assignments");
-        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to check installation image assignments", Value::Null)
-    })?;
-
-    if let Some(name) = assigned_client {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            format!("Installation image '{master}' is already assigned to client '{name}'"),
-            Value::Null,
-        ));
-    }
-    Ok(())
-}
-
 async fn ensure_public_image_assignment(state: &AppState, master: &str) -> ApiResult<()> {
     let status: Option<String> = image::stored_image_status(&state.db_pool, master)
         .await
@@ -389,7 +335,7 @@ fn game_configuration_changed(
 ///
 /// Empty + switch on means all currently discovered masters; otherwise
 /// the stored/requested list intersected with discovery.
-fn resolve_effective_game_selection(
+pub(super) fn resolve_effective_game_selection(
     state: &AppState,
     use_game_disk: bool,
     stored_or_requested: &[String],
@@ -511,31 +457,6 @@ pub async fn create_client(
 
     ensure_public_image_assignment(&state, &request.master).await?;
 
-    let installer_media: Option<crate::persistence::InstallerMedia> = None;
-    let _installation_master_guard = if installer_media.is_some() {
-        let resource = format!("installation-master:{}", request.master);
-        Some(state.client_mutations.lock_resource(&resource).await)
-    } else {
-        None
-    };
-    if installer_media.is_some()
-        && (request
-            .snapshot
-            .as_deref()
-            .is_some_and(|snapshot| !snapshot.trim().is_empty())
-            || request.use_game_disk.unwrap_or(false)
-            || request.keep_writeback.unwrap_or(false))
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "OS installation requires the master directly with writeback and game disks disabled",
-            Value::Null,
-        ));
-    }
-    if installer_media.is_some() {
-        ensure_installation_master_is_exclusive(&state, &request.master, None).await?;
-    }
-
     if request.chap_enabled == Some(true) && !settings.client_features.enable_chap_authentication {
         return Err(api_error(
             StatusCode::FORBIDDEN,
@@ -570,7 +491,6 @@ pub async fn create_client(
             Value::Null,
         )
     })?;
-    storage_spec.installer_iso = installer_media.map(|media| media.managed_path);
 
     // Resolve the game selection up front: empty + switch on means all
     // currently discovered masters.
@@ -804,50 +724,8 @@ pub async fn update_client(
             Value::Null,
         ));
     }
-    let full_form_update = request.master.is_some();
-    let effective_master = request.master.as_deref().unwrap_or(&existing_client.master);
-    if full_form_update {
-        ensure_public_image_assignment(&state, effective_master).await?;
-    }
-    let effective_media_id: Option<&str> = None;
-    let media_changed = effective_media_id != existing_client.installer_media_id.as_deref();
-    let installer_media = installer_media_for_assignment(&state, effective_media_id, media_changed)
-        .await
-        .map_err(|error| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                format!("Invalid installation media: {error:#}"),
-                Value::Null,
-            )
-        })?;
-    let _installation_master_guard = if installer_media.is_some() {
-        let resource = format!("installation-master:{effective_master}");
-        Some(state.client_mutations.lock_resource(&resource).await)
-    } else {
-        None
-    };
-    let effective_snapshot = if full_form_update {
-        request.snapshot.as_deref()
-    } else {
-        existing_client.snapshot.as_deref()
-    };
-    if installer_media.is_some()
-        && (effective_snapshot.is_some_and(|snapshot| !snapshot.trim().is_empty())
-            || request
-                .use_game_disk
-                .unwrap_or(existing_client.use_game_disk.unwrap_or(false))
-            || request
-                .keep_writeback
-                .unwrap_or(existing_client.keep_writeback.unwrap_or(false)))
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "OS installation requires the master directly with writeback and game disks disabled",
-            Value::Null,
-        ));
-    }
-    if installer_media.is_some() {
-        ensure_installation_master_is_exclusive(&state, effective_master, Some(&id)).await?;
+    if let Some(master) = request.master.as_deref() {
+        ensure_public_image_assignment(&state, master).await?;
     }
 
     // ========================================================================
@@ -883,7 +761,6 @@ pub async fn update_client(
             id,
             existing_client,
             request,
-            installer_media,
         ))
     })
     .await
@@ -1107,34 +984,6 @@ mod error_contract_tests {
             metrics_collector: std::sync::Arc::new(crate::metrics::MetricsCollector::default()),
             ssh_executor: std::sync::Arc::new(crate::ssh_executor::SshExecutor::new()),
             application: std::sync::Arc::new(crate::application::ApplicationServices::new(pool)),
-        }
-    }
-
-    #[tokio::test]
-    async fn installer_media_assignment_accepts_every_catalog_media_type() {
-        let state = test_state().await;
-        let now = chrono::Utc::now().to_rfc3339();
-        for (index, media_type) in ["windows_iso", "winpe", "linux_iso", "other_iso"]
-            .into_iter()
-            .enumerate()
-        {
-            let id = format!("media-{index}");
-            sqlx::query("INSERT INTO installer_media (id, display_name, media_type, managed_path, byte_size, checksum, validation_state, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, 2048, 'sha', 'valid', 0, ?, ?)")
-                .bind(&id)
-                .bind(&id)
-                .bind(media_type)
-                .bind(format!("/managed/{id}.iso"))
-                .bind(&now)
-                .bind(&now)
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-
-            let selected = super::installer_media_for_assignment(&state, Some(&id), false)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(selected.id, id);
         }
     }
 

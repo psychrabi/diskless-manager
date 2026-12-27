@@ -943,30 +943,6 @@ pub(crate) async fn persist_client_runtime_state(
     .await
 }
 
-pub(crate) async fn first_other_client_for_master(
-    pool: &SqlitePool,
-    master: &str,
-    client_id: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT name FROM clients WHERE master = ? AND id <> ? ORDER BY name LIMIT 1",
-    )
-    .bind(master)
-    .bind(client_id)
-    .fetch_optional(pool)
-    .await
-}
-
-pub(crate) async fn first_client_for_master(
-    pool: &SqlitePool,
-    master: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT name FROM clients WHERE master = ? ORDER BY name LIMIT 1")
-        .bind(master)
-        .fetch_optional(pool)
-        .await
-}
-
 /// Replaces the entire selection in one transaction.
 pub(crate) async fn replace_game_selection(
     pool: &SqlitePool,

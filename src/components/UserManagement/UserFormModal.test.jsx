@@ -21,7 +21,7 @@ it("requires matching passwords and defaults new accounts to user", async () => 
   render(<UserFormModal isOpen onClose={vi.fn()} />);
   const fill = (placeholder, value) =>
     fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } });
-  const password = crypto.randomUUID();
+  const password = "StrongPass1";
   fill("Enter username", "alice");
   fill("Enter password", password);
   fill("Confirm password", `${password}-mismatch`);

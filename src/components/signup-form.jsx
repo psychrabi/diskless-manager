@@ -23,7 +23,7 @@ export function SignupForm({ onSubmit, register, errors, isSubmitting, onLogin }
             <Field data-invalid={!!errors.password}>
               <FieldLabel htmlFor="password">Password</FieldLabel>
               <Input id="password" type="password" autoComplete="new-password" className="h-11 rounded-lg bg-background" aria-invalid={!!errors.password} aria-describedby="password-help password-error" disabled={isSubmitting} {...register("password")} />
-              <FieldDescription id="password-help">Use at least 8 characters, including an uppercase letter, a lowercase letter, and a number.</FieldDescription>
+              <FieldDescription id="password-help">Use 8–72 bytes, including an uppercase letter, a lowercase letter, and a number.</FieldDescription>
               <FieldError id="password-error">{errors.password?.message}</FieldError>
             </Field>
             <Field data-invalid={!!errors.confirmPassword}>

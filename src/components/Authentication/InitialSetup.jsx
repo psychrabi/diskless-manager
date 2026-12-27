@@ -1,3 +1,4 @@
+import { newAccountPassword } from "@/lib/newAccountPassword";
 import { SignupForm } from "@/components/signup-form";
 import { useToastStore } from "@/store/useToastStore";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -17,13 +18,7 @@ const initialSetupSchema = z
         /^[a-zA-Z0-9_-]+$/,
         "Username can only contain alphanumeric characters, underscores, and hyphens"
       ),
-    password: z
-      .string()
-      .min(8, "Password must be at least 8 characters")
-      .regex(
-        /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/,
-        "Password must contain at least one uppercase letter, one lowercase letter, and one number"
-      ),
+    password: newAccountPassword,
     confirmPassword: z.string().min(1, "Please confirm your password"),
   })
   .refine((data) => data.password === data.confirmPassword, {

@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader, StatCard } from "@/components/ui";
-import { LoadingSkeleton } from "@/components/ui/LoadingSkeleton";
 import ClientActionsMenu from "./ClientActionsMenu";
 import { HardDrive, PlusCircle, Users, Wifi, WifiOff, History, Clock, ChevronDown } from "lucide-react";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
@@ -141,7 +140,11 @@ const ClientManagement = () => {
         </div>
         <Card>
           <CardContent>
-            <LoadingSkeleton variant="table" count={5} />
+            <div className="flex flex-col gap-3" aria-hidden="true">
+              {Array.from({ length: 5 }, (_, index) => (
+                <Skeleton key={index} className="h-12 w-full" />
+              ))}
+            </div>
           </CardContent>
         </Card>
       </div>
