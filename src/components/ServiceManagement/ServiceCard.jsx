@@ -17,7 +17,7 @@ const serviceNames = { dhcp: "DHCP", tftp: "TFTP", http: "HTTP", iscsi: "iSCSI",
 
 const serviceDescriptions = {
   dhcp: "Provides IP addresses and PXE boot parameters to network boot clients.",
-  tftp: "Serves boot files (bootloader, kernel, initrd, boot menu ipxe files) via TFTP protocol.",
+  tftp: "Serves boot files (ipxe menu, bootloader, kernel, initrd, etc. ) via TFTP protocol.",
   iscsi: "iSCSI Target — serves disk images as network block devices via LIO/ConfigFS.",
   nfs: "Network File System server for sharing filesystems (used for linux OSes).",
   samba: "Samba file server for Windows-compatible network file sharing.",
