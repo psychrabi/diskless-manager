@@ -57,6 +57,15 @@ describe("sidebar-07 workspace", () => {
     expect(localStorage.getItem("diskless:sidebar-open")).toBe("true");
   });
 
+  it("shows the section as context and announces telemetry health", () => {
+    render(<Workspace />);
+    const breadcrumbNav = screen.getByRole("navigation", { name: "breadcrumb" });
+    const breadcrumb = within(breadcrumbNav);
+    expect(breadcrumb.getByText("Client Management")).toBeInTheDocument();
+    expect(breadcrumb.queryByRole("link", { name: "Client Management" })).not.toBeInTheDocument();
+    expect(within(breadcrumbNav.closest("header")).getByRole("status")).toHaveTextContent("Telemetry live");
+  });
+
   it("opens mobile navigation and closes it after following a route", async () => {
     window.matchMedia.mockImplementation((query) => ({
       matches: query === "(max-width: 767px)", media: query,
@@ -83,7 +92,7 @@ describe("sidebar-07 workspace", () => {
     expect(logout).toHaveBeenCalledOnce();
   });
 
-  it("orders the infrastructure links and shows Network Drivers to admins", () => {
+  it("groups related pages and shows Network Drivers to admins", () => {
     const { unmount } = render(<Workspace />);
     expect(screen.queryByRole("link", { name: "Network Drivers" })).not.toBeInTheDocument();
     unmount();
@@ -92,8 +101,16 @@ describe("sidebar-07 workspace", () => {
     render(<Workspace />);
     authState.role = "user";
     const nav = within(screen.getByRole("navigation", { name: "Main navigation" }));
-    expect(nav.getAllByRole("link").slice(1, 9).map((link) => link.textContent)).toEqual([
-      "Clients", "Remote", "Groups", "Images", "Disks", "Image factory", "Pending Recovery", "Network Drivers",
+    const linksIn = (name) =>
+      within(nav.getByRole("group", { name })).getAllByRole("link").map((link) => link.textContent);
+    expect(linksIn("Overview")).toEqual(["Dashboard"]);
+    expect(linksIn("Client Management")).toEqual(["Clients", "Groups", "Remote"]);
+    expect(linksIn("Images and Storage")).toEqual([
+      "Images", "Image factory", "Network Drivers", "Installer Media", "Disks", "Pending Recovery",
+    ]);
+    expect(linksIn("System Operations")).toEqual(["Services", "Logs", "SSH Tester"]);
+    expect(linksIn("Administration")).toEqual([
+      "System Settings", "Application Settings", "Setup Wizard", "Users", "License",
     ]);
     expect(nav.getByRole("link", { name: "Network Drivers" })).toHaveAttribute("href", "/network-drivers");
   });

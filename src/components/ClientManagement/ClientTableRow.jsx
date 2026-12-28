@@ -109,10 +109,10 @@ const UptimeCell = ({ uptimeSeconds }) => {
   );
 };
 
-const Detail = ({ label, children }) => (
-  <div className="min-w-0">
+const Detail = ({ label, children, className = "" }) => (
+  <div className={`min-w-0 ${className}`}>
     <dt className="text-xs text-muted-foreground">{label}</dt>
-    <dd className="mt-0.5 truncate text-sm">{children}</dd>
+    <dd className="mt-0.5 wrap-anywhere text-sm">{children}</dd>
   </div>
 );
 
@@ -126,7 +126,7 @@ const ClientTableRow = ({ client, clientMetrics, onMoreActions }) => {
             <div className="flex min-w-0 items-center gap-2">
               <ClientStatusIcon status={client.status} />
               <div className="min-w-0">
-                <span className="block truncate font-semibold">{client.name}</span>
+                <span className="block wrap-anywhere font-semibold">{client.name}</span>
                 <span className="block text-xs text-muted-foreground">{client.status || "Offline"}</span>
               </div>
             </div>
@@ -136,13 +136,20 @@ const ClientTableRow = ({ client, clientMetrics, onMoreActions }) => {
             </div>
           </div>
           <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3">
-            <Detail label="MAC address">{client.mac}</Detail>
-            <Detail label="IP address">{client.ip}</Detail>
-            <Detail label="Boot image"><span title={client.master}>{client.master?.split("/").at(-1)}</span>{snapshotName && <span className="block truncate text-xs text-muted-foreground" title={client.snapshot}>{snapshotName}</span>}</Detail>
+            <Detail label="MAC address" className="col-span-2 min-[400px]:col-span-1">
+              <span className="font-mono-data text-xs">{client.mac || "—"}</span>
+            </Detail>
+            <Detail label="IP address">
+              <span className="font-mono-data text-xs">{client.ip || "—"}</span>
+            </Detail>
             <Detail label="Uptime"><UptimeCell uptimeSeconds={clientMetrics?.uptime_seconds} /></Detail>
+            <Detail label="Boot image" className="col-span-2 min-[400px]:col-span-1">
+              {client.master?.split("/").at(-1) || "—"}
+              {snapshotName && <span className="block text-xs text-muted-foreground">{snapshotName}</span>}
+            </Detail>
           </dl>
           <details className="mt-3 border-t pt-2 text-sm">
-            <summary className="cursor-pointer py-1 font-medium text-muted-foreground">Storage activity</summary>
+            <summary className="cursor-pointer py-3 font-medium focus-visible:outline-2 focus-visible:outline-ring text-muted-foreground">Storage activity</summary>
             <dl className="mt-2 grid grid-cols-2 gap-4">
             <Detail label="Read / write (MB/s)">
               {clientMetrics?.iscsi ? <span className="tabular-nums">{clientMetrics.iscsi.read_speed_mbps?.toFixed(2) ?? "—"} / {clientMetrics.iscsi.write_speed_mbps?.toFixed(2) ?? "—"}</span> : "No sample"}

@@ -103,13 +103,14 @@ export default function ServiceCard({
   return (
     <Card
       icon={Icon}
-      title={displayName}
-      subtitle={service.name}
-      className="md:row-span-4 md:grid md:grid-rows-subgrid md:gap-y-0"
+      title={<h2 className="wrap-anywhere">{displayName}</h2>}
+      subtitle={displayName.toLowerCase() === service.name.toLowerCase() ? undefined : service.name}
+      className="pt-0 md:row-span-4 md:grid md:grid-rows-subgrid md:gap-y-0"
+      headerClass="flex-nowrap [&>div:first-child]:flex-1 [&>div:last-child]:shrink-0"
       bodyClass="md:row-span-3 md:grid md:grid-rows-subgrid"
       actions={
         <Badge variant={service.running ? "success" : "destructive"} className="gap-1.5">
-          <span className="size-1.5 rounded-full bg-current" />
+          <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
           {service.running ? "Running" : "Stopped"}
         </Badge>
       }

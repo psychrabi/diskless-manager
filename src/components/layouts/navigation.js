@@ -8,22 +8,39 @@ export const navSections = [
     ],
   },
   {
-    label: "Infrastructure",
+    label: "Client Management",
     items: [
       { id: "clients", to: "/clients", label: "Clients", icon: Laptop2 },
-      { id: "remote", to: "/remote", label: "Remote", icon: MonitorPlay, adminOnly: true },
       { id: "groups", to: "/groups", label: "Groups", icon: Boxes },
-      { id: "images", to: "/images", label: "Images", icon: FilesIcon },
-      { id: "disks", to: "/disks", label: "Disks", icon: HardDrive },
-      { id: "client-provisioning", to: "/client-provisioning", label: "Image factory", icon: Disc3, adminOnly: true },
-      { id: "pending-recovery", to: "/pending-recovery", label: "Pending Recovery", icon: RotateCw },
-      { id: "network-drivers", to: "/network-drivers", label: "Network Drivers", icon: Network, adminOnly: true },
-      { id: "installer-media", to: "/installer-media", label: "Installer Media", icon: Disc3, adminOnly: true },
-      { id: "services", to: "/services", label: "Services", icon: Server },
+      { id: "remote", to: "/remote", label: "Remote", icon: MonitorPlay, adminOnly: true },
     ],
   },
   {
-    label: "Configuration",
+    label: "Images and Storage",
+    items: [
+      { id: "images", to: "/images", label: "Images", icon: FilesIcon },
+      { id: "client-provisioning", to: "/client-provisioning", label: "Image factory", icon: Disc3, adminOnly: true },
+      { id: "network-drivers", to: "/network-drivers", label: "Network Drivers", icon: Network, adminOnly: true },
+      { id: "installer-media", to: "/installer-media", label: "Installer Media", icon: Disc3, adminOnly: true },
+      { id: "disks", to: "/disks", label: "Disks", icon: HardDrive },
+      { id: "pending-recovery", to: "/pending-recovery", label: "Pending Recovery", icon: RotateCw },
+    ],
+  },
+  {
+    label: "System Operations",
+    items: [
+      { id: "services", to: "/services", label: "Services", icon: Server },
+      { id: "logs", to: "/logs", label: "Logs", icon: File },
+      {
+        id: "ssh-tester",
+        to: "/ssh-tester",
+        label: "SSH Tester",
+        icon: Terminal,
+      },
+    ],
+  },
+  {
+    label: "Administration",
     items: [
       {
         id: "settings",
@@ -38,19 +55,7 @@ export const navSections = [
         icon: SlidersHorizontal,
       },
       { id: "setup", to: "/setup", label: "Setup Wizard", icon: SquareLibrary },
-    ],
-  },
-  {
-    label: "Management",
-    items: [
       { id: "users", to: "/users", label: "Users", icon: Users2, adminOnly: true },
-      {
-        id: "ssh-tester",
-        to: "/ssh-tester",
-        label: "SSH Tester",
-        icon: Terminal,
-      },
-      { id: "logs", to: "/logs", label: "Logs", icon: File },
       { id: "license", to: "/license", label: "License", icon: KeyRound, adminOnly: true },
     ],
   },

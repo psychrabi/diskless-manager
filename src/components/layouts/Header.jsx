@@ -1,6 +1,6 @@
-import { Link, useLocation } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import {
-  Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList,
+  Breadcrumb, BreadcrumbItem, BreadcrumbList,
   BreadcrumbPage, BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import { Separator } from "@/components/ui/separator";
@@ -14,11 +14,10 @@ export default function Header() {
   const current = getNavigationItem(pathname);
   const { isConnected, error } = useMetricsStatus();
   const statusLabel = isConnected ? "Telemetry live" : error ? "Telemetry offline" : "Connecting";
+  const compactStatus = isConnected ? "Live" : error ? "Offline" : "Connecting";
   const statusTone = isConnected
     ? "border-success/25 text-success"
-    : error
-      ? "border-border text-muted-foreground"
-      : "border-border text-muted-foreground";
+    : "border-border text-muted-foreground";
 
   return (
     <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-4 sm:px-7 lg:px-10">
@@ -28,12 +27,7 @@ export default function Header() {
         <Breadcrumb className="min-w-0">
           <BreadcrumbList className="flex-nowrap items-center gap-2 text-[13px] sm:gap-2.5 xl:text-sm">
             <BreadcrumbItem className="hidden sm:flex">
-              <BreadcrumbLink
-                render={<Link to="/" />}
-                className="text-xs font-medium text-muted-foreground hover:text-foreground"
-              >
-                {current.section}
-              </BreadcrumbLink>
+              <span className="text-xs font-medium text-muted-foreground">{current.section}</span>
             </BreadcrumbItem>
             <BreadcrumbSeparator className="hidden text-border sm:block" />
             <BreadcrumbItem className="min-w-0">
@@ -42,9 +36,9 @@ export default function Header() {
           </BreadcrumbList>
         </Breadcrumb>
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-1 sm:gap-2">
         <div
-          className={`hidden items-center gap-2 rounded-full border px-2.5 py-1 sm:flex ${statusTone}`}
+          className={`flex items-center gap-1.5 rounded-full border px-1.5 py-1 sm:gap-2 sm:px-2.5 ${statusTone}`}
           role="status"
           aria-live="polite"
           title={isConnected ? "Live telemetry connected" : error ? "Telemetry disconnected" : "Connecting to telemetry"}
@@ -53,7 +47,9 @@ export default function Header() {
             className={`size-1.5 rounded-full ${isConnected ? "bg-success" : "bg-muted-foreground/60"}`}
             aria-hidden="true"
           />
-          <span className="text-xs font-medium">{statusLabel}</span>
+          <span className="hidden text-xs font-medium sm:inline">{statusLabel}</span>
+          <span className="sr-only sm:hidden">{statusLabel}</span>
+          <span className="text-xs font-medium sm:hidden" aria-hidden="true">{compactStatus}</span>
         </div>
         <ThemeToggle />
       </div>

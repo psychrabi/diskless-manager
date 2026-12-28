@@ -57,7 +57,7 @@ export default function Sidebar() {
       <SidebarContent className="group-data-[collapsible=icon]:overflow-y-auto">
         <nav aria-label="Main navigation" className="py-2">
           {visibleSections.map((section) => (
-            <SidebarGroup key={section.label} className="px-3 py-1">
+            <SidebarGroup key={section.label} role="group" aria-label={section.label} className="px-3 py-1">
               <SidebarGroupLabel className="h-7 px-2.5 text-xs font-medium text-sidebar-foreground/75">
                 {section.label}
               </SidebarGroupLabel>
