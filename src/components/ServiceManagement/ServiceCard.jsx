@@ -115,7 +115,7 @@ export default function ServiceCard({
         </Badge>
       }
     >
-      <div className="flex flex-col gap-3 pb-4 md:pt-4">
+      <div className="flex flex-col gap-2 pb-3 md:pt-3">
         <p className="text-sm leading-relaxed text-muted-foreground">
           {serviceDescriptions[service.name] || "System service"}
         </p>
@@ -155,25 +155,26 @@ export default function ServiceCard({
             Start
           </Button>
         )}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-x-2 border-t border-border pt-2">
         <Button
           icon={Eye}
           variant="ghost"
-          className="flex-1"
           onClick={() => onViewConfig(service.name, displayName)}
         >
           View Config
         </Button>
+        <Button
+          icon={service.starts_on_boot ? ToggleRight : ToggleLeft}
+          variant="ghost"
+          className={service.starts_on_boot ? "text-primary" : "text-muted-foreground"}
+          aria-pressed={Boolean(service.starts_on_boot)}
+          loading={loadingAction === "enable_boot" || loadingAction === "disable_boot"}
+          onClick={handleBootToggle}
+        >
+          Start on boot
+        </Button>
       </div>
-      <Button
-        icon={service.starts_on_boot ? ToggleRight : ToggleLeft}
-        variant="ghost"
-        className="w-full mt-2"
-        loading={loadingAction === "enable_boot" || loadingAction === "disable_boot"}
-        onClick={handleBootToggle}
-        title={service.starts_on_boot ? "Stop starting on boot" : "Start on boot"}
-      >
-        {service.starts_on_boot ? "Starts on boot" : "Manual start only"}
-      </Button>
       <Modal isOpen={!!elevation} onClose={closeElevation} title="Administrator authorization" size="sm">
         <form onSubmit={authorizeAndRetry} className="space-y-4">
           <p className="text-sm text-muted-foreground">Enter administrator credentials to perform this action.</p>

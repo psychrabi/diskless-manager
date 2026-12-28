@@ -28,7 +28,7 @@ export default function Sidebar() {
 
   return (
     <SidebarRoot collapsible="icon" variant="sidebar" className="border-r border-sidebar-border">
-      <SidebarHeader className="px-3 pt-4 pb-2 max-md:pr-12">
+      <SidebarHeader className="px-3 pt-4 pb-2 max-md:pr-12 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-0">
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton
@@ -36,9 +36,9 @@ export default function Sidebar() {
               render={<Link to="/" />}
               onClick={closeMobile}
               aria-label="Diskless Manager home"
-              className="h-14 rounded-lg px-2 hover:bg-sidebar-accent/60"
+              className="h-14 rounded-lg px-2 hover:bg-sidebar-accent/60 group-data-[collapsible=icon]:justify-center"
             >
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground group-data-[collapsible=icon]:size-8">
                 <Boxes className="size-[18px]" aria-hidden="true" />
               </div>
               <div className="grid min-w-0 flex-1 text-left leading-tight group-data-[collapsible=icon]:hidden">
@@ -57,11 +57,11 @@ export default function Sidebar() {
       <SidebarContent className="group-data-[collapsible=icon]:overflow-y-auto">
         <nav aria-label="Main navigation" className="py-2">
           {visibleSections.map((section) => (
-            <SidebarGroup key={section.label} role="group" aria-label={section.label} className="px-3 py-1">
-              <SidebarGroupLabel className="h-7 px-2.5 text-xs font-medium text-sidebar-foreground/75">
+            <SidebarGroup key={section.label} role="group" aria-label={section.label} className="px-3 py-1 group-data-[collapsible=icon]:mx-2 group-data-[collapsible=icon]:w-auto group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:py-2 group-data-[collapsible=icon]:not-first:border-t group-data-[collapsible=icon]:border-sidebar-border">
+              <SidebarGroupLabel className="h-7 px-2.5 text-xs font-medium text-sidebar-foreground/75 group-data-[collapsible=icon]:hidden">
                 {section.label}
               </SidebarGroupLabel>
-              <SidebarMenu className="gap-0.5">
+              <SidebarMenu className="gap-0.5 group-data-[collapsible=icon]:items-center">
                 {section.items.map((item) => (
                   <SidebarMenuItem key={item.id}>
                     <SidebarMenuButton
@@ -73,7 +73,7 @@ export default function Sidebar() {
                       className="relative h-9 rounded-md px-2.5 text-[13px] text-sidebar-foreground/85 xl:h-10 xl:text-sm transition-colors duration-150 ease-out before:absolute before:inset-y-1.5 before:left-0 before:w-[2px] before:rounded-full before:bg-sidebar-primary before:opacity-0 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground data-active:bg-sidebar-accent data-active:font-medium data-active:text-sidebar-accent-foreground data-active:before:opacity-100 [&_svg]:text-sidebar-foreground/70 [&_svg]:transition-colors data-active:[&_svg]:text-sidebar-primary"
                     >
                       <item.icon />
-                      <span>{item.label}</span>
+                      <span className="group-data-[collapsible=icon]:hidden">{item.label}</span>
                     </SidebarMenuButton>
                   </SidebarMenuItem>
                 ))}
@@ -83,7 +83,7 @@ export default function Sidebar() {
         </nav>
       </SidebarContent>
       <SidebarSeparator className="mx-4 opacity-100" />
-      <SidebarFooter className="p-3 pt-2">
+      <SidebarFooter className="p-3 pt-2 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-0">
         <NavUser />
         <VersionInfo />
       </SidebarFooter>
