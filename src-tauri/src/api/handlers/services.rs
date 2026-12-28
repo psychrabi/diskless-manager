@@ -70,7 +70,7 @@ pub async fn list_services(
     let service_display_names = [
         ("dhcp", "DHCP Server"),
         ("tftp", "TFTP Server"),
-        ("iscsi", "iSCSI Target (LIO)"),
+        ("iscsi", "iSCSI Target"),
         ("nfs", "NFS Server"),
         ("http", "HTTP Server"),
         ("samba", "Samba Server"), // Add Samba if needed

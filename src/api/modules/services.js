@@ -1,7 +1,13 @@
 import { apiRequest } from "../client";
 
 export async function listServices() {
-  return apiRequest("/api/services");
+  const services = await apiRequest("/api/services");
+  // Older servers include the storage implementation in the display name.
+  return services?.map((service) =>
+    service.name === "iscsi" && service.display_name === "iSCSI Target (LIO)"
+      ? { ...service, display_name: "iSCSI Target" }
+      : service,
+  );
 }
 
 export async function startService(name, authToken) {
