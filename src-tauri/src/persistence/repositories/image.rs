@@ -464,18 +464,110 @@ impl ImageRepository {
         prune_missing_storage_revisions: bool,
     ) -> Result<bool> {
         if !prune_missing_storage_revisions {
-            let assigned: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM images i JOIN clients c
-                 ON c.master = i.name OR c.writeback = i.name
-                 WHERE i.id = ? AND i.kind != 'snapshot')",
-            )
-            .bind(id)
-            .fetch_one(&mut **transaction)
-            .await?;
-            anyhow::ensure!(
-                !assigned,
-                "cannot delete image while clients are assigned to it"
-            );
+            let image: Option<(String, String, Option<String>)> =
+                sqlx::query_as("SELECT i.kind, i.name, i.parent_id FROM images i WHERE i.id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut **transaction)
+                    .await?;
+
+            if let Some((kind, name, parent_id)) = image {
+                if kind == "snapshot" {
+                    let parent_id = parent_id.context("snapshot has no parent image")?;
+                    let parent_name: Option<String> =
+                        sqlx::query_scalar("SELECT name FROM images WHERE id = ?")
+                            .bind(&parent_id)
+                            .fetch_optional(&mut **transaction)
+                            .await?;
+                    let parent_name =
+                        parent_name.context("snapshot parent image does not exist")?;
+                    let full_name = format!("{parent_name}@{name}");
+
+                    let assigned: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM clients WHERE snapshot = ? OR snapshot = ?",
+                    )
+                    .bind(&full_name)
+                    .bind(&name)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+                    anyhow::ensure!(
+                        assigned == 0,
+                        "cannot delete image: snapshot is a client's assigned boot snapshot"
+                    );
+
+                    let clones: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM images WHERE source_snapshot = ? OR source_snapshot = ?",
+                    )
+                    .bind(&full_name)
+                    .bind(&name)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+                    anyhow::ensure!(
+                        clones == 0,
+                        "cannot delete image: a managed clone was created from this snapshot"
+                    );
+
+                    let spares: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM client_writeback_spares WHERE source_snapshot = ? OR source_snapshot = ?",
+                    )
+                    .bind(&full_name)
+                    .bind(&name)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+                    anyhow::ensure!(
+                        spares == 0,
+                        "cannot delete image: a prewarmed writeback uses this snapshot"
+                    );
+
+                    let sessions: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM installation_sessions
+                         WHERE closed_at IS NULL
+                           AND (verification_snapshot = ? OR verification_snapshot = ?)
+                           AND (draft_image_id IS NULL
+                                OR draft_image_id != ?
+                                OR verification_snapshot != ?)",
+                    )
+                    .bind(&full_name)
+                    .bind(&name)
+                    .bind(&parent_id)
+                    .bind(&name)
+                    .bind(&name)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+                    anyhow::ensure!(
+                        sessions == 0,
+                        "cannot delete image: an unfinished installation session owns this snapshot"
+                    );
+
+                    let supers: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM super_sessions
+                         WHERE prior_snapshot = ? OR prior_snapshot = ?
+                            OR working_origin_snapshot = ? OR working_origin_snapshot = ?",
+                    )
+                    .bind(&full_name)
+                    .bind(&name)
+                    .bind(&full_name)
+                    .bind(&name)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+                    anyhow::ensure!(
+                        supers == 0,
+                        "cannot delete image: a Super session recovery record references this snapshot"
+                    );
+                } else {
+                    let assigned: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM clients c
+                         WHERE c.master = ? OR c.writeback = ?)",
+                    )
+                    .bind(&name)
+                    .bind(&name)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+                    anyhow::ensure!(
+                        !assigned,
+                        "cannot delete image while clients are assigned to it"
+                    );
+                }
+            }
 
             let in_use: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM windows_revision_boot_tests t
@@ -1159,6 +1251,115 @@ mod delete_missing_storage_tests {
         transaction.commit().await.unwrap();
         assert!(repo.get("img").await.unwrap().is_none());
         assert!(repo.list_driver_revisions("img").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_delete_refuses_every_durable_owner_without_a_live_clone() {
+        let pool = pool().await;
+        let repo = ImageRepository::new(pool.clone());
+        insert_image(&repo, "master", "pool/image").await;
+        let now = Utc::now();
+        repo.insert(&Image {
+            id: "snap".into(),
+            name: "stable".into(),
+            kind: ImageKind::Snapshot,
+            os_type: OsType::Windows,
+            size_gb: 50,
+            path: "/dev/zvol/pool/image".into(),
+            format: ImageFormat::Raw,
+            status: "ready".into(),
+            description: None,
+            parent_id: Some("master".into()),
+            source_snapshot: None,
+            checksum: None,
+            is_default: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO clients(id,name,mac,ip,master,created_at,updated_at)
+             VALUES ('pc','pc','02:00:00:00:00:01','192.0.2.2','pool/image','','')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A client boot assignment names the snapshot even though no ZFS clone
+        // or metadata clone record exists.
+        sqlx::query("UPDATE clients SET snapshot='pool/image@stable'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = repo.begin_delete("snap", false, &[]).await.err().unwrap();
+        assert!(error.to_string().contains("assigned"), "{error:#}");
+        assert!(repo.get("snap").await.unwrap().is_some());
+
+        sqlx::query("UPDATE clients SET snapshot=NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO client_writeback_spares
+             (client_id,dataset,source_snapshot,fingerprint,status,created_at,retry_after)
+             VALUES ('pc','pool/clients/pc-spare','pool/image@stable','fp','ready',0,0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = repo.begin_delete("snap", false, &[]).await.err().unwrap();
+        assert!(error.to_string().contains("prewarmed"), "{error:#}");
+        sqlx::query("DELETE FROM client_writeback_spares")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO installation_sessions
+             (id,client_id,kind,recipe,source_ip,firmware,verification_snapshot,state,created_at,updated_at)
+             VALUES ('session','pc','factory','windows','192.0.2.10','uefi','stable','saving','now','now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = repo.begin_delete("snap", false, &[]).await.err().unwrap();
+        assert!(
+            error.to_string().contains("installation session"),
+            "{error:#}"
+        );
+        sqlx::query("DELETE FROM installation_sessions")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO super_sessions
+             (id,client_id,prior_image_id,prior_snapshot,working_clone,state,created_at,updated_at)
+             VALUES ('super','pc','master','pool/image@stable','pool/super-clone','active','now','now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = repo.begin_delete("snap", false, &[]).await.err().unwrap();
+        assert!(error.to_string().contains("Super session"), "{error:#}");
+        sqlx::query("DELETE FROM super_sessions")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // A managed clone record keeps only the bare snapshot name.
+        sqlx::query(
+            "INSERT INTO images
+             (id,name,kind,os_type,size_gb,path,format,status,parent_id,source_snapshot,created_at,updated_at)
+             VALUES ('clone','pool/clone','clone','windows',50,'','raw','ready','master','stable','now','now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = repo.begin_delete("snap", false, &[]).await.err().unwrap();
+        assert!(error.to_string().contains("managed clone"), "{error:#}");
+        assert!(repo.get("snap").await.unwrap().is_some());
     }
 
     #[tokio::test]

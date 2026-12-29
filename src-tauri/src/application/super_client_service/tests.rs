@@ -1786,13 +1786,9 @@ async fn failed_entry_removes_only_its_generated_origin_snapshot() {
         .await
         .unwrap()
         .unwrap();
-    let (dataset, snapshot_name) = session
-        .working_origin_snapshot
-        .as_deref()
-        .unwrap()
-        .split_once('@')
-        .unwrap();
-    assert_eq!(dataset, "pool/master");
+    // The failed entry removed the session-generated origin snapshot and
+    // dropped the session's working-origin reference.
+    let snapshot_name = format!("super-origin-{}", session.id.replace('-', ""));
     assert!(!service
         .images
         .snapshots(&session.prior_image_id)

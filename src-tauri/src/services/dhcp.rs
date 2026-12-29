@@ -36,46 +36,6 @@ impl DhcpService {
         }
     }
 
-    async fn load_clients_for_dhcp(&self) -> anyhow::Result<Vec<DhcpClientView>> {
-        let loaders = client_boot_loader::overrides(&self.db_pool).await?;
-        let service = ClientService::new(ClientRepository::new(self.db_pool.clone()));
-        match service.list().await {
-            Ok(clients) => Ok(clients
-                .into_iter()
-                .map(|client| DhcpClientView {
-                    boot_loader: loaders.get(client.id.as_str()).copied().unwrap_or_default(),
-                    name: client.name,
-                    mac: client.mac.to_string(),
-                    ip: client.ip.to_string(),
-                    target_iqn: client.target_iqn,
-                    enabled: client.enabled,
-                })
-                .collect()),
-            Err(error) => {
-                // Historical databases can still contain placeholder IP/MAC/date
-                // values that the strict domain repository intentionally rejects.
-                // Preserve DHCP regeneration for those installations until their
-                // rows are migrated, but keep the normal path on ClientService.
-                warn!(
-                    "failed to load DHCP clients through ClientService ({}); using legacy compatibility reader",
-                    error
-                );
-                let clients = ClientManager::new(self.db_pool.clone()).list().await?;
-                Ok(clients
-                    .into_iter()
-                    .map(|client| DhcpClientView {
-                        boot_loader: loaders.get(&client.id).copied().unwrap_or_default(),
-                        name: client.name,
-                        mac: client.mac,
-                        ip: client.ip,
-                        target_iqn: client.target_iqn,
-                        enabled: client.enabled,
-                    })
-                    .collect())
-            }
-        }
-    }
-
     pub async fn generate_config(&self) -> anyhow::Result<()> {
         let config = &self.settings.dhcp;
         validate_dhcp_config(config)?;
@@ -261,75 +221,111 @@ impl DhcpService {
 
     /// Render, install, and validate client reservations. Returns whether the
     /// installed file changed.
+    ///
+    /// Rendering, reading the installed reservations, comparing them, and
+    /// installing all happen under the shared DHCP configuration lock so a
+    /// concurrent single-client update cannot be overwritten by stale bulk
+    /// state.
     pub async fn generate_client_configs(&self) -> anyhow::Result<bool> {
-        let rendered = self.render_client_configs().await?;
-        let installed = crate::infrastructure::command::read_file_with_sudo(std::path::Path::new(
-            crate::DHCP_CLIENTS_PATH,
-        ))
-        .map_err(|error| anyhow::anyhow!("cannot read DHCP reservations: {error}"))?;
-        if reservations_unchanged(&rendered, installed.as_deref()) {
-            info!("DHCP client reservations unchanged; skipping reinstall");
-            return Ok(false);
-        }
-
-        crate::infrastructure::dhcp::replace_dhcp_clients_config(&rendered)
-            .await
-            .map_err(anyhow::Error::msg)?;
-
-        info!("Static DHCP client configuration validated and written");
-        Ok(true)
-    }
-
-    async fn render_client_configs(&self) -> anyhow::Result<String> {
-        let clients = self.load_clients_for_dhcp().await?;
-        let server_ip = self.settings.dhcp.next_server_ip.trim();
-        let server_ip = if server_ip.is_empty() {
-            self.settings.server.ip_address.trim()
-        } else {
-            server_ip
-        };
-        let client_config = clients
-            .into_iter()
-            .filter(|client| client.enabled && !client.ip.is_empty() && client.ip != "N/A")
-            .map(|client| {
-                let entry = match client
-                    .target_iqn
-                    .as_deref()
-                    .filter(|iqn| !iqn.trim().is_empty())
-                {
-                    // Provisioned clients receive the iSCSI root path so the
-                    // DHCP server points them at their boot target.
-                    Some(iqn) => crate::infrastructure::dhcp::create_dhcp_entry_for_server(
-                        &client.name,
-                        &client.mac,
-                        &client.ip,
-                        iqn,
-                        server_ip,
-                    ),
-                    // Registered-but-unassigned (enrolled) clients still get a
-                    // pinned MAC/IP block; without a root path they fall back to
-                    // the subnet's autoexec.ipxe dispatch loop.
-                    None => crate::infrastructure::dhcp::create_pending_dhcp_entry(
-                        &client.name,
-                        &client.mac,
-                        &client.ip,
-                    ),
-                };
-                crate::infrastructure::dhcp::with_uefi_x64_boot_file(
-                    entry,
-                    client.boot_loader.boot_file(),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-
-        Ok(format!("{client_config}\n"))
+        let settings = self.settings.clone();
+        let db_pool = self.db_pool.clone();
+        crate::infrastructure::dhcp::update_dhcp_clients_config(move || async move {
+            render_client_configs(&settings, &db_pool)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+        .await
+        .map_err(anyhow::Error::msg)
     }
 }
 
-/// Byte-identical reservations mean the daemon already serves them.
-fn reservations_unchanged(rendered: &str, installed: Option<&str>) -> bool {
-    installed == Some(rendered)
+async fn load_clients_for_dhcp(db_pool: &SqlitePool) -> anyhow::Result<Vec<DhcpClientView>> {
+    let loaders = client_boot_loader::overrides(db_pool).await?;
+    let service = ClientService::new(ClientRepository::new(db_pool.clone()));
+    match service.list().await {
+        Ok(clients) => Ok(clients
+            .into_iter()
+            .map(|client| DhcpClientView {
+                boot_loader: loaders.get(client.id.as_str()).copied().unwrap_or_default(),
+                name: client.name,
+                mac: client.mac.to_string(),
+                ip: client.ip.to_string(),
+                target_iqn: client.target_iqn,
+                enabled: client.enabled,
+            })
+            .collect()),
+        Err(error) => {
+            // Historical databases can still contain placeholder IP/MAC/date
+            // values that the strict domain repository intentionally rejects.
+            // Preserve DHCP regeneration for those installations until their
+            // rows are migrated, but keep the normal path on ClientService.
+            warn!(
+                "failed to load DHCP clients through ClientService ({}); using legacy compatibility reader",
+                error
+            );
+            let clients = ClientManager::new(db_pool.clone()).list().await?;
+            Ok(clients
+                .into_iter()
+                .map(|client| DhcpClientView {
+                    boot_loader: loaders.get(&client.id).copied().unwrap_or_default(),
+                    name: client.name,
+                    mac: client.mac,
+                    ip: client.ip,
+                    target_iqn: client.target_iqn,
+                    enabled: client.enabled,
+                })
+                .collect())
+        }
+    }
+}
+
+async fn render_client_configs(
+    settings: &Settings,
+    db_pool: &SqlitePool,
+) -> anyhow::Result<String> {
+    let clients = load_clients_for_dhcp(db_pool).await?;
+    let server_ip = settings.dhcp.next_server_ip.trim();
+    let server_ip = if server_ip.is_empty() {
+        settings.server.ip_address.trim()
+    } else {
+        server_ip
+    };
+    let client_config = clients
+        .into_iter()
+        .filter(|client| client.enabled && !client.ip.is_empty() && client.ip != "N/A")
+        .map(|client| {
+            let entry = match client
+                .target_iqn
+                .as_deref()
+                .filter(|iqn| !iqn.trim().is_empty())
+            {
+                // Provisioned clients receive the iSCSI root path so the
+                // DHCP server points them at their boot target.
+                Some(iqn) => crate::infrastructure::dhcp::create_dhcp_entry_for_server(
+                    &client.name,
+                    &client.mac,
+                    &client.ip,
+                    iqn,
+                    server_ip,
+                ),
+                // Registered-but-unassigned (enrolled) clients still get a
+                // pinned MAC/IP block; without a root path they fall back to
+                // the subnet's autoexec.ipxe dispatch loop.
+                None => crate::infrastructure::dhcp::create_pending_dhcp_entry(
+                    &client.name,
+                    &client.mac,
+                    &client.ip,
+                ),
+            };
+            crate::infrastructure::dhcp::with_uefi_x64_boot_file(
+                entry,
+                client.boot_loader.boot_file(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    Ok(format!("{client_config}\n"))
 }
 
 /// iPXE architecture classes (DHCP option 93) this server answers.
@@ -845,10 +841,21 @@ mod tests {
     #[test]
     fn unchanged_reservations_skip_reinstall_and_restart() {
         let rendered = "host PC001 {\nhardware ethernet aa:bb:cc:dd:ee:ff;\n}\n";
-        assert!(reservations_unchanged(rendered, Some(rendered)));
-        assert!(!reservations_unchanged(rendered, Some("host PC002 {}")));
-        assert!(!reservations_unchanged(rendered, None));
-        assert!(!reservations_unchanged(rendered, Some(rendered.trim_end())));
+        assert!(crate::infrastructure::dhcp::reservations_unchanged(
+            rendered,
+            Some(rendered)
+        ));
+        assert!(!crate::infrastructure::dhcp::reservations_unchanged(
+            rendered,
+            Some("host PC002 {}")
+        ));
+        assert!(!crate::infrastructure::dhcp::reservations_unchanged(
+            rendered, None
+        ));
+        assert!(!crate::infrastructure::dhcp::reservations_unchanged(
+            rendered,
+            Some(rendered.trim_end())
+        ));
     }
 
     #[test]

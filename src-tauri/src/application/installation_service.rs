@@ -241,21 +241,31 @@ impl InstallationService {
                 "waiting" => ("cancelled", "Installer boot window expired; session credentials were revoked"),
                 _ => ("recovery_required", "Installation phase deadline expired; verify the client is powered off before cleanup"),
             };
-            // One failed session must not stop the sweep. A concurrent change
-            // leaves the session for the next sweep or for its new owner.
-            if let Err(error) = self
-                .repository
-                .transition(&session, state, session.progress, message)
-                .await
             {
-                tracing::warn!(
-                    session_id = %session.id,
-                    from = %session.state,
-                    to = state,
-                    error = %format_args!("{error:#}"),
-                    "failed to expire installation session"
-                );
-                continue;
+                // Expiring a session mutates client storage ownership, so the
+                // sweep holds the client's mutation lock for the transition.
+                // close_recovery takes the lock itself for the cancelled path.
+                let _guard = self
+                    .state
+                    .client_mutations
+                    .lock_client_and_resource(&session.client_id, "verified-image-factory")
+                    .await;
+                // One failed session must not stop the sweep. A concurrent change
+                // leaves the session for the next sweep or for its new owner.
+                if let Err(error) = self
+                    .repository
+                    .transition(&session, state, session.progress, message)
+                    .await
+                {
+                    tracing::warn!(
+                        session_id = %session.id,
+                        from = %session.state,
+                        to = state,
+                        error = %format_args!("{error:#}"),
+                        "failed to expire installation session"
+                    );
+                    continue;
+                }
             }
             if state == "cancelled" {
                 if let Err(error) = self.close_recovery(&session.id).await {

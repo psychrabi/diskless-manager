@@ -33,6 +33,10 @@ const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2
 // flight. Terminal states stop the poll instead of refreshing forever.
 const activeInstallStates = new Set(["preparing", "waiting", "installing", "adapting", "saving", "verifying", "manual"]);
 const activeIdentityStates = new Set(["preparing", "applying", "deleting"]);
+const canClearSession = (session) =>
+  Boolean(session?.closed_at) &&
+  session.cleanup_state === "complete" &&
+  session.assignment_state !== "pending";
 const emptyProfile = { hostname: "", timezone: "", locale: "", keyboard: "", sshKey: "", packages: "", postCommands: "" };
 
 export default function ClientProvisioning() {
@@ -440,10 +444,10 @@ export default function ClientProvisioning() {
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={busy || sessions.every(({ actions = [] }) => actions.includes("cancel"))}
+                      disabled={busy || !sessions.some(({ session }) => canClearSession(session))}
                       onClick={() => run(() => clearInstallations(clientId), "Installation history cleared.", {
                         title: "Clear installation history",
-                        description: "Removes this client's finished installation records. Sessions an installer still owns are kept, and storage is released only by clearing its recovery.",
+                        description: "Removes closed sessions whose cleanup is complete and that have no pending image assignment. Open sessions, active recovery, and pending assignments are kept; storage is released only by clearing recovery.",
                         destructive: true,
                       })}
                     >Clear history</Button>

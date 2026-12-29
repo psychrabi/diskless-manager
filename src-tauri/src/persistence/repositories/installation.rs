@@ -196,6 +196,19 @@ impl InstallationRepository {
 
     /// The source image could not take the draft, which is published as `name`.
     pub async fn publish_draft_instead(&self, id: &str, draft_id: &str, name: &str) -> Result<()> {
+        // A retry after the session already recorded the draft as its
+        // published image is a no-op.
+        let already: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT published_image_id, image_name FROM installation_sessions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((published, image_name)) = already {
+            if published.as_deref() == Some(draft_id) && image_name.as_deref() == Some(name) {
+                return Ok(());
+            }
+        }
         let updated = sqlx::query("UPDATE installation_sessions SET published_image_id = ?1, image_name = ?2 WHERE id = ?3 AND draft_image_id = ?1 AND state = 'published' AND closed_at IS NULL")
             .bind(draft_id).bind(name).bind(id).execute(&self.pool).await?.rows_affected();
         anyhow::ensure!(
@@ -273,13 +286,14 @@ impl InstallationRepository {
         tx.commit().await?;
         Ok(())
     }
-    /// Remove a client's finished session records. Sessions an installer still
-    /// owns are never deleted: their storage reservation and recovery record
-    /// outlive the history until cleanup completes. Storage itself is released
-    /// by the recovery actions, not here.
+    /// Remove a client's closed session records once cleanup has completed and
+    /// no image assignment is still pending. Open sessions, cleanup failures,
+    /// and recovery ownership are never deleted: their storage reservation and
+    /// recovery record outlive the history until cleanup completes. Storage
+    /// itself is released by the recovery actions, not here.
     pub async fn clear_history(&self, client_id: &str) -> Result<u64> {
         let deleted = sqlx::query(
-            "DELETE FROM installation_sessions WHERE client_id=? AND state NOT IN ('preparing','waiting','installing','adapting','saving','verifying','manual')",
+            "DELETE FROM installation_sessions WHERE client_id=? AND closed_at IS NOT NULL AND cleanup_state='complete' AND assignment_state!='pending'",
         )
         .bind(client_id)
         .execute(&self.pool)
@@ -909,15 +923,82 @@ mod tests {
     #[tokio::test]
     async fn clearing_history_keeps_sessions_an_installer_still_owns() {
         let repo = database().await;
-        for (id, client, state, closed) in [
-            ("done-a", "client-a", "completed", Some("now")),
-            ("live-a", "client-a", "installing", None),
-            ("failed-b", "client-b", "failed", None),
+        sqlx::query("INSERT INTO clients(id) VALUES ('client-c'),('client-d')")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        for (id, client, state, cleanup, assignment, closed) in [
+            (
+                "done-completed-a",
+                "client-a",
+                "completed",
+                "complete",
+                "not_requested",
+                Some("now"),
+            ),
+            (
+                "done-failed-a",
+                "client-a",
+                "failed",
+                "complete",
+                "not_requested",
+                Some("now"),
+            ),
+            (
+                "done-published-a",
+                "client-a",
+                "completed",
+                "complete",
+                "applied",
+                Some("now"),
+            ),
+            (
+                "pending-assignment-a",
+                "client-a",
+                "completed",
+                "complete",
+                "pending",
+                Some("now"),
+            ),
+            (
+                "cleanup-failed-a",
+                "client-b",
+                "failed",
+                "failed",
+                "not_requested",
+                None,
+            ),
+            (
+                "live-a",
+                "client-a",
+                "installing",
+                "pending",
+                "not_requested",
+                None,
+            ),
+            (
+                "recovery-a",
+                "client-c",
+                "recovery_required",
+                "failed",
+                "not_requested",
+                None,
+            ),
+            (
+                "failed-b",
+                "client-d",
+                "failed",
+                "pending",
+                "not_requested",
+                None,
+            ),
         ] {
-            sqlx::query("INSERT INTO installation_sessions (id,client_id,kind,recipe,media_id,source_ip,firmware,state,progress,closed_at,created_at,updated_at) VALUES (?,?,'factory','windows','media-a','192.0.2.10','uefi',?,20,?,'now','now')")
+            sqlx::query("INSERT INTO installation_sessions (id,client_id,kind,recipe,media_id,source_ip,firmware,state,cleanup_state,assignment_state,progress,closed_at,created_at,updated_at) VALUES (?,?,'factory','windows','media-a','192.0.2.10','uefi',?,?,?,20,?,'now','now')")
                 .bind(id)
                 .bind(client)
                 .bind(state)
+                .bind(cleanup)
+                .bind(assignment)
                 .bind(closed)
                 .execute(&repo.pool)
                 .await
@@ -930,7 +1011,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(repo.clear_history("client-a").await.unwrap(), 1);
+        assert_eq!(repo.clear_history("client-a").await.unwrap(), 3);
 
         let remaining: Vec<String> =
             sqlx::query_scalar("SELECT id FROM installation_sessions ORDER BY id")
@@ -939,16 +1020,48 @@ mod tests {
                 .unwrap();
         assert_eq!(
             remaining,
-            vec!["failed-b".to_string(), "live-a".to_string()]
+            vec![
+                "cleanup-failed-a".to_string(),
+                "failed-b".to_string(),
+                "live-a".to_string(),
+                "pending-assignment-a".to_string(),
+                "recovery-a".to_string(),
+            ]
         );
         let cleared_events: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM installation_events WHERE session_id='done-a'",
+            "SELECT count(*) FROM installation_events WHERE session_id IN ('done-completed-a','done-failed-a','done-published-a')",
         )
         .fetch_one(&repo.pool)
         .await
         .unwrap();
         assert_eq!(cleared_events, 0, "cleared sessions must not leave events");
     }
+    #[tokio::test]
+    async fn publish_draft_instead_is_idempotent_for_an_already_published_draft() {
+        let repo = database().await;
+        let mut session = session();
+        session.id = "session-a".into();
+        session.state = "published".into();
+        session.draft_image_id = Some("image-a".into());
+        session.published_image_id = Some("image-a".into());
+        session.image_name = Some("pool/other".into());
+        repo.insert(&session).await.unwrap();
+        repo.publish_draft_instead(&session.id, "image-a", "pool/image-a")
+            .await
+            .unwrap();
+        let stored = repo.get(&session.id).await.unwrap().unwrap();
+        assert_eq!(stored.published_image_id.as_deref(), Some("image-a"));
+        assert_eq!(stored.image_name.as_deref(), Some("pool/image-a"));
+        // A retry after the session recorded the draft as published is a
+        // no-op.
+        repo.publish_draft_instead(&session.id, "image-a", "pool/image-a")
+            .await
+            .unwrap();
+        let stored = repo.get(&session.id).await.unwrap().unwrap();
+        assert_eq!(stored.published_image_id.as_deref(), Some("image-a"));
+        assert_eq!(stored.image_name.as_deref(), Some("pool/image-a"));
+    }
+
     #[test]
     fn management_serialization_omits_boot_credentials_and_linux_password_hash() {
         let value = serde_json::to_string(&session()).unwrap();

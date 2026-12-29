@@ -404,6 +404,46 @@ async fn factory_drafts_are_hidden_from_public_image_lists() {
 }
 
 #[tokio::test]
+async fn publish_draft_retry_on_an_already_ready_image_is_idempotent() {
+    let service = service(&[], false).await;
+    let draft = service
+        .create_draft(CreateImageRequest {
+            name: "factory-draft".into(),
+            os_type: "linux".into(),
+            size_gb: 20,
+            format: None,
+            description: None,
+        })
+        .await
+        .unwrap();
+    let published = service
+        .publish_draft(&draft.id, "first".into())
+        .await
+        .unwrap();
+    assert_eq!(published.status, "ready");
+    let retry = service
+        .publish_draft(&draft.id, "second".into())
+        .await
+        .unwrap();
+    assert_eq!(retry.id, published.id);
+    assert_eq!(retry.status, "ready");
+    assert_eq!(
+        retry.description.as_deref(),
+        Some("first"),
+        "a retry must not rewrite the published description"
+    );
+}
+
+#[tokio::test]
+async fn delete_published_cleanup_image_treats_a_missing_image_as_already_deleted() {
+    let service = service(&[], false).await;
+    service
+        .delete_published_cleanup_image("session-missing", "image-missing", "draft")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn verification_candidates_and_draft_snapshots_remain_private() {
     let service = service(&[], false).await;
     let draft = service

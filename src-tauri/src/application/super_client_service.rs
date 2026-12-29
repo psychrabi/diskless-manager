@@ -1486,6 +1486,12 @@ impl SuperClientService {
             name == expected,
             "refusing to remove non-session origin snapshot"
         );
+        // The discard removes the session-generated origin snapshot, so the
+        // session record must stop referencing it before that image is
+        // deleted.
+        self.sessions
+            .clear_working_origin_snapshot(&session.id)
+            .await?;
         if let Some(snapshot) = self
             .images
             .snapshots(&session.prior_image_id)

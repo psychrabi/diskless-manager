@@ -17,5 +17,6 @@ pub use client::ClientRepository;
 pub use image_version::ImageVersionRepository;
 pub use installer_media::{
     BootVerification, InstallerMedia, InstallerMediaRepository, InstallerMediaType,
-    StructuralValidationState, SuperSession, SuperSessionRepository, SuperSessionState,
+    MediaDeleteReferences, StructuralValidationState, SuperSession, SuperSessionRepository,
+    SuperSessionState,
 };

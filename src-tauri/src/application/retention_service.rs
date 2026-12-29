@@ -317,9 +317,11 @@ pub async fn blocked_reason(pool: &sqlx::SqlitePool, full_name: &str) -> Result<
     }
 
     let sessions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM installation_sessions WHERE closed_at IS NULL AND verification_snapshot = ?",
+        "SELECT COUNT(*) FROM installation_sessions
+         WHERE closed_at IS NULL AND (verification_snapshot = ? OR verification_snapshot = ?)",
     )
     .bind(full_name)
+    .bind(bare)
     .fetch_one(pool)
     .await
     .context("failed to check image-factory sessions")?;
@@ -330,8 +332,12 @@ pub async fn blocked_reason(pool: &sqlx::SqlitePool, full_name: &str) -> Result<
     }
 
     let supers: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM super_sessions WHERE prior_snapshot = ? OR prior_snapshot = ?",
+        "SELECT COUNT(*) FROM super_sessions
+         WHERE prior_snapshot = ? OR prior_snapshot = ?
+            OR working_origin_snapshot = ? OR working_origin_snapshot = ?",
     )
+    .bind(full_name)
+    .bind(bare)
     .bind(full_name)
     .bind(bare)
     .fetch_one(pool)

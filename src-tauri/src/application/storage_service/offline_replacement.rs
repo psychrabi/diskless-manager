@@ -235,11 +235,57 @@ impl StorageService {
         Ok(())
     }
 
+    /// Validate the persisted journal before any destructive recovery step.
+    ///
+    /// A journal can survive a restart after the client or storage changed;
+    /// recovery must refuse when the recorded spec no longer matches the
+    /// client, when volumes are mounted, or when a surviving replacement
+    /// volume is not a clone of the recorded source snapshot.
+    fn validate_recovery_state(&self, operation: &OfflineReplacement) -> Result<()> {
+        let spec = &operation.spec;
+        self.validate_spec(spec)?;
+        let StorageSource::Snapshot(source) = &spec.source else {
+            bail!("recovery requires a snapshot-backed spec");
+        };
+        if source.split('@').next() == Some(spec.dataset.as_str()) {
+            bail!("refusing to recover a master volume");
+        }
+        if self.image_backend.exists(&operation.staged)? {
+            self.image_backend.validate_unmounted(&operation.staged)?;
+            let origin = match self.image_backend.clone_origin(&operation.staged)? {
+                Some(origin) => origin,
+                None => bail!("staged replacement clone origin is missing"),
+            };
+            anyhow::ensure!(
+                origin.as_str() == source.as_str(),
+                "staged replacement clone origin does not match its source snapshot"
+            );
+        }
+        if self.image_backend.exists(&spec.dataset)? {
+            self.image_backend.validate_unmounted(&spec.dataset)?;
+            if self.image_backend.exists(&operation.backup)? {
+                let origin = match self.image_backend.clone_origin(&spec.dataset)? {
+                    Some(origin) => origin,
+                    None => bail!("dataset clone origin is missing"),
+                };
+                anyhow::ensure!(
+                    origin.as_str() == source.as_str(),
+                    "dataset clone origin does not match its source snapshot"
+                );
+            }
+        }
+        if self.image_backend.exists(&operation.backup)? {
+            self.image_backend.validate_unmounted(&operation.backup)?;
+        }
+        Ok(())
+    }
+
     /// Resume committed cleanup, or restore the original after an interrupted
     /// switch. If neither the original nor a backup exists, rebuild an
     /// uncommitted clone from its recorded snapshot. The caller must establish
     /// that the client is offline.
     pub fn recover_offline(&self, operation: &OfflineReplacement) -> Result<()> {
+        self.validate_recovery_state(operation)?;
         let spec = &operation.spec;
         if operation.committed {
             if !self.image_backend.verify(&spec.dataset)? {
@@ -285,21 +331,34 @@ mod tests {
     use super::*;
     use crate::infrastructure::iscsi::{ChapCredentials, IscsiLunState};
     use crate::infrastructure::{image::ImageBackendInfo, iscsi::IscsiTargetState};
-    use std::{collections::HashMap, path::Path, sync::Mutex};
+    use std::{
+        collections::{HashMap, HashSet},
+        path::Path,
+        sync::Mutex,
+    };
 
     #[derive(Default)]
     struct FakeDisks {
         volumes: Mutex<HashMap<String, String>>,
+        origins: Mutex<HashMap<String, Option<String>>>,
+        mounted: Mutex<HashSet<String>>,
     }
     impl ImageBackend for FakeDisks {
-        fn validate_unmounted(&self, _: &str) -> Result<()> {
+        fn validate_unmounted(&self, name: &str) -> Result<()> {
+            if self.mounted.lock().unwrap().contains(name) {
+                bail!("volume is mounted");
+            }
             Ok(())
         }
         fn settle_device_changes(&self) -> Result<()> {
             Ok(())
         }
-        fn clone_origin(&self, _: &str) -> Result<Option<String>> {
-            Ok(Some("pool/master@ready".into()))
+        fn clone_origin(&self, name: &str) -> Result<Option<String>> {
+            let origins = self.origins.lock().unwrap();
+            match origins.get(name) {
+                Some(value) => Ok(value.clone()),
+                None => Ok(Some("pool/master@ready".into())),
+            }
         }
         fn exists(&self, name: &str) -> Result<bool> {
             Ok(self.volumes.lock().unwrap().contains_key(name))
@@ -700,6 +759,37 @@ mod tests {
             "user changes"
         );
         assert!(*target.attached.lock().unwrap());
+    }
+
+    #[test]
+    fn recovery_refuses_a_staged_volume_with_the_wrong_clone_origin() {
+        let (service, disks, _, op) = fixture();
+        disks
+            .volumes
+            .lock()
+            .unwrap()
+            .insert(op.staged.clone(), "staged".into());
+        disks
+            .origins
+            .lock()
+            .unwrap()
+            .insert(op.staged.clone(), Some("pool/master@other".into()));
+
+        assert!(service.recover_offline(&op).is_err());
+        assert!(disks.exists(&op.staged).unwrap());
+    }
+
+    #[test]
+    fn recovery_refuses_a_dataset_that_is_mounted() {
+        let (service, disks, _, op) = fixture();
+        disks
+            .mounted
+            .lock()
+            .unwrap()
+            .insert(op.spec.dataset.clone());
+
+        assert!(service.recover_offline(&op).is_err());
+        assert!(disks.exists(&op.spec.dataset).unwrap());
     }
 }
 

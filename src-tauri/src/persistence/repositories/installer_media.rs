@@ -82,6 +82,14 @@ pub struct InstallerMedia {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Session references detached by a successful catalog deletion, retained so
+/// a failed staged-file unlink can restore completed history atomically.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaDeleteReferences {
+    pub super_sessions: Vec<String>,
+    pub installation_sessions: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct InstallerMediaRepository {
     pool: SqlitePool,
@@ -165,14 +173,84 @@ impl InstallerMediaRepository {
         Ok(updated.rows_affected() > 0)
     }
 
-    /// Defaults and media referenced by an unfinished session cannot be removed.
-    pub async fn delete_unused(&self, id: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM installer_media WHERE id = ? AND is_default = 0 AND NOT EXISTS (SELECT 1 FROM super_sessions WHERE installer_media_id = ? AND state != 'completed')")
+    /// Defaults and media referenced by an unfinished or recoverable session
+    /// cannot be removed. Closed installation history keeps its checksum and
+    /// outcome but drops the catalog foreign key so the ISO can be deleted.
+    pub async fn delete_unused(&self, id: &str) -> Result<Option<MediaDeleteReferences>> {
+        let mut transaction = self.pool.begin().await?;
+        let deletable: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM installer_media WHERE id = ? AND is_default = 0)",
+        )
+        .bind(id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let reserved: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM super_sessions
+                WHERE installer_media_id = ? AND state != 'completed')
+             OR EXISTS(SELECT 1 FROM installation_sessions
+                WHERE media_id = ? AND closed_at IS NULL)",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if !deletable || reserved {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let references = MediaDeleteReferences {
+            super_sessions: sqlx::query_scalar(
+                "SELECT id FROM super_sessions WHERE installer_media_id = ? ORDER BY id",
+            )
             .bind(id)
+            .fetch_all(&mut *transaction)
+            .await?,
+            installation_sessions: sqlx::query_scalar(
+                "SELECT id FROM installation_sessions WHERE media_id = ? ORDER BY id",
+            )
             .bind(id)
-            .execute(&self.pool)
+            .fetch_all(&mut *transaction)
+            .await?,
+        };
+        sqlx::query(
+            "UPDATE installation_sessions SET media_id = NULL
+             WHERE media_id = ? AND closed_at IS NOT NULL",
+        )
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        let result = sqlx::query("DELETE FROM installer_media WHERE id = ? AND is_default = 0")
+            .bind(id)
+            .execute(&mut *transaction)
             .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        transaction.commit().await?;
+        Ok(Some(references))
+    }
+
+    /// Restore installation-session media references after a failed staged
+    /// file unlink rolled the catalog insertion back.
+    pub async fn restore_installation_media_references(
+        &self,
+        media_id: &str,
+        session_ids: &[String],
+    ) -> Result<()> {
+        let mut transaction = self.pool.begin().await?;
+        for session_id in session_ids {
+            sqlx::query(
+                "UPDATE installation_sessions SET media_id = ?
+                 WHERE id = ? AND closed_at IS NOT NULL AND media_id IS NULL",
+            )
+            .bind(media_id)
+            .bind(session_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     pub async fn record_boot_verification(&self, record: &BootVerification) -> Result<()> {
@@ -603,15 +681,6 @@ impl SuperSessionRepository {
         Ok(exists)
     }
 
-    pub async fn session_ids_referencing_media(&self, media_id: &str) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT id FROM super_sessions WHERE installer_media_id = ? ORDER BY id",
-        )
-        .bind(media_id)
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
     pub async fn restore_completed_media_references(
         &self,
         media_id: &str,
@@ -648,6 +717,19 @@ impl SuperSessionRepository {
                 .bind(expected.as_str())
                 .execute(&self.pool)
                 .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Drop the session's working-origin reference. Discard paths remove the
+    /// session-generated origin snapshot, so the session record must stop
+    /// referencing it before that image is deleted.
+    pub async fn clear_working_origin_snapshot(&self, id: &str) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE super_sessions SET working_origin_snapshot = NULL WHERE id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await
+                .context("failed to clear Super-session working origin snapshot")?;
         Ok(result.rows_affected() > 0)
     }
 

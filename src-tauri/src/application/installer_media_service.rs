@@ -341,7 +341,6 @@ impl InstallerMediaService {
         if self.sessions.references_media(id).await? {
             bail!("installer media is referenced by an active or recoverable Super session");
         }
-        let session_references = self.sessions.session_ids_referencing_media(id).await?;
         let directory = self.media_directory().await?;
         let managed_path = directory.join(format!("{id}.iso"));
         if managed_path != item.managed_path {
@@ -355,8 +354,14 @@ impl InstallerMediaService {
         tokio::fs::rename(&managed_path, &tombstone)
             .await
             .context("failed to stage installer media deletion")?;
-        let deleted = match self.media.delete_unused(id).await {
-            Ok(deleted) => deleted,
+        let references = match self.media.delete_unused(id).await {
+            Ok(Some(references)) => references,
+            Ok(None) => {
+                tokio::fs::rename(&tombstone, &managed_path).await.context(
+                    "installer media was retained but restore from deletion staging failed",
+                )?;
+                return Ok(false);
+            }
             Err(error) => {
                 tokio::fs::rename(&tombstone, &managed_path)
                     .await
@@ -364,17 +369,21 @@ impl InstallerMediaService {
                 return Err(error).context("failed to delete installer media catalog entry");
             }
         };
-        if !deleted {
-            tokio::fs::rename(&tombstone, &managed_path)
-                .await
-                .context("installer media was retained but restore from deletion staging failed")?;
-            return Ok(false);
-        }
         if let Err(error) = tokio::fs::remove_file(&tombstone).await {
             let catalog_restore = self.media.insert(&item).await;
-            let reference_restore = if catalog_restore.is_ok() {
+            let super_reference_restore = if catalog_restore.is_ok() {
                 self.sessions
-                    .restore_completed_media_references(&item.id, &session_references)
+                    .restore_completed_media_references(&item.id, &references.super_sessions)
+                    .await
+            } else {
+                Ok(())
+            };
+            let installation_reference_restore = if catalog_restore.is_ok() {
+                self.media
+                    .restore_installation_media_references(
+                        &item.id,
+                        &references.installation_sessions,
+                    )
                     .await
             } else {
                 Ok(())
@@ -385,9 +394,14 @@ impl InstallerMediaService {
                     "ISO unlink failed; catalog rollback also failed: {rollback_error:#}"
                 ));
             }
-            if let Err(rollback_error) = reference_restore {
+            if let Err(rollback_error) = super_reference_restore {
                 return Err(error).context(format!(
                     "ISO unlink failed; completed-session reference rollback also failed: {rollback_error:#}"
+                ));
+            }
+            if let Err(rollback_error) = installation_reference_restore {
+                return Err(error).context(format!(
+                    "ISO unlink failed; installation-history reference rollback also failed: {rollback_error:#}"
                 ));
             }
             if let Err(rollback_error) = file_restore {
@@ -1020,5 +1034,85 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(session_media, None);
+    }
+
+    #[tokio::test]
+    async fn closed_installation_history_is_detached_but_recoverable_sessions_block_media_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, pool) = service(root.path(), 64 * 1024).await;
+        let media = service
+            .upload(
+                "Factory media",
+                InstallerMediaType::WindowsIso,
+                bootable_iso(b"FACTORY").as_slice(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, created_at, updated_at) VALUES ('client-1', 'Client', '00:11:22:33:44:55', '192.0.2.1', 'image-1', 'now', 'now')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO images (id, name, os_type, size_gb, path, created_at, updated_at) VALUES ('image-1', 'Image', 'linux', 20, '/tmp/image', 'now', 'now')").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO installation_sessions
+             (id, client_id, kind, recipe, media_id, media_checksum, source_ip, firmware,
+              state, cleanup_state, assignment_state, progress, closed_at, created_at, updated_at)
+             VALUES ('done', 'client-1', 'factory', 'windows', ?, 'sha-factory',
+                     '192.0.2.10', 'uefi', 'completed', 'complete', 'applied', 100,
+                     'now', 'now', 'now')",
+        )
+        .bind(&media.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO installation_sessions
+             (id, client_id, kind, recipe, media_id, media_checksum, source_ip, firmware,
+              state, cleanup_state, assignment_state, progress, closed_at, created_at, updated_at)
+             VALUES ('recover', 'client-1', 'factory', 'windows', ?, 'sha-factory',
+                     '192.0.2.10', 'uefi', 'recovery_required', 'failed', 'not_requested',
+                     20, NULL, 'now', 'now')",
+        )
+        .bind(&media.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(!service.delete(&media.id).await.unwrap());
+        assert!(tokio::fs::try_exists(&media.managed_path).await.unwrap());
+        assert!(service
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.id == media.id));
+        let refs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM installation_sessions WHERE media_id = ?")
+                .bind(&media.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(refs, 2);
+
+        sqlx::query(
+            "UPDATE installation_sessions
+             SET state = 'completed', cleanup_state = 'complete', closed_at = 'now'
+             WHERE id = 'recover'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(service.delete(&media.id).await.unwrap());
+        assert!(!tokio::fs::try_exists(&media.managed_path).await.unwrap());
+        let remaining: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, media_id, media_checksum FROM installation_sessions ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining,
+            vec![
+                ("done".to_string(), None, Some("sha-factory".to_string())),
+                ("recover".to_string(), None, Some("sha-factory".to_string())),
+            ]
+        );
     }
 }

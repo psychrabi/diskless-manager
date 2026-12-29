@@ -559,6 +559,51 @@ pub async fn apply_static_network_config(
     }
 }
 
+const NETPLAN_MANAGER_PATH: &str = "/etc/netplan/99-diskless-manager.yaml";
+
+trait NetplanOperations {
+    fn read(&self) -> futures::future::BoxFuture<'_, Result<Option<String>, String>>;
+    fn write(&self, content: &str) -> futures::future::BoxFuture<'_, Result<(), String>>;
+    fn apply(&self) -> futures::future::BoxFuture<'_, Result<(), String>>;
+    fn remove(&self) -> futures::future::BoxFuture<'_, Result<(), String>>;
+}
+
+struct SystemNetplan;
+
+impl NetplanOperations for SystemNetplan {
+    fn read(&self) -> futures::future::BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async {
+            crate::infrastructure::command::read_file_with_sudo(Path::new(NETPLAN_MANAGER_PATH))
+                .map_err(|e| format!("Failed to read existing netplan config: {e}"))
+        })
+    }
+
+    fn write(&self, content: &str) -> futures::future::BoxFuture<'_, Result<(), String>> {
+        let content = content.to_owned();
+        Box::pin(async move {
+            crate::services::write_with_sudo_tee(NETPLAN_MANAGER_PATH, &content)
+                .await
+                .map_err(|e| format!("Failed to write netplan config: {e}"))
+        })
+    }
+
+    fn apply(&self) -> futures::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async {
+            crate::services::run_sudo_command(["netplan", "apply"])
+                .await
+                .map_err(|e| format!("Failed to apply netplan: {e}"))
+        })
+    }
+
+    fn remove(&self) -> futures::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async {
+            crate::services::run_sudo_command(["rm", "-f", "--", NETPLAN_MANAGER_PATH])
+                .await
+                .map_err(|e| format!("Failed to remove netplan config: {e}"))
+        })
+    }
+}
+
 async fn apply_netplan(
     interface: &str,
     ip: &str,
@@ -591,14 +636,39 @@ async fn apply_netplan(
         interface, ip, prefix, gateway, dns_str
     );
 
-    let path = "/etc/netplan/99-diskless-manager.yaml";
-    crate::services::write_with_sudo_tee(path, &content)
-        .await
-        .map_err(|e| format!("Failed to write netplan config: {}", e))?;
+    apply_netplan_with_ops(&SystemNetplan, &content).await
+}
 
-    crate::services::run_sudo_command(["netplan", "apply"])
-        .await
-        .map_err(|e| format!("Failed to apply netplan: {}", e))
+/// Write a netplan file and call `netplan apply`, restoring the previous file
+/// (or removing a file we created) and re-applying when activation fails.
+async fn apply_netplan_with_ops(ops: &impl NetplanOperations, content: &str) -> Result<(), String> {
+    // Capture the previous manager-owned file before overwriting it so a
+    // failed `netplan apply` cannot leave the host with a broken network.
+    let prior = ops.read().await?;
+    ops.write(content).await?;
+    if let Err(apply_error) = ops.apply().await {
+        let restore = match prior {
+            Some(prior) => ops.write(&prior).await,
+            None => ops.remove().await,
+        };
+        let mut message = apply_error;
+        match restore {
+            Ok(()) => {
+                if let Err(reapply_error) = ops.apply().await {
+                    message.push_str(&format!(
+                        "; re-applying previous netplan configuration failed: {reapply_error}"
+                    ));
+                }
+            }
+            Err(restore_error) => {
+                message.push_str(&format!(
+                    "; restoring previous netplan configuration failed: {restore_error}"
+                ));
+            }
+        }
+        return Err(message);
+    }
+    Ok(())
 }
 
 async fn apply_nmcli(
@@ -842,6 +912,152 @@ mod tests {
         );
         assert_eq!(Distro::Arch.pkg_version("samba"), ["-Q", "samba"]);
     }
+    #[derive(Debug, PartialEq)]
+    enum NetplanCall {
+        Write(String),
+        Apply,
+        Remove,
+    }
+
+    struct FakeNetplanState {
+        file: Option<String>,
+        pending_apply_failures: usize,
+        calls: Vec<NetplanCall>,
+    }
+
+    struct FakeNetplan {
+        state: std::sync::Arc<std::sync::Mutex<FakeNetplanState>>,
+    }
+
+    impl FakeNetplan {
+        fn new(file: Option<&str>, pending_apply_failures: usize) -> Self {
+            Self {
+                state: std::sync::Arc::new(std::sync::Mutex::new(FakeNetplanState {
+                    file: file.map(str::to_string),
+                    pending_apply_failures,
+                    calls: Vec::new(),
+                })),
+            }
+        }
+    }
+
+    impl NetplanOperations for FakeNetplan {
+        fn read(&self) -> futures::future::BoxFuture<'_, Result<Option<String>, String>> {
+            Box::pin(async {
+                Ok(self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .file
+                    .clone())
+            })
+        }
+
+        fn write(&self, content: &str) -> futures::future::BoxFuture<'_, Result<(), String>> {
+            let content = content.to_owned();
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.file = Some(content.clone());
+                state.calls.push(NetplanCall::Write(content));
+                Ok(())
+            })
+        }
+
+        fn apply(&self) -> futures::future::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.calls.push(NetplanCall::Apply);
+                if state.pending_apply_failures > 0 {
+                    state.pending_apply_failures -= 1;
+                    return Err("Failed to apply netplan: activation rejected".into());
+                }
+                Ok(())
+            })
+        }
+
+        fn remove(&self) -> futures::future::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.file = None;
+                state.calls.push(NetplanCall::Remove);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_netplan_apply_restores_previous_file_and_reapplies_it() {
+        let ops = FakeNetplan::new(Some("old config\n"), 1);
+        let result = apply_netplan_with_ops(&ops, "new config\n").await;
+
+        let error = result.unwrap_err();
+        assert!(error.contains("activation rejected"));
+        assert!(!error.contains("restoring previous"));
+        let state = ops.state.lock().unwrap();
+        assert_eq!(state.file.as_deref(), Some("old config\n"));
+        assert_eq!(
+            state.calls,
+            vec![
+                NetplanCall::Write("new config\n".into()),
+                NetplanCall::Apply,
+                NetplanCall::Write("old config\n".into()),
+                NetplanCall::Apply,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_netplan_apply_removes_new_file_and_reapplies_empty_config() {
+        let ops = FakeNetplan::new(None, 1);
+        let result = apply_netplan_with_ops(&ops, "new config\n").await;
+
+        let error = result.unwrap_err();
+        assert!(error.contains("activation rejected"));
+        let state = ops.state.lock().unwrap();
+        assert_eq!(state.file, None);
+        assert_eq!(
+            state.calls,
+            vec![
+                NetplanCall::Write("new config\n".into()),
+                NetplanCall::Apply,
+                NetplanCall::Remove,
+                NetplanCall::Apply,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn netplan_restore_failure_is_reported_with_apply_error() {
+        struct FailingRestore;
+        impl NetplanOperations for FailingRestore {
+            fn read(&self) -> futures::future::BoxFuture<'_, Result<Option<String>, String>> {
+                Box::pin(async { Ok(Some("old".into())) })
+            }
+            fn write(&self, content: &str) -> futures::future::BoxFuture<'_, Result<(), String>> {
+                let is_restore = content == "old";
+                Box::pin(async move {
+                    if is_restore {
+                        Err("write failed".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            fn apply(&self) -> futures::future::BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Err("Failed to apply netplan: rejected".into()) })
+            }
+            fn remove(&self) -> futures::future::BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let error = apply_netplan_with_ops(&FailingRestore, "new")
+            .await
+            .unwrap_err();
+        assert!(error.contains("rejected"));
+        assert!(error.contains("restoring previous netplan configuration failed: write failed"));
+    }
+
     #[tokio::test]
     async fn setup_installer_rejects_options_paths_and_unknown_packages() {
         for package in [

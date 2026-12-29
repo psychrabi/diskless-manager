@@ -47,6 +47,47 @@ pub async fn replace_dhcp_clients_config(content: &str) -> Result<(), String> {
     run_config_update(move |runtime| runtime.block_on(install_reservations(&content))).await
 }
 
+/// Render client reservations and install them while holding the shared DHCP
+/// configuration lock. Rendering and the unchanged comparison must happen in
+/// the same critical section as the install; otherwise a bulk regeneration can
+/// read stale state and overwrite a concurrent single-client update.
+pub async fn update_dhcp_clients_config<F, Fut>(render: F) -> Result<bool, String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    update_clients_config_with(
+        move |runtime| runtime.block_on(render()),
+        || read_optional_config(DHCP_CLIENTS_PATH).map(Some),
+        |runtime, rendered| runtime.block_on(install_reservations(rendered)),
+    )
+    .await
+}
+
+async fn update_clients_config_with<R, D, I>(
+    render: R,
+    read_installed: D,
+    install: I,
+) -> Result<bool, String>
+where
+    R: FnOnce(&tokio::runtime::Handle) -> Result<String, String> + Send + 'static,
+    D: FnOnce() -> Result<Option<String>, String> + Send + 'static,
+    I: FnOnce(&tokio::runtime::Handle, &str) -> Result<(), String> + Send + 'static,
+{
+    run_config_update(move |runtime| {
+        let rendered = render(&runtime)?;
+        let installed = read_installed()?;
+        if reservations_unchanged(&rendered, installed.as_deref()) {
+            info!("DHCP client reservations unchanged; skipping reinstall");
+            return Ok(false);
+        }
+        install(&runtime, &rendered)?;
+        info!("Static DHCP client configuration validated and written");
+        Ok(true)
+    })
+    .await
+}
+
 /// Atomically replace the primary ISC DHCP configuration and restore it when
 /// `dhcpd -t` rejects the staged content.
 pub async fn replace_dhcp_config(content: &str) -> Result<(), String> {
@@ -58,9 +99,11 @@ pub async fn replace_dhcp_config(content: &str) -> Result<(), String> {
     .await
 }
 
-async fn run_config_update(
-    update: impl FnOnce(tokio::runtime::Handle) -> Result<(), String> + Send + 'static,
-) -> Result<(), String> {
+async fn run_config_update<T, F>(update: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(tokio::runtime::Handle) -> Result<T, String> + Send + 'static,
+{
     static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let guard = UPDATE_LOCK.lock().await;
     let runtime = tokio::runtime::Handle::current();
@@ -71,6 +114,11 @@ async fn run_config_update(
     })
     .await
     .map_err(|error| format!("DHCP configuration worker failed: {error}"))?
+}
+
+/// Byte-identical reservations mean the daemon already serves them.
+pub(crate) fn reservations_unchanged(rendered: &str, installed: Option<&str>) -> bool {
+    installed == Some(rendered)
 }
 
 fn lock_dhcp_config() -> Result<std::fs::File, String> {
@@ -432,5 +480,71 @@ fixed-address 192.168.1.102;
         assert!(reconciled.contains("# operator-maintained comment"));
         assert!(reconciled.contains("host PC002 {"));
         assert!(!reconciled.contains("host PC001 {"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_client_config_updates_serialize_render_read_and_install() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct FakeState {
+            installed: Option<String>,
+            in_flight: usize,
+            max_in_flight: usize,
+            reads: Vec<(String, Option<String>)>,
+        }
+
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let mut tasks = Vec::new();
+        for value in ["first", "second"] {
+            let state = state.clone();
+            tasks.push(tokio::spawn(async move {
+                let render_state = state.clone();
+                let read_state = state.clone();
+                let install_state = state.clone();
+                update_clients_config_with(
+                    move |_runtime| {
+                        let mut state = render_state.lock().unwrap();
+                        state.in_flight += 1;
+                        state.max_in_flight = state.max_in_flight.max(state.in_flight);
+                        drop(state);
+                        std::thread::sleep(std::time::Duration::from_millis(75));
+                        Ok::<_, String>(format!("{value}\n"))
+                    },
+                    move || {
+                        let mut state = read_state.lock().unwrap();
+                        let installed = state.installed.clone();
+                        state.reads.push((value.to_string(), installed.clone()));
+                        Ok(installed)
+                    },
+                    move |_runtime, rendered| {
+                        let mut state = install_state.lock().unwrap();
+                        state.installed = Some(rendered.to_string());
+                        state.in_flight -= 1;
+                        Ok(())
+                    },
+                )
+                .await
+            }));
+        }
+
+        for task in tasks {
+            assert!(task.await.unwrap().unwrap());
+        }
+        let state = state.lock().unwrap();
+        assert_eq!(state.max_in_flight, 1);
+        assert_eq!(state.reads.len(), 2);
+        assert!(state.reads.iter().any(|(_, installed)| installed.is_none()));
+        assert!(state
+            .reads
+            .iter()
+            .any(
+                |(value, installed)| installed.as_deref() != Some(&format!("{value}\n"))
+                    && installed.is_some()
+            ));
+        assert!(state
+            .installed
+            .as_deref()
+            .is_some_and(|v| v == "first\n" || v == "second\n"));
     }
 }

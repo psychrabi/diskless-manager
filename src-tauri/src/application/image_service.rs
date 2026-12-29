@@ -297,11 +297,17 @@ impl ImageService {
             Box::pin(async move {
                 let _guard = service.lock_master_mutations().await;
                 let mut image = service.get(&id).await?;
+                if image.status != "draft" {
+                    // A retry after the draft was already published (for
+                    // example an interrupted refused-adaptation publication)
+                    // must succeed without changing the image again.
+                    anyhow::ensure!(
+                        image.status == "ready",
+                        "only a draft image can be published"
+                    );
+                    return Ok(image);
+                }
                 let expected = image.updated_at;
-                anyhow::ensure!(
-                    image.status == "draft",
-                    "only a draft image can be published"
-                );
                 image.status = "ready".into();
                 image.description = Some(description);
                 image.updated_at = Utc::now();
@@ -385,7 +391,11 @@ impl ImageService {
         status: &str,
         published_session: Option<&str>,
     ) -> Result<()> {
-        let image = self.get(id).await?;
+        let Some(image) = self.get_optional(id).await? else {
+            // Missing images are treated as already cleaned up so interrupted
+            // cleanup can be retried.
+            return Ok(());
+        };
         anyhow::ensure!(image.status == status, "session image status changed");
         let storage_name = match image.kind {
             ImageKind::Snapshot => {

@@ -254,7 +254,7 @@ pub async fn delete_writeback_locked(state: &AppState, client: &Client) -> Resul
         persisted_device == spec.block_device().to_string_lossy(),
         "persisted block device does not match writeback dataset"
     );
-    validate_unshared_storage(state, client.id.as_str(), &spec).await?;
+    validate_unshared_storage(&state.db_pool, client.id.as_str(), &spec).await?;
     let selected_games = if client.use_game_disk {
         crate::core::reconciliation::stored_game_selection(&state.db_pool, client.id.as_str())
             .await?
@@ -314,7 +314,7 @@ fn selected_owned_game_clones(
 }
 
 pub(crate) async fn validate_unshared_storage(
-    state: &AppState,
+    pool: &sqlx::SqlitePool,
     client_id: &str,
     spec: &ClientStorageSpec,
 ) -> Result<()> {
@@ -327,7 +327,7 @@ pub(crate) async fn validate_unshared_storage(
     .bind(&spec.dataset)
     .bind(&spec.target_iqn)
     .bind(&spec.dataset)
-    .fetch_one(&state.db_pool)
+    .fetch_one(pool)
     .await?;
     if other != 0 {
         return Err(PendingRecoverySafetyError::SharedStorage.into());
@@ -361,7 +361,7 @@ async fn validate_assignment_storage(
     spec: &ClientStorageSpec,
 ) -> Result<()> {
     if spec.owns_dataset() {
-        return validate_unshared_storage(state, id, spec).await;
+        return validate_unshared_storage(&state.db_pool, id, spec).await;
     }
     let shared: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM clients WHERE id <> ? AND (target_iqn = ? OR block_store = ?))",
@@ -512,7 +512,7 @@ pub(crate) async fn reset_storage(state: &AppState, client_id: &str) -> Result<(
         client.block_device.as_deref() == Some(spec.block_device().to_string_lossy().as_ref()),
         "persisted block device does not match writeback dataset"
     );
-    validate_unshared_storage(state, client_id, &spec).await?;
+    validate_unshared_storage(&state.db_pool, client_id, &spec).await?;
     if spec.use_game_disk {
         spec.game_disks =
             crate::core::reconciliation::stored_game_selection(&state.db_pool, client_id).await?;
@@ -796,7 +796,8 @@ async fn process(state: &AppState, client: &Client) -> Result<()> {
                 if now < saved.retry_after {
                     return Ok(());
                 }
-                validate_unshared_storage(state, client.id.as_str(), &operation.spec).await?;
+                validate_unshared_storage(&state.db_pool, client.id.as_str(), &operation.spec)
+                    .await?;
                 persist_deletion(state, client.id.as_str(), &mut operation, true).await?;
                 return Ok(());
             }
@@ -808,7 +809,7 @@ async fn process(state: &AppState, client: &Client) -> Result<()> {
                 return Ok(());
             }
             PendingJournal::Replacement(mut operation) => {
-                validate_recovery_owner(client.id.as_str(), &operation)?;
+                validate_recovery_owner(&state.db_pool, client, &operation).await?;
                 if connected == Some(true) {
                     if !operation.committed {
                         let storage = state.application.storage.clone();
@@ -969,12 +970,27 @@ impl PendingRecoveryOperations for SystemPendingRecoveryOperations {
     }
 }
 
-fn validate_recovery_owner(client_id: &str, operation: &OfflineReplacement) -> Result<()> {
+async fn validate_recovery_owner(
+    pool: &sqlx::SqlitePool,
+    client: &Client,
+    operation: &OfflineReplacement,
+) -> Result<()> {
     anyhow::ensure!(
-        operation.spec.client_id == client_id,
+        operation.spec.client_id == client.id.as_str(),
         "recovery journal client mismatch"
     );
-    Ok(())
+    let expected = storage_spec(pool, client).await?;
+    anyhow::ensure!(
+        operation.spec.client_name == expected.client_name
+            && operation.spec.source == expected.source
+            && operation.spec.dataset == expected.dataset
+            && operation.spec.backstore == expected.backstore
+            && operation.spec.target_iqn == expected.target_iqn
+            && client.block_device.as_deref()
+                == Some(expected.block_device().to_string_lossy().as_ref()),
+        "recovery journal storage identity does not match the client record"
+    );
+    validate_unshared_storage(pool, client.id.as_str(), &operation.spec).await
 }
 
 async fn recover_pending_operation(
@@ -983,7 +999,9 @@ async fn recover_pending_operation(
     operation: &OfflineReplacement,
     operations: Arc<dyn PendingRecoveryOperations>,
 ) -> std::result::Result<(), PendingRecoveryError> {
-    validate_recovery_owner(client.id.as_str(), operation).map_err(PendingRecoveryError::Other)?;
+    validate_recovery_owner(pool, client, operation)
+        .await
+        .map_err(PendingRecoveryError::Other)?;
     let device = client
         .block_device
         .as_deref()
@@ -1079,7 +1097,7 @@ pub async fn retry_pending_recovery(state: &AppState, id: &str) -> Result<bool> 
     match parsed {
         PendingJournal::Deletion(mut operation) => {
             validate_deletion_owner(&state.db_pool, &client, &operation).await?;
-            validate_unshared_storage(state, client.id.as_str(), &operation.spec).await?;
+            validate_unshared_storage(&state.db_pool, client.id.as_str(), &operation.spec).await?;
             if let Err(error) = persist_deletion(state, id, &mut operation, true).await {
                 record_manual_recovery_failure(&state.db_pool, id, failures, &error).await?;
                 return Err(error).context("storage deletion retry failed");
@@ -1096,7 +1114,7 @@ pub async fn retry_pending_recovery(state: &AppState, id: &str) -> Result<bool> 
             Ok(true)
         }
         PendingJournal::Replacement(operation) => {
-            validate_recovery_owner(id, &operation)?;
+            validate_recovery_owner(&state.db_pool, &client, &operation).await?;
             let storage = state.application.storage.clone();
             let operations: Arc<dyn PendingRecoveryOperations> =
                 Arc::new(SystemPendingRecoveryOperations(storage));
@@ -1876,10 +1894,10 @@ mod pending_recovery_tests {
             enabled: true,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
-            snapshot: None,
-            block_store: None,
+            snapshot: Some("pool/master@ready".into()),
+            block_store: Some("block_client".into()),
             target_iqn: Some("iqn.test:client".into()),
-            writeback: None,
+            writeback: Some("pool/client".into()),
             last_modified: None,
             block_device: Some("/dev/zvol/pool/client".into()),
             status: crate::domain::ClientStatus::Offline,

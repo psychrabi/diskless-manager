@@ -65,8 +65,12 @@ async fn recover_recorded_writeback(
     let mut owned = desired.clone();
     owned.target_iqn = current.target_iqn().to_owned();
     owned.backstore = current.backstore().to_owned();
-    crate::application::client_lifecycle::validate_unshared_storage(state, &client.id, &owned)
-        .await?;
+    crate::application::client_lifecycle::validate_unshared_storage(
+        &state.db_pool,
+        &client.id,
+        &owned,
+    )
+    .await?;
     anyhow::ensure!(
         storage.volume_exists(desired.source.value())?,
         "replacement snapshot does not exist"

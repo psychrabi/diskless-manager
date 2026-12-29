@@ -11,6 +11,7 @@ const { api, store, toast, confirm } = vi.hoisted(() => ({
     cancel: vi.fn(),
     retry: vi.fn(),
     closeRecovery: vi.fn(),
+    clear: vi.fn(),
     identity: vi.fn(),
     capture: vi.fn(),
     apply: vi.fn(),
@@ -29,6 +30,7 @@ vi.mock("@/api/modules/clientProvisioning", () => ({
   cancelInstallation: api.cancel,
   retryInstallation: api.retry,
   closeInstallationRecovery: api.closeRecovery,
+  clearInstallations: api.clear,
   getHardwareIdentity: api.identity,
   captureHardwareIdentity: api.capture,
   applyHardwareIdentity: api.apply,
@@ -67,7 +69,7 @@ const client = {
 };
 const passwordHash = `$6$salt$${"a".repeat(86)}`;
 
-function installation(state, progress = 40) {
+function installation(state, progress = 40, overrides = {}) {
   return {
     session: {
       id: `session-${state}`,
@@ -75,6 +77,10 @@ function installation(state, progress = 40) {
       state,
       progress,
       error: null,
+      closed_at: null,
+      cleanup_state: "pending",
+      assignment_state: "not_requested",
+      ...overrides,
     },
     events: [],
     actions: state === "installing" ? ["cancel"] : state === "cancelled" ? ["close"] : [],
@@ -104,6 +110,7 @@ beforeEach(() => {
   api.preview.mockResolvedValue({ files: { "user-data": "hostname: preview-pc\n", "meta-data": "instance-id: preview\n" } });
   api.cancel.mockResolvedValue({ status: "cancelled" });
   api.closeRecovery.mockResolvedValue({ status: "completed" });
+  api.clear.mockResolvedValue({ cleared: 1 });
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -427,6 +434,53 @@ describe("Client provisioning page", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps clear history disabled until a closed session has complete cleanup and no pending assignment", async () => {
+    const user = userEvent.setup();
+    api.list.mockResolvedValue([
+      installation("failed"),
+      installation("published", 100, {
+        closed_at: "now",
+        cleanup_state: "complete",
+        assignment_state: "pending",
+      }),
+      installation("cancelled", 30, {
+        closed_at: "now",
+        cleanup_state: "failed",
+      }),
+    ]);
+    renderPage();
+    await selectClient(user);
+
+    const clear = await screen.findByRole("button", { name: "Clear history" });
+    expect(clear).toBeDisabled();
+  });
+
+  it("clears history for closed cleanup-complete sessions with settled assignment", async () => {
+    const user = userEvent.setup();
+    api.list.mockResolvedValue([
+      installation("completed", 100, {
+        closed_at: "now",
+        cleanup_state: "complete",
+        assignment_state: "applied",
+      }),
+    ]);
+    renderPage();
+    await selectClient(user);
+
+    const clear = await screen.findByRole("button", { name: "Clear history" });
+    expect(clear).toBeEnabled();
+    await user.click(clear);
+    await waitFor(() => expect(api.clear).toHaveBeenCalledWith("client-1"));
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Clear installation history",
+        description: expect.stringContaining(
+          "closed sessions whose cleanup is complete and that have no pending image assignment",
+        ),
+      }),
+    );
   });
 
   it("shows recorded session errors and its events", async () => {
