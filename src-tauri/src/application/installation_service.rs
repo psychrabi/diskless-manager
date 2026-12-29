@@ -330,18 +330,10 @@ impl InstallationService {
             .context("failed to remove published verification target")?;
         }
         if let Some(candidate) = session.verification_image_id.as_deref() {
-            sqlx::query(
-                "UPDATE installation_sessions SET verification_image_id = NULL WHERE id = ? AND verification_image_id = ? AND state = 'published' AND closed_at IS NULL",
-            )
-            .bind(&session.id)
-            .bind(candidate)
-            .execute(&self.state.db_pool)
-            .await
-            .context("failed to clear published session verification candidate reference")?;
             self.state
                 .application
                 .images
-                .delete_session_image(candidate, "verifying")
+                .delete_published_cleanup_image(&session.id, candidate, "verifying")
                 .await
                 .with_context(|| {
                     format!("failed to delete verification candidate image {candidate}")
@@ -422,34 +414,31 @@ impl InstallationService {
         }
         let images = &self.state.application.images;
         let draft = images.get(&draft_id).await?;
-        match images
-            .publish_into_source(&into.source_id, &into.origin, &draft.name, &into.release)
-            .await?
-        {
+        let already_published = serde_json::from_str::<serde_json::Value>(&session.config_json)?
+            .get("adaptation_published")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let publication = if already_published {
+            Publication::Added
+        } else {
+            images
+                .publish_into_source(&into.source_id, &into.origin, &draft.name, &into.release)
+                .await?
+        };
+        match publication {
             Publication::Added => {
-                // Forgetting the draft first records that publication is done.
-                self.repository
-                    .forget_published_draft(&session.id, &draft_id)
+                if !already_published {
+                    self.repository
+                        .record_published_adaptation(&session.id, &draft_id)
+                        .await?;
+                }
+                images
+                    .remove_staged_snapshot(&draft.name, &into.release)
+                    .await?;
+                images
+                    .delete_published_cleanup_image(&session.id, &draft_id, "draft")
                     .await?;
                 session.draft_image_id = None;
-                let removed = async {
-                    images
-                        .remove_staged_snapshot(&draft.name, &into.release)
-                        .await?;
-                    images.delete_session_image(&draft_id, "draft").await
-                }
-                .await;
-                if let Err(error) = removed {
-                    tracing::warn!(session_id = %session.id, draft = %draft.name, "could not remove the adaptation draft: {error:#}");
-                    // A draft no session owns is hidden and cannot be deleted;
-                    // make the leftover an ordinary image.
-                    images
-                        .publish_draft(
-                            &draft_id,
-                            "Leftover adaptation draft; safe to delete".into(),
-                        )
-                        .await?;
-                }
             }
             Publication::Refused(reason) => {
                 tracing::warn!(session_id = %session.id, "the source image cannot take the adaptation, publishing '{}' instead: {reason}", draft.name);

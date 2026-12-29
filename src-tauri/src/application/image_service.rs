@@ -353,12 +353,38 @@ impl ImageService {
         let id = id.to_owned();
         let status = status.to_owned();
         self.run_blocking(move |service| {
-            Box::pin(async move { service.delete_private_blocking(&id, &status).await })
+            Box::pin(async move { service.delete_private_blocking(&id, &status, None).await })
         })
         .await
     }
 
-    async fn delete_private_blocking(&self, id: &str, status: &str) -> Result<()> {
+    pub(crate) async fn delete_published_cleanup_image(
+        &self,
+        session_id: &str,
+        image_id: &str,
+        status: &str,
+    ) -> Result<()> {
+        let (session_id, image_id, status) = (
+            session_id.to_owned(),
+            image_id.to_owned(),
+            status.to_owned(),
+        );
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                service
+                    .delete_private_blocking(&image_id, &status, Some(&session_id))
+                    .await
+            })
+        })
+        .await
+    }
+
+    async fn delete_private_blocking(
+        &self,
+        id: &str,
+        status: &str,
+        published_session: Option<&str>,
+    ) -> Result<()> {
         let image = self.get(id).await?;
         anyhow::ensure!(image.status == status, "session image status changed");
         let storage_name = match image.kind {
@@ -383,10 +409,16 @@ impl ImageService {
             );
         }
         let missing = !self.backend.exists(&storage_name)?;
-        let (transaction, _) = self
-            .repository
-            .begin_delete(&image.id, missing, &[])
-            .await?;
+        let transaction = if let Some(session) = published_session {
+            self.repository
+                .begin_published_cleanup_delete(session, &image.id, missing)
+                .await?
+        } else {
+            self.repository
+                .begin_delete(&image.id, missing, &[])
+                .await?
+                .0
+        };
         if !missing {
             let destroyed = if image.kind == ImageKind::Snapshot {
                 let (parent, snapshot) = storage_name
@@ -689,13 +721,34 @@ impl ImageService {
         snapshot_name: &str,
         new_name: &str,
     ) -> Result<Image> {
+        self.clone_with_status(source_id, snapshot_name, new_name, "ready")
+            .await
+    }
+
+    pub(crate) async fn clone_for_servicing(
+        &self,
+        source_id: &str,
+        snapshot_name: &str,
+        new_name: &str,
+    ) -> Result<Image> {
+        self.clone_with_status(source_id, snapshot_name, new_name, "preparing")
+            .await
+    }
+
+    async fn clone_with_status(
+        &self,
+        source_id: &str,
+        snapshot_name: &str,
+        new_name: &str,
+        status: &'static str,
+    ) -> Result<Image> {
         let source_id = source_id.to_owned();
         let snapshot_name = snapshot_name.to_owned();
         let new_name = new_name.to_owned();
         self.run_blocking(move |service| {
             Box::pin(async move {
                 service
-                    .clone_image_blocking(&source_id, &snapshot_name, &new_name)
+                    .clone_image_blocking(&source_id, &snapshot_name, &new_name, status)
                     .await
             })
         })
@@ -735,13 +788,14 @@ impl ImageService {
         source_id: &str,
         snapshot_name: &str,
         new_name: &str,
+        status: &str,
     ) -> Result<Image> {
         self.create_image_from_snapshot(
             source_id,
             snapshot_name,
             new_name,
             ImageKind::Clone,
-            "ready",
+            status,
             false,
         )
         .await
@@ -1699,7 +1753,8 @@ impl ImageService {
             );
         }
 
-        self.backend.create_snapshot(&source.name, snapshot_name)?;
+        self.backend
+            .create_new_snapshot(&source.name, snapshot_name)?;
 
         match self
             .record_snapshot(&source, snapshot_name, allow_draft)

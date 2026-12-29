@@ -408,85 +408,28 @@ pub(super) async fn reset_client_writeback(
     state: &AppState,
     client: &Client,
 ) -> ApiResult<Json<Client>> {
-    info!("Reset writeback for client: {}", client.name);
-
-    let snapshot = match client.snapshot.as_deref() {
-        Some(value) if !value.trim().is_empty() => value,
-
-        _ => {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "Cannot reset writeback: client has no snapshot configured",
-                Value::Null,
-            ));
-        }
-    };
-
-    let settings = state.settings.read().await;
-
-    let mut spec = build_storage_spec(
-        &state.config,
-        &settings,
-        &client.id,
-        &client.name,
-        &client.master,
-        Some(snapshot),
-        client.use_game_disk.unwrap_or(false),
-    )
-    .await
-    .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
-
-    preserve_persisted_target_iqn(&mut spec, client);
-
-    crate::application::client_lifecycle::reset_storage(
-        state,
-        spec,
-        client.chap_enabled.unwrap_or(false),
-    )
-    .await
-    .map_err(|error| client_internal_error(&client.id, "Failed to reset client storage", error))?;
-
-    info!("Successfully reset writeback for client '{}'", client.name);
-
-    Ok(Json(client.clone()))
+    if client
+        .snapshot
+        .as_deref()
+        .map_or(true, |snapshot| snapshot.trim().is_empty())
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Cannot reset writeback: client has no snapshot configured",
+            Value::Null,
+        ));
+    }
+    reset_client_clean(state, client).await
 }
 
 pub(super) async fn reset_client_clean(
     state: &AppState,
     client: &Client,
 ) -> ApiResult<Json<Client>> {
-    info!("Reset to clean state for client: {}", client.name);
-
-    let settings = state.settings.read().await;
-
-    let source = client
-        .snapshot
-        .as_deref()
-        .filter(|value| !value.trim().is_empty());
-
-    let mut spec = build_storage_spec(
-        &state.config,
-        &settings,
-        &client.id,
-        &client.name,
-        &client.master,
-        source,
-        client.use_game_disk.unwrap_or(false),
-    )
-    .await
-    .map_err(|error| api_error(StatusCode::BAD_REQUEST, error, Value::Null))?;
-
-    preserve_persisted_target_iqn(&mut spec, client);
-
-    crate::application::client_lifecycle::reset_storage(
-        state,
-        spec,
-        client.chap_enabled.unwrap_or(false),
-    )
-    .await
-    .map_err(|error| client_internal_error(&client.id, "Failed to reset client storage", error))?;
-
-    info!("Successfully reset client '{}' to clean state", client.name);
-
+    crate::application::client_lifecycle::reset_storage(state, &client.id)
+        .await
+        .map_err(|error| {
+            client_internal_error(&client.id, "Failed to reset client storage", error)
+        })?;
     Ok(Json(client.clone()))
 }

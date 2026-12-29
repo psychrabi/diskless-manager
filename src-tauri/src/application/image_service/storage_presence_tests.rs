@@ -623,6 +623,25 @@ async fn listing_checks_identically_named_snapshots_against_their_own_parents() 
     assert_eq!(service.get("first-stable").await.unwrap().status, "ready");
 }
 
+#[tokio::test]
+async fn snapshot_creation_rejects_an_existing_untracked_snapshot() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = service_with_log(&["pool/image", "pool/image@operator"], log.clone()).await;
+    service
+        .repository
+        .insert(&image("master", "pool/image", None))
+        .await
+        .unwrap();
+    assert!(service
+        .create_snapshot("master", "operator")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("already exists"));
+    assert!(log.lock().unwrap().is_empty());
+    assert!(service.snapshots("master").await.unwrap().is_empty());
+}
+
 async fn rollback_service(
     snapshots: &[&str],
 ) -> (ImageService, Arc<std::sync::Mutex<Vec<String>>>) {

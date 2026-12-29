@@ -24,31 +24,53 @@ pub async fn update_dhcp_config(
 ) -> Result<(), String> {
     info!("update_dhcp_config: client_id={}", client_id);
 
-    let _lock = lock_dhcp_config()?;
-    let content = read_optional_config(DHCP_CLIENTS_PATH)?;
-    let reconciled = reconcile_client_entry(
-        &content,
-        client_id,
-        (!dhcp_entry.trim().is_empty()).then_some(dhcp_entry),
-    );
+    let client_id = client_id.to_owned();
+    let dhcp_entry = dhcp_entry.to_owned();
+    run_config_update(move |runtime| {
+        let content = read_optional_config(DHCP_CLIENTS_PATH)?;
+        let reconciled = reconcile_client_entry(
+            &content,
+            &client_id,
+            (!dhcp_entry.trim().is_empty()).then_some(dhcp_entry.as_str()),
+        );
 
-    install_reservations(&reconciled).await
+        runtime.block_on(install_reservations(&reconciled))
+    })
+    .await
 }
 
 /// Atomically replace the manager-owned static client file, validate the
 /// complete ISC DHCP configuration, and restore the previous file if the
 /// staged configuration is invalid. Callers reload only after this succeeds.
 pub async fn replace_dhcp_clients_config(content: &str) -> Result<(), String> {
-    let _lock = lock_dhcp_config()?;
-    install_reservations(content).await
+    let content = content.to_owned();
+    run_config_update(move |runtime| runtime.block_on(install_reservations(&content))).await
 }
 
 /// Atomically replace the primary ISC DHCP configuration and restore it when
 /// `dhcpd -t` rejects the staged content.
 pub async fn replace_dhcp_config(content: &str) -> Result<(), String> {
-    let _lock = lock_dhcp_config()?;
-    let clients = read_optional_config(DHCP_CLIENTS_PATH)?;
-    install_configuration(content, &clients).await
+    let content = content.to_owned();
+    run_config_update(move |runtime| {
+        let clients = read_optional_config(DHCP_CLIENTS_PATH)?;
+        runtime.block_on(install_configuration(&content, &clients))
+    })
+    .await
+}
+
+async fn run_config_update(
+    update: impl FnOnce(tokio::runtime::Handle) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = UPDATE_LOCK.lock().await;
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let _lock = lock_dhcp_config()?;
+        update(runtime)
+    })
+    .await
+    .map_err(|error| format!("DHCP configuration worker failed: {error}"))?
 }
 
 fn lock_dhcp_config() -> Result<std::fs::File, String> {

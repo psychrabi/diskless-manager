@@ -14,6 +14,8 @@ use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod offline_assignment;
+pub use offline_assignment::OfflineAssignment;
 mod offline_replacement;
 pub use offline_replacement::OfflineReplacement;
 mod offline_deletion;

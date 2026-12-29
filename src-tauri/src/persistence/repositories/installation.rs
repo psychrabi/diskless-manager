@@ -183,10 +183,10 @@ impl InstallationRepository {
     }
     /// Record the outcome of the opt-in assignment, which runs after the closed
     /// session has released the client.
-    /// The draft's changes are now in the published source image.
-    pub async fn forget_published_draft(&self, id: &str, draft_id: &str) -> Result<()> {
-        let updated = sqlx::query("UPDATE installation_sessions SET draft_image_id = NULL WHERE id = ? AND draft_image_id = ? AND state = 'published' AND closed_at IS NULL")
-            .bind(id).bind(draft_id).execute(&self.pool).await?.rows_affected();
+    /// Record the source publication before removing its proof from the draft.
+    pub async fn record_published_adaptation(&self, id: &str, draft: &str) -> Result<()> {
+        let updated = sqlx::query("UPDATE installation_sessions SET config_json = json_set(config_json, '$.adaptation_published', json('true')) WHERE id = ? AND draft_image_id = ? AND state = 'published' AND closed_at IS NULL")
+            .bind(id).bind(draft).execute(&self.pool).await?.rows_affected();
         anyhow::ensure!(
             updated == 1,
             "installation session changed during publication"
@@ -728,6 +728,51 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn failed_published_cleanup_keeps_the_verification_candidate_reference() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO clients (id, name, mac, ip, master, created_at, updated_at)
+             VALUES ('client-a', 'Client A', '02:00:00:00:00:01', '192.0.2.10', 'pool/image-a', '', '');
+             INSERT INTO images (id, name, os_type, size_gb, path, status, created_at, updated_at)
+             VALUES ('image-a', 'pool/image-a', 'windows', 20, '/dev/zvol/pool/image-a', 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    ('candidate', 'pool/candidate', 'windows', 20, '/dev/zvol/pool/candidate', 'verifying', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+        ).execute(&pool).await.unwrap();
+        let repository = InstallationRepository::new(pool);
+        let mut session = session();
+        session.media_id = None;
+        session.state = "published".into();
+        session.published_image_id = Some("image-a".into());
+        session.verification_image_id = Some("candidate".into());
+        repository.insert(&session).await.unwrap();
+
+        let images =
+            crate::persistence::repositories::image::ImageRepository::new(repository.pool.clone());
+        let transaction = images
+            .begin_published_cleanup_delete(&session.id, "candidate", false)
+            .await
+            .unwrap();
+        transaction.rollback().await.unwrap();
+        let current = repository.get(&session.id).await.unwrap().unwrap();
+        assert_eq!(current.verification_image_id.as_deref(), Some("candidate"));
+        assert!(images.get("candidate").await.unwrap().is_some());
+
+        images
+            .begin_published_cleanup_delete(&session.id, "candidate", false)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        assert!(repository
+            .get(&session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .verification_image_id
+            .is_none());
+        assert!(images.get("candidate").await.unwrap().is_none());
+    }
     #[tokio::test]
     async fn cancellation_retains_ownership_and_stale_reports_cannot_revive_session() {
         let r = database().await;

@@ -608,54 +608,123 @@ async fn apply_nmcli(
     gateway: &str,
     dns: &[String],
 ) -> Result<(), String> {
-    const CONNECTION: &str = "diskless-manager";
-
-    // Recreate the manager-owned connection so the whole flow is idempotent.
-    let _ = Command::new("sudo")
-        .args(["-n", "nmcli", "connection", "delete", CONNECTION])
-        .status();
-
-    let add_args = [
-        "nmcli".to_string(),
-        "connection".to_string(),
-        "add".to_string(),
-        "type".to_string(),
-        "ethernet".to_string(),
-        "ifname".to_string(),
-        interface.to_string(),
-        "con-name".to_string(),
-        CONNECTION.to_string(),
-        "ipv4.addresses".to_string(),
-        format!("{}/{}", ip, prefix),
-        "ipv4.gateway".to_string(),
-        gateway.to_string(),
-        "ipv4.method".to_string(),
-        "manual".to_string(),
-        "connection.autoconnect".to_string(),
-        "yes".to_string(),
-    ];
-    crate::services::run_sudo_command(&add_args)
+    let output = tokio::process::Command::new("nmcli")
+        .args([
+            "-t",
+            "-f",
+            "UUID,DEVICE,NAME",
+            "connection",
+            "show",
+            "--active",
+        ])
+        .output()
         .await
-        .map_err(|e| format!("Failed to create NetworkManager connection: {}", e))?;
-
-    if !dns.is_empty() {
-        let dns_str = dns.join(" ");
-        let modify_args = [
-            "nmcli".to_string(),
-            "connection".to_string(),
-            "modify".to_string(),
-            CONNECTION.to_string(),
-            "ipv4.dns".to_string(),
-            dns_str,
-        ];
-        crate::services::run_sudo_command(&modify_args)
-            .await
-            .map_err(|e| format!("Failed to set DNS servers: {}", e))?;
+        .map_err(|error| format!("Failed to read active NetworkManager profiles: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to read active NetworkManager profiles: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-
-    crate::services::run_sudo_command(["nmcli", "connection", "up", CONNECTION])
+    let active = String::from_utf8_lossy(&output.stdout);
+    let prior = active
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, ':');
+            let uuid = uuid::Uuid::parse_str(fields.next()?).ok()?;
+            let device = fields.next()?;
+            let name = fields.next()?;
+            (device == interface).then_some((uuid.to_string(), name))
+        })
+        .next();
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let candidate = format!("diskless-manager-{uuid}");
+    let address = format!("{ip}/{prefix}");
+    let dns = dns.join(" ");
+    let add_args = [
+        "nmcli",
+        "connection",
+        "add",
+        "type",
+        "ethernet",
+        "ifname",
+        interface,
+        "con-name",
+        &candidate,
+        "connection.uuid",
+        &uuid,
+        "ipv4.addresses",
+        &address,
+        "ipv4.gateway",
+        gateway,
+        "ipv4.dns",
+        &dns,
+        "ipv4.method",
+        "manual",
+        "connection.autoconnect",
+        "no",
+    ];
+    crate::services::run_sudo_command(add_args)
         .await
-        .map_err(|e| format!("Failed to activate NetworkManager connection: {}", e))
+        .map_err(|error| format!("Failed to stage NetworkManager connection: {error}"))?;
+
+    let activated = crate::services::run_sudo_command([
+        "nmcli",
+        "connection",
+        "up",
+        "uuid",
+        &uuid,
+        "ifname",
+        interface,
+    ])
+    .await;
+    if let Err(error) = activated {
+        if let Some((previous, _)) = &prior {
+            if let Err(restore) = crate::services::run_sudo_command([
+                "nmcli",
+                "connection",
+                "up",
+                "uuid",
+                previous,
+                "ifname",
+                interface,
+            ])
+            .await
+            {
+                return Err(format!("Failed to activate NetworkManager connection: {error}; previous profile could not be reactivated: {restore}"));
+            }
+        }
+        let cleanup =
+            crate::services::run_sudo_command(["nmcli", "connection", "delete", "uuid", &uuid])
+                .await;
+        return Err(format!("Failed to activate NetworkManager connection: {error}; staged profile cleanup: {cleanup:?}"));
+    }
+    // Keep the active candidate and the old profile if persisting automatic
+    // activation fails. Removing the candidate could drop the only active link.
+    crate::services::run_sudo_command([
+        "nmcli", "connection", "modify", "uuid", &uuid, "connection.autoconnect", "yes",
+    ]).await.map_err(|error| format!("NetworkManager connection is active but automatic activation could not be saved: {error}"))?;
+
+    if let Some((previous, name)) = prior {
+        let managed = name == "diskless-manager"
+            || name
+                .strip_prefix("diskless-manager-")
+                .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok());
+        if managed {
+            if let Err(error) = crate::services::run_sudo_command([
+                "nmcli",
+                "connection",
+                "delete",
+                "uuid",
+                &previous,
+            ])
+            .await
+            {
+                tracing::warn!(%error, "could not retire the previous NetworkManager profile");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

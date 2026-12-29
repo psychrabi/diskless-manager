@@ -280,6 +280,12 @@ impl ImageBackend for ZfsImageBackend {
             .collect())
     }
 
+    fn volume_guid(&self, name: &str) -> Result<String> {
+        self.command
+            .get_property("guid", name)?
+            .context("volume GUID is unavailable")
+    }
+
     fn create_volume(&self, name: &str, size_gb: u64) -> Result<()> {
         self.volumes
             .create(name, &format!("{}G", size_gb), "128K")
@@ -377,6 +383,10 @@ impl ImageBackend for ZfsImageBackend {
 
     fn create_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
         self.snapshots.create(dataset, snapshot)
+    }
+
+    fn create_new_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
+        self.snapshots.create_new(dataset, snapshot)
     }
 
     fn destroy_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {

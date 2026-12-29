@@ -209,10 +209,9 @@ impl DhcpService {
         for interface in &self.settings.server.interface {
             validate_interface_name(interface)?;
         }
-        if !self.generate_client_configs().await? {
-            info!("DHCP reservations unchanged; service restart skipped");
-            return Ok(());
-        }
+        self.generate_client_configs().await?;
+        // The file can already match after an unsuccessful daemon restart.
+        // An explicit refresh must converge the running service as well.
         if matches!(crate::platform::detect(), crate::platform::Distro::RedHat) {
             self.ensure_daemon_readable().await?;
         }
@@ -261,7 +260,7 @@ impl DhcpService {
     }
 
     /// Render, install, and validate client reservations. Returns whether the
-    /// installed file changed; callers skip the daemon restart when it did not.
+    /// installed file changed.
     pub async fn generate_client_configs(&self) -> anyhow::Result<bool> {
         let rendered = self.render_client_configs().await?;
         let installed = crate::infrastructure::command::read_file_with_sudo(std::path::Path::new(

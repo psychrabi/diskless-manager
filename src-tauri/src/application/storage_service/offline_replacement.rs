@@ -333,6 +333,14 @@ mod tests {
             volumes.insert(destination.into(), data);
             Ok(())
         }
+        fn volume_guid(&self, dataset: &str) -> Result<String> {
+            self.volumes
+                .lock()
+                .unwrap()
+                .get(dataset)
+                .cloned()
+                .context("missing volume")
+        }
         fn create_volume(&self, _: &str, _: u64) -> Result<()> {
             bail!("unexpected create")
         }
@@ -544,6 +552,67 @@ mod tests {
 
         assert!(!disks.exists(&op.spec.dataset).unwrap());
         assert!(!*target.attached.lock().unwrap());
+    }
+
+    #[test]
+    fn failed_reassignment_preserves_and_restores_the_prior_writeback() {
+        struct Offline;
+        impl DeletionSafety for Offline {
+            fn target_connected(&self, _: &str) -> Result<bool> {
+                Ok(false)
+            }
+            fn device_exported(&self, _: &Path) -> Result<bool> {
+                Ok(false)
+            }
+            fn owned_game_clones(&self, _: &str) -> Result<Vec<OwnedGameClone>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let (service, disks, target, reset) = fixture();
+        disks
+            .volumes
+            .lock()
+            .unwrap()
+            .insert("pool/master@ready".into(), "source".into());
+        let mut desired = reset.spec.clone();
+        desired.client_name = "PC001-Renamed".into();
+        let mut operation = OfflineAssignment::new(reset.spec, desired, true, Vec::new());
+        service
+            .inspect_assignment_with_safety(&mut operation, &Offline)
+            .unwrap();
+        service.prepare_assignment(&mut operation).unwrap();
+        *target.fail_next.lock().unwrap() = true;
+        assert!(service
+            .switch_assignment_with_safety(&operation, &Offline)
+            .is_err());
+        assert_eq!(
+            disks
+                .volumes
+                .lock()
+                .unwrap()
+                .get(&operation.backup)
+                .map(String::as_str),
+            Some("user changes")
+        );
+
+        service
+            .recover_assignment_with_safety(&operation, false, &Offline)
+            .unwrap();
+        service
+            .recover_assignment_with_safety(&operation, false, &Offline)
+            .unwrap();
+        assert_eq!(
+            disks
+                .volumes
+                .lock()
+                .unwrap()
+                .get(&operation.prior.dataset)
+                .map(String::as_str),
+            Some("user changes")
+        );
+        assert!(!disks.exists(&operation.backup).unwrap());
+        assert!(*target.attached.lock().unwrap());
     }
 
     #[test]

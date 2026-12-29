@@ -868,7 +868,7 @@ try {
                 }
             }
             if ($Root -and (Test-Path "${Root}Windows\System32\config\SYSTEM" -PathType Leaf) -and (Test-Path "${Root}Windows\System32\ntoskrnl.exe" -PathType Leaf)) {
-                $Candidates += $Root
+                $Candidates += [pscustomobject]@{ Root = $Root; PartitionNumber = $Partition.PartitionNumber }
             }
         }
         if ($Candidates.Count -ne 1) {
@@ -882,7 +882,8 @@ try {
             if ($Volumes.Count) { $Detail += " (volumes: $($Volumes -join '; '))" }
             throw "Expected exactly one existing Windows partition on the private clone$Detail (partitions: $Table)"
         }
-        $WindowsRoot = $Candidates[0]
+        $WindowsRoot = $Candidates[0].Root
+        $WindowsPartitionNumber = $Candidates[0].PartitionNumber
     } else {
     if ($CaptureWindows) {
         # Only a single Windows installation on an internal disk is eligible.
@@ -1026,10 +1027,9 @@ try {
     if ($RawCapture) {
         # The raw copy has new GPT IDs so the physical source can stay connected.
         # Rebind Windows C: and build a BCD store against the draft partitions.
-        $WindowsDrive = $WindowsRoot.Substring(0, 1)
         $Partitions = @(Get-Partition -DiskNumber $Disk.Number)
         $Esp = @($Partitions | Where-Object { [string]$_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' })
-        if ($Esp.Count -ne 1 -or (Get-Partition -DriveLetter $WindowsDrive).DiskNumber -ne $Disk.Number) {
+        if ($Esp.Count -ne 1 -or $WindowsPartitionNumber -eq $Esp[0].PartitionNumber) {
             throw 'The captured draft must have exactly one EFI partition and a verified Windows volume'
         }
         $EspDrive = [string]$Esp[0].DriveLetter
@@ -1046,7 +1046,23 @@ try {
         if ($MountedEsp.DiskNumber -ne $Disk.Number -or $MountedEsp.PartitionNumber -ne $Esp[0].PartitionNumber) {
             throw 'The captured EFI partition did not mount on the draft'
         }
-        $DraftMapping = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\MountedDevices' -Name "\DosDevices\${WindowsDrive}:")."\DosDevices\${WindowsDrive}:"
+        if ($WindowsRoot -match '^[A-WYZ]:\\$') {
+            $WindowsDrive = $WindowsRoot.Substring(0, 1)
+            $MountedWindows = Get-Partition -DriveLetter $WindowsDrive
+            if ($MountedWindows.DiskNumber -ne $Disk.Number -or $MountedWindows.PartitionNumber -ne $WindowsPartitionNumber) {
+                throw 'The captured Windows drive letter no longer belongs to the draft'
+            }
+            $VolumeKey = "\DosDevices\${WindowsDrive}:"
+        } else {
+            $VolumePaths = @(& 'mountvol.exe' $WindowsRoot '/L' | ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -match '^\x5c{2}\?\x5cVolume\{[0-9A-Fa-f-]+\}\x5c$' })
+            if ($LASTEXITCODE -ne 0 -or $VolumePaths.Count -ne 1) {
+                throw 'Could not identify the mounted Windows draft volume'
+            }
+            # MountedDevices also keeps a volume GUID entry when no drive letter exists.
+            $VolumeKey = '\??\' + $VolumePaths[0].Substring(4).TrimEnd('\')
+        }
+        $DraftMapping = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\MountedDevices' -Name $VolumeKey).$VolumeKey
         if ($DraftMapping -isnot [byte[]] -or $DraftMapping.Length -eq 0) { throw 'WinPE did not record the captured draft volume identity' }
         Run 'reg.exe' @('load','HKLM\DM_RAW_SYSTEM',"${WindowsRoot}Windows\System32\config\SYSTEM")
         try {

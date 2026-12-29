@@ -1,5 +1,7 @@
 //! Durable offline deadlines; independent of UI connections and ping status.
-use super::storage_service::{OfflineDeletion, OfflineReplacement, OwnedGameClone, StorageService};
+use super::storage_service::{
+    OfflineAssignment, OfflineDeletion, OfflineReplacement, OwnedGameClone, StorageService,
+};
 use crate::{
     domain::{
         storage::{ClientStorageSpec, StorageSource},
@@ -32,6 +34,7 @@ const DELETION_JOURNAL_KIND: &str = "offline_deletion";
 const DELETION_JOURNAL_VERSION: u64 = 1;
 
 enum PendingJournal {
+    Assignment(Box<OfflineAssignment>),
     Deletion(OfflineDeletion),
     Replacement(OfflineReplacement),
 }
@@ -45,6 +48,18 @@ fn serialize_deletion_journal(operation: &OfflineDeletion) -> Result<String> {
 }
 
 fn deserialize_pending_journal(value: serde_json::Value) -> Result<PendingJournal> {
+    if value.get("kind").and_then(serde_json::Value::as_str) == Some("offline_assignment") {
+        anyhow::ensure!(
+            value["version"] == 1,
+            "unsupported assignment journal version"
+        );
+        return Ok(PendingJournal::Assignment(serde_json::from_value(
+            value
+                .get("operation")
+                .cloned()
+                .context("assignment journal has no operation")?,
+        )?));
+    }
     if value.get("kind").is_some() || value.get("version").is_some() {
         anyhow::ensure!(
             value.get("kind").is_some() && value.get("version").is_some(),
@@ -160,7 +175,7 @@ pub(crate) async fn clear_suspended_deletion_journal(
                 .await?;
             Ok(true)
         }
-        PendingJournal::Replacement(_) => {
+        PendingJournal::Replacement(_) | PendingJournal::Assignment(_) => {
             bail!("client has an incomplete Super session and a pending storage replacement")
         }
     }
@@ -340,20 +355,173 @@ async fn validate_deletion_owner(
     Ok(())
 }
 
+async fn validate_assignment_storage(
+    state: &AppState,
+    id: &str,
+    spec: &ClientStorageSpec,
+) -> Result<()> {
+    if spec.owns_dataset() {
+        return validate_unshared_storage(state, id, spec).await;
+    }
+    let shared: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM clients WHERE id <> ? AND (target_iqn = ? OR block_store = ?))",
+    ).bind(id).bind(&spec.target_iqn).bind(&spec.backstore).fetch_one(&state.db_pool).await?;
+    anyhow::ensure!(
+        !shared,
+        "client target or backstore is shared by another client"
+    );
+    Ok(())
+}
+
+pub(crate) async fn stage_assignment(
+    state: &AppState,
+    prior: ClientStorageSpec,
+    desired: ClientStorageSpec,
+    game_selection: Vec<String>,
+) -> Result<crate::domain::storage::ClientStorage> {
+    let id = prior.client_id.clone();
+    validate_assignment_storage(state, &id, &prior).await?;
+    validate_assignment_storage(state, &id, &desired).await?;
+    let storage = state.application.storage.clone();
+    let operation = tokio::task::spawn_blocking(move || {
+        let exists = storage.volume_exists(&prior.dataset)?;
+        let mut operation = OfflineAssignment::new(prior, desired, exists, game_selection);
+        storage.inspect_assignment(&mut operation)?;
+        Ok::<_, anyhow::Error>(operation)
+    })
+    .await??;
+    let journal = serialize_assignment(&operation)?;
+    let written = sqlx::query(
+        "INSERT INTO client_offline_resets (client_id, fingerprint, operation) VALUES (?, '', ?)
+         ON CONFLICT(client_id) DO UPDATE SET operation = excluded.operation
+         WHERE client_offline_resets.operation IS NULL",
+    )
+    .bind(&id)
+    .bind(journal)
+    .execute(&state.db_pool)
+    .await?;
+    anyhow::ensure!(
+        written.rows_affected() == 1,
+        "client already has a pending storage operation"
+    );
+    let storage = state.application.storage.clone();
+    let operation = tokio::task::spawn_blocking(move || {
+        let mut operation = operation;
+        storage.prepare_assignment(&mut operation)?;
+        Ok::<_, anyhow::Error>(operation)
+    })
+    .await??;
+    sqlx::query("UPDATE client_offline_resets SET operation = ? WHERE client_id = ?")
+        .bind(serialize_assignment(&operation)?)
+        .bind(&id)
+        .execute(&state.db_pool)
+        .await?;
+    let storage = state.application.storage.clone();
+    tokio::task::spawn_blocking(move || storage.switch_assignment(&operation)).await?
+}
+
+fn serialize_assignment(operation: &OfflineAssignment) -> Result<String> {
+    Ok(serde_json::to_string(&serde_json::json!({
+        "kind": "offline_assignment", "version": 1, "operation": operation.journal(),
+    }))?)
+}
+
+pub(crate) async fn finish_assignment(state: &AppState, id: &str) -> Result<()> {
+    let journal: Option<String> =
+        sqlx::query_scalar("SELECT operation FROM client_offline_resets WHERE client_id = ?")
+            .bind(id)
+            .fetch_one(&state.db_pool)
+            .await?;
+    let journal = journal.context("assignment journal is missing")?;
+    let PendingJournal::Assignment(operation) =
+        deserialize_pending_journal(serde_json::from_str(&journal)?)?
+    else {
+        bail!("pending operation is not an assignment");
+    };
+    recover_assignment(state, id, *operation, true).await
+}
+
+async fn recover_assignment(
+    state: &AppState,
+    id: &str,
+    mut operation: OfflineAssignment,
+    committed: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        operation.prior.client_id == id && operation.desired.client_id == id,
+        "assignment journal client mismatch"
+    );
+    validate_assignment_storage(state, id, &operation.prior).await?;
+    validate_assignment_storage(state, id, &operation.desired).await?;
+    let client = state
+        .application
+        .clients
+        .get_by_string(id)
+        .await?
+        .context("client no longer exists")?;
+    if committed {
+        crate::persistence::repositories::client::replace_game_selection(
+            &state.db_pool,
+            id,
+            &operation.game_selection,
+        )
+        .await?;
+    } else {
+        operation.prior.chap = crate::core::reconciliation::ensure_chap_credentials(
+            &state.db_pool,
+            id,
+            &client.name,
+            client.chap_enabled,
+        )
+        .await?;
+    }
+    let storage = state.application.storage.clone();
+    tokio::task::spawn_blocking(move || storage.recover_assignment(&operation, committed))
+        .await??;
+    sqlx::query("UPDATE client_offline_resets SET operation = NULL WHERE client_id = ?")
+        .bind(id)
+        .execute(&state.db_pool)
+        .await?;
+    Ok(())
+}
+
+fn assignment_committed(client: &Client, operation: &OfflineAssignment) -> bool {
+    let matches = |spec: &ClientStorageSpec| {
+        client.name == spec.client_name
+            && client.block_device.as_deref()
+                == Some(spec.block_device().to_string_lossy().as_ref())
+            && match &spec.source {
+                StorageSource::Snapshot(snapshot) => client.snapshot.as_ref() == Some(snapshot),
+                _ => client.snapshot.is_none() && client.master == spec.dataset,
+            }
+    };
+    matches(&operation.desired) && !matches(&operation.prior)
+}
+
 /// Stage and verify a replacement while retaining the old clone under a recovery journal.
 /// The caller must hold the client mutation lock until this operation returns.
-pub(crate) async fn reset_storage(
-    state: &AppState,
-    mut spec: ClientStorageSpec,
-    chap_enabled: bool,
-) -> Result<()> {
-    anyhow::ensure!(spec.owns_dataset(), "cannot reset shared storage");
-    let client_id = spec.client_id.clone();
+pub(crate) async fn reset_storage(state: &AppState, client_id: &str) -> Result<()> {
+    let client = state
+        .application
+        .clients
+        .get_by_string(client_id)
+        .await?
+        .context("client no longer exists")?;
+    let mut spec = storage_spec(&state.db_pool, &client).await?;
+    anyhow::ensure!(
+        client.block_device.as_deref() == Some(spec.block_device().to_string_lossy().as_ref()),
+        "persisted block device does not match writeback dataset"
+    );
+    validate_unshared_storage(state, client_id, &spec).await?;
+    if spec.use_game_disk {
+        spec.game_disks =
+            crate::core::reconciliation::stored_game_selection(&state.db_pool, client_id).await?;
+    }
     spec.chap = crate::core::reconciliation::ensure_chap_credentials(
         &state.db_pool,
-        &client_id,
+        client_id,
         &spec.client_name,
-        chap_enabled,
+        client.chap_enabled,
     )
     .await?;
 
@@ -370,7 +538,7 @@ pub(crate) async fn reset_storage(
          ON CONFLICT(client_id) DO UPDATE SET operation = excluded.operation
          WHERE client_offline_resets.operation IS NULL",
     )
-    .bind(&client_id)
+    .bind(client_id)
     .bind(serde_json::to_string(&journal)?)
     .execute(&state.db_pool)
     .await?;
@@ -387,12 +555,12 @@ pub(crate) async fn reset_storage(
     work.committed = true;
     sqlx::query("UPDATE client_offline_resets SET operation = ? WHERE client_id = ?")
         .bind(serde_json::to_string(&journal)?)
-        .bind(&client_id)
+        .bind(client_id)
         .execute(&state.db_pool)
         .await?;
     tokio::task::spawn_blocking(move || storage.finish_offline_replacement(&work)).await??;
     sqlx::query("UPDATE client_offline_resets SET operation = NULL WHERE client_id = ?")
-        .bind(&client_id)
+        .bind(client_id)
         .execute(&state.db_pool)
         .await?;
     Ok(())
@@ -630,6 +798,13 @@ async fn process(state: &AppState, client: &Client) -> Result<()> {
                 }
                 validate_unshared_storage(state, client.id.as_str(), &operation.spec).await?;
                 persist_deletion(state, client.id.as_str(), &mut operation, true).await?;
+                return Ok(());
+            }
+            PendingJournal::Assignment(operation) => {
+                if now >= saved.retry_after {
+                    let committed = assignment_committed(client, &operation);
+                    recover_assignment(state, client.id.as_str(), *operation, committed).await?;
+                }
                 return Ok(());
             }
             PendingJournal::Replacement(mut operation) => {
@@ -896,7 +1071,7 @@ pub async fn retry_pending_recovery(state: &AppState, id: &str) -> Result<bool> 
                 clear_suspended_deletion_journal(&state.db_pool, id).await?;
                 return Ok(false);
             }
-            PendingJournal::Replacement(_) => {
+            PendingJournal::Replacement(_) | PendingJournal::Assignment(_) => {
                 return Err(PendingRecoverySafetyError::IncompleteSuperSession.into());
             }
         }
@@ -913,6 +1088,11 @@ pub async fn retry_pending_recovery(state: &AppState, id: &str) -> Result<bool> 
             .bind(id)
             .execute(&state.db_pool)
             .await?;
+            Ok(true)
+        }
+        PendingJournal::Assignment(operation) => {
+            let committed = assignment_committed(&client, &operation);
+            recover_assignment(state, id, *operation, committed).await?;
             Ok(true)
         }
         PendingJournal::Replacement(operation) => {

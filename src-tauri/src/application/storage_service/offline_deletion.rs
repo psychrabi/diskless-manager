@@ -13,7 +13,7 @@ pub trait DeletionSafety {
     fn owned_game_clones(&self, client_id: &str) -> Result<Vec<OwnedGameClone>>;
 }
 
-struct SystemDeletionSafety<'a>(&'a StorageService);
+pub(super) struct SystemDeletionSafety<'a>(pub(super) &'a StorageService);
 
 impl DeletionSafety for SystemDeletionSafety<'_> {
     fn target_connected(&self, target_iqn: &str) -> Result<bool> {

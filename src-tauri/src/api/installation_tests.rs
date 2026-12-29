@@ -52,6 +52,7 @@ struct FakeImageBackend {
     datasets: Mutex<HashSet<String>>,
     snapshots: Mutex<HashSet<String>>,
     origins: Mutex<HashMap<String, String>>,
+    guids: Mutex<HashMap<String, String>>,
     mounted: AtomicBool,
     /// Mutable so a test can simulate a resize under a prepared installation.
     virtual_size: AtomicU64,
@@ -76,6 +77,16 @@ impl ImageBackend for FakeImageBackend {
         Ok(self.datasets.lock().unwrap().contains(name)
             || self.snapshots.lock().unwrap().contains(name))
     }
+    fn volume_guid(&self, name: &str) -> anyhow::Result<String> {
+        anyhow::ensure!(self.exists(name)?, "volume does not exist");
+        Ok(self
+            .guids
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone())
+    }
     fn create_volume(&self, name: &str, _: u64) -> anyhow::Result<()> {
         self.datasets.lock().unwrap().insert(name.to_owned());
         Ok(())
@@ -83,11 +94,21 @@ impl ImageBackend for FakeImageBackend {
     fn destroy(&self, name: &str) -> anyhow::Result<()> {
         self.datasets.lock().unwrap().remove(name);
         self.origins.lock().unwrap().remove(name);
+        self.guids.lock().unwrap().remove(name);
         Ok(())
     }
     fn rename(&self, old: &str, new: &str) -> anyhow::Result<()> {
-        if self.datasets.lock().unwrap().remove(old) {
-            self.datasets.lock().unwrap().insert(new.into());
+        let mut datasets = self.datasets.lock().unwrap();
+        if datasets.remove(old) {
+            datasets.insert(new.into());
+        }
+        let mut origins = self.origins.lock().unwrap();
+        if let Some(origin) = origins.remove(old) {
+            origins.insert(new.into(), origin);
+        }
+        let mut guids = self.guids.lock().unwrap();
+        if let Some(guid) = guids.remove(old) {
+            guids.insert(new.into(), guid);
         }
         Ok(())
     }

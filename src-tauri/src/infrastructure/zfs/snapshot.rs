@@ -71,12 +71,14 @@ impl ZfsSnapshotOperations {
     }
 
     pub fn create(&self, dataset: &str, snapshot: &str) -> Result<()> {
-        let name = format!("{dataset}@{snapshot}");
-
         if self.exists(dataset, snapshot)? {
             return Ok(());
         }
+        self.create_new(dataset, snapshot)
+    }
 
+    pub fn create_new(&self, dataset: &str, snapshot: &str) -> Result<()> {
+        let name = format!("{dataset}@{snapshot}");
         self.command
             .execute(["zfs", "snapshot", &name])
             .with_context(|| format!("failed to create ZFS snapshot '{name}'"))

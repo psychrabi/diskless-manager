@@ -214,7 +214,7 @@ pub(super) async fn update_client_assignment(
     // Live-apply an auth flip without a storage rebuild: existing sessions
     // persist (authentication happens at login), new logins follow the new
     // state. Skipped when no target exists yet (provisioning enforces).
-    if chap_changed {
+    if chap_changed && !boot_changed {
         if let Some(target_iqn) = existing_client
             .target_iqn
             .as_deref()
@@ -351,7 +351,8 @@ pub(super) async fn update_client_assignment(
 
     preserve_persisted_target_iqn(&mut storage_spec, &existing_client);
 
-    if !is_unprovisioned_enrollment(&existing_client) {
+    let replacing = !is_unprovisioned_enrollment(&existing_client);
+    let storage = if replacing {
         let mut current_storage = storage_from_client(&state.config, &settings, &existing_client)
             .await
             .map_err(|error| {
@@ -413,43 +414,36 @@ pub(super) async fn update_client_assignment(
             })?;
         }
 
-        // Refuse to rebuild storage under an active session; tearing down its LUN corrupts it.
-        let sessions =
-            crate::infrastructure::iscsi::target_has_active_sessions(current_storage.target_iqn())
-                .map_err(|error| {
-                    client_internal_error(&id, "Failed to check iSCSI sessions", error)
-                })?;
-        crate::core::reconciliation::ensure_storage_repair_safe(
-            current_storage.target_iqn(),
-            sessions,
+        let prior = ClientStorageSpec {
+            client_id: id.clone(),
+            client_name: existing_client.name.clone(),
+            dataset: current_storage.dataset().to_owned(),
+            source: current_storage.source.clone(),
+            backstore: current_storage.backstore().to_owned(),
+            target_iqn: current_storage.target_iqn().to_owned(),
+            lun: 0,
+            use_game_disk: existing_game_flag,
+            game_disks: stored_game_disks,
+            chap: None,
+            installer_iso: None,
+        };
+        crate::application::client_lifecycle::stage_assignment(
+            &state,
+            prior,
+            storage_spec.clone(),
+            effective_game_stored.clone(),
         )
-        .map_err(|error| api_error(StatusCode::CONFLICT, error.to_string(), Value::Null))?;
-
+        .await
+        .map_err(|error| client_internal_error(&id, "Failed to switch client storage", error))?
+    } else {
         state
             .application
             .storage
-            .destroy_client_storage(&current_storage)
+            .create_client_storage(&storage_spec)
             .map_err(|error| {
-                tracing::error!(
-                    "Failed to remove existing storage for client '{}': {:#}",
-                    existing_client.name,
-                    error
-                );
-                api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to remove existing storage",
-                    Value::Null,
-                )
-            })?;
-    }
-
-    let storage = state
-        .application
-        .storage
-        .create_client_storage(&storage_spec)
-        .map_err(|error| {
-            client_internal_error(&id, "Failed to provision new client storage", error)
-        })?;
+                client_internal_error(&id, "Failed to provision new client storage", error)
+            })?
+    };
 
     apply_storage_to_update_request(&mut request, &storage);
 
@@ -458,23 +452,39 @@ pub(super) async fn update_client_assignment(
     // ------------------------------------------------------------------------
 
     let client = manager.update(&id, request).await.map_err(|e| {
-        // Database update failed. Remove newly created storage.
-        if let Err(cleanup_error) = state.application.storage.destroy_client_storage(&storage) {
-            error!(
-                "Failed to rollback newly created storage after database update failure: {}",
-                cleanup_error
-            );
+        // A replacement has a journal and must keep both sides for recovery.
+        if !replacing {
+            if let Err(cleanup_error) = state.application.storage.destroy_client_storage(&storage) {
+                error!(
+                    "Failed to rollback newly created storage after database update failure: {}",
+                    cleanup_error
+                );
+            }
         }
 
         client_internal_error(&id, "Failed to update client", e)
     })?;
+
+    if replacing {
+        crate::application::client_lifecycle::finish_assignment(&state, &id)
+            .await
+            .map_err(|error| {
+                client_internal_error(
+                    &id,
+                    "Client assignment committed but cleanup is pending",
+                    error,
+                )
+            })?;
+    }
 
     // Renaming rebuilds the initiator ACL, so the menu must use the saved identity.
     // Persist the effective selection and destroy clone datasets that are
     // no longer selected (their LUNs were already pruned by provisioning).
     // Clone cleanup is best-effort: the boot storage above is healthy, and
     // orphans are retried on the next sync.
-    persist_game_selection(&state.db_pool, &id, &effective_game_stored).await?;
+    if !replacing {
+        persist_game_selection(&state.db_pool, &id, &effective_game_stored).await?;
+    }
     if let Err(error) = state
         .application
         .storage

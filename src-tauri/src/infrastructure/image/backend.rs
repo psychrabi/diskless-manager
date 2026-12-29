@@ -57,6 +57,11 @@ pub trait ImageBackend: Send + Sync {
         names.iter().map(|name| self.exists(name)).collect()
     }
 
+    /// Stable storage identity that survives a dataset rename.
+    fn volume_guid(&self, _name: &str) -> Result<String> {
+        anyhow::bail!("volume identity inspection is unavailable")
+    }
+
     fn create_volume(&self, name: &str, size_gb: u64) -> Result<()>;
 
     fn destroy(&self, name: &str) -> Result<()>;
@@ -77,6 +82,14 @@ pub trait ImageBackend: Send + Sync {
         anyhow::bail!("snapshot identity inspection is unavailable")
     }
     fn create_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()>;
+    /// Create a new snapshot, rejecting a destination that already exists.
+    fn create_new_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.exists(&format!("{dataset}@{snapshot}"))?,
+            "snapshot already exists"
+        );
+        self.create_snapshot(dataset, snapshot)
+    }
 
     /// Apply a clone's snapshot as an incremental release without forcing a rollback.
     fn receive_clone_release(

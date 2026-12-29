@@ -279,9 +279,10 @@ pub async fn get_settings(
 
 pub async fn save_settings(
     State(state): State<AppState>,
-    Json(settings): Json<crate::core::config::Settings>,
+    Json(mut settings): Json<crate::core::config::Settings>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let _client_guard = state.client_mutations.lock().await;
+    settings.enrollment.open_until = state.settings.read().await.enrollment.open_until;
     settings.validate().map_err(|error| {
         tracing::warn!(error = %error, "rejected unsafe settings");
         StatusCode::BAD_REQUEST
@@ -772,6 +773,32 @@ mod settings_persistence_tests {
         let _ = close_enrollment(State(state.clone())).await.unwrap();
         assert_eq!(crate::config::get_zpool_name(&state.config), "tank");
         assert!(state.settings.read().await.enrollment.open_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn saving_stale_settings_does_not_reopen_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_pool_named(dir.path(), "tank").await;
+        let _ = open_enrollment(
+            State(state.clone()),
+            Json(OpenEnrollmentRequest { minutes: Some(5) }),
+        )
+        .await
+        .unwrap();
+        let mut stale = state.settings.read().await.clone();
+        assert!(stale.enrollment.open_until.is_some());
+        let _ = close_enrollment(State(state.clone())).await.unwrap();
+        stale.enrollment.window_minutes = 15;
+
+        let _ = save_settings(State(state.clone()), Json(stale))
+            .await
+            .unwrap();
+
+        let live = state.settings.read().await;
+        assert_eq!(live.enrollment.window_minutes, 15);
+        assert!(live.enrollment.open_until.is_none());
+        let stored = crate::config::read_config_db(&state.db_pool).await.unwrap();
+        assert!(stored.settings["enrollment"]["open_until"].is_null());
     }
 
     #[tokio::test]

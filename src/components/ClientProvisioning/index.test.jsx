@@ -174,6 +174,22 @@ describe("Client provisioning page", () => {
     expect(prepare).toBeEnabled();
   });
 
+  it("drops a hidden draft-size override when switching to interactive boot", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await selectClient(user);
+    await user.selectOptions(screen.getByLabelText("Installer media"), "media-1");
+    const method = screen.getByLabelText("Installation method");
+    await user.selectOptions(method, "windows");
+    await user.type(screen.getByLabelText("Size in GiB"), "7");
+    await user.selectOptions(method, "interactive");
+    expect(screen.queryByLabelText("Size in GiB")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Start manual boot" }));
+    expect(api.start).toHaveBeenCalledWith(client.id, {
+      recipe: "interactive", media_id: "media-1", assign_on_ready: false, confirm_erase: true,
+    });
+  });
+
   it("adapts an explicitly selected source snapshot without using the assignment or size", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -320,6 +336,26 @@ describe("Client provisioning page", () => {
         "New installer requests stopped. Shut down the client before clearing recovery.",
       ),
     );
+  });
+
+  it("discards a status response that started before an action refresh", async () => {
+    const user = userEvent.setup();
+    const older = Promise.withResolvers();
+    api.list
+      .mockResolvedValueOnce([installation("installing")])
+      .mockReturnValueOnce(older.promise)
+      .mockResolvedValue([installation("cancelled")]);
+    renderPage();
+    await selectClient(user);
+    const cancel = await screen.findByRole("button", { name: "Cancel session" });
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+    await user.click(cancel);
+    await screen.findByRole("button", { name: "Clear recovery" });
+
+    await act(async () => { older.resolve([installation("installing")]); });
+
+    expect(screen.getByRole("button", { name: "Clear recovery" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel session" })).not.toBeInTheDocument();
   });
 
   it("clears recovery for a stopped session without offering cancel", async () => {

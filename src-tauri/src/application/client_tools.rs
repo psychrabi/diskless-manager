@@ -91,14 +91,13 @@ pub async fn add(state: &AppState, image_id: &str, request: ClientToolsRequest) 
         .await?;
     let leaf = source.name.rsplit('/').next().unwrap_or(&source.name);
     let clone = images
-        .clone_image(
+        .clone_for_servicing(
             &source.id,
             &request.source_snapshot,
             &format!("{leaf}-{release}"),
         )
         .await?;
     let result = async {
-        set_status(state, &clone.id, "preparing").await?;
         let backend = state.application.image_backend.clone();
         let name = clone.name.clone();
         tokio::task::spawn_blocking(move || tools.install(backend.as_ref(), &name, &server_url))
@@ -143,7 +142,7 @@ pub async fn add(state: &AppState, image_id: &str, request: ClientToolsRequest) 
 async fn discard(state: &AppState, clone: &Image, release: &str) -> Result<()> {
     let images = &state.application.images;
     images.remove_staged_snapshot(&clone.name, release).await?;
-    images.delete(&clone.id).await
+    images.delete_session_image(&clone.id, "preparing").await
 }
 
 async fn set_status(state: &AppState, id: &str, status: &str) -> Result<()> {

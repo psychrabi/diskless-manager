@@ -21,8 +21,17 @@ pub async fn add_client_tools(
     Json(request): Json<ClientToolsRequest>,
 ) -> ApiResult<(StatusCode, Json<Image>)> {
     require_admin(&claims)?;
-    let image = client_tools::add(&state, &id, request)
+    let image_id = id.clone();
+    let image = tokio::spawn(async move { client_tools::add(&state, &image_id, request).await })
         .await
+        .map_err(|error| {
+            tracing::error!(%error, "client tools worker failed");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Client tools worker failed",
+                Value::Null,
+            )
+        })?
         .map_err(|error| {
             // Every cause is an image, snapshot or file the operator can fix.
             let message = format!("{error:#}");

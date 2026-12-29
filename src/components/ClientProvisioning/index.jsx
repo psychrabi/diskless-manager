@@ -62,6 +62,7 @@ export default function ClientProvisioning() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const selectedClient = useRef(clientId);
+  const loadGeneration = useRef(0);
   const client = clients.find((item) => item.id === clientId);
   const adapting = recipe === "windows_adapt";
   const capturing = recipe === "windows_capture";
@@ -92,6 +93,9 @@ export default function ClientProvisioning() {
     if (commands.length) value.post_install_commands = commands;
     return Object.keys(value).length ? value : undefined;
   };
+  const assignedImage = client?.master && client.master !== "pending";
+  const showDraftFields = recipe !== "interactive" || !assignedImage;
+  const draftSize = showDraftFields && !adapting ? sizeGb : "";
   const buildRequest = () => {
     const installerProfile = linux ? profilePayload() : undefined;
     return {
@@ -101,7 +105,7 @@ export default function ClientProvisioning() {
       ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}),
       // An adaptation names the snapshot it adds; a fresh install names an image.
       ...(recipe !== "interactive" ? { [adapting ? "publish_snapshot" : "image_name"]: imageName } : {}),
-      ...(!adapting && sizeGb ? { size_gb: Number(sizeGb) } : {}),
+      ...(draftSize ? { size_gb: Number(draftSize) } : {}),
       assign_on_ready: recipe !== "interactive" && assignOnReady,
       confirm_erase: true,
       ...(linux ? { username, password_hash: passwordHash, ...(installerProfile ? { profile: installerProfile } : {}) } : {}),
@@ -116,16 +120,18 @@ export default function ClientProvisioning() {
   }, [fetchClients, toastError]);
   useEffect(() => { selectedClient.current = clientId; }, [clientId]);
   const load = useCallback(async (notify = true) => {
-    if (!clientId) return;
+    if (!clientId || selectedClient.current !== clientId) return;
     const requestedClient = clientId;
+    const generation = ++loadGeneration.current;
+    const isCurrent = () => generation === loadGeneration.current && selectedClient.current === requestedClient;
     try {
       const [installations, hardware] = await Promise.all([listInstallations(requestedClient), getHardwareIdentity(requestedClient)]);
-      if (selectedClient.current !== requestedClient) return;
+      if (!isCurrent()) return;
       setSessions(installations);
       setIdentity(hardware);
     } catch (err) {
-      if (notify && selectedClient.current === requestedClient) toastError("Client provisioning", err.message || "Could not load client operations.");
-    } finally { if (selectedClient.current === requestedClient) setLoading(false); }
+      if (notify && isCurrent()) toastError("Client provisioning", err.message || "Could not load client operations.");
+    } finally { if (isCurrent()) setLoading(false); }
   }, [clientId, toastError]);
   // Poll only while the selected client has work in flight; a selected but
   // idle client must not issue two requests every five seconds.
@@ -140,7 +146,13 @@ export default function ClientProvisioning() {
     if (!clientId) return;
     const initial = setTimeout(() => { void load(); }, 0);
     if (!hasActiveWork) return () => clearTimeout(initial);
-    const timer = setInterval(() => { void load(false); }, 5000);
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
+      try { await load(false); }
+      finally { polling = false; }
+    }, 5000);
     return () => { clearTimeout(initial); clearInterval(timer); };
   }, [clientId, load, hasActiveWork]);
 
@@ -152,6 +164,7 @@ export default function ClientProvisioning() {
     finally { setBusy(false); }
   };
   const chooseClient = (id) => {
+    loadGeneration.current += 1;
     selectedClient.current = id;
     setClientId(id); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setAssignOnReady(false); setLoading(!!id);
   };
@@ -169,9 +182,8 @@ export default function ClientProvisioning() {
     catch (err) { toastError("Installer preview", err.message || "Could not render the installer files."); }
     finally { setBusy(false); }
   };
-  const validSize = Number.isSafeInteger(Number(sizeGb)) && Number(sizeGb) >= 8;
-  const assignedImage = client?.master && client.master !== "pending";
-  const validDraftSize = sizeGb ? validSize : assignedImage && !capturing && !rawCapturing;
+  const validSize = Number.isSafeInteger(Number(draftSize)) && Number(draftSize) >= 8;
+  const validDraftSize = draftSize ? validSize : assignedImage && !capturing && !rawCapturing;
   const validMedia = rawCapturing
     ? rawSource.trim() && media.some((item) => item.id === mediaId && item.media_type === "linux_iso")
     : capturing || mediaId;
@@ -326,7 +338,7 @@ export default function ClientProvisioning() {
                 </div>
               )}
 
-              {(recipe !== "interactive" || !client.master || client.master === "pending") && (
+              {showDraftFields && (
                 <div className="grid gap-3 sm:grid-cols-2">
                   {recipe !== "interactive" && (
                     <div className="grid gap-1.5">

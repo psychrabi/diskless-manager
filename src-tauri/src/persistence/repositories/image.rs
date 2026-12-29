@@ -429,6 +429,35 @@ impl ImageRepository {
         Ok((transaction, deleted))
     }
 
+    /// Release a published session's cleanup reference in the same transaction
+    /// as image removal, so a failed destroy leaves the retry reference intact.
+    pub(crate) async fn begin_published_cleanup_delete(
+        &self,
+        session_id: &str,
+        image_id: &str,
+        missing: bool,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        let mut transaction = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE installation_sessions
+             SET verification_image_id = CASE WHEN verification_image_id = ?2 THEN NULL ELSE verification_image_id END,
+                 draft_image_id = CASE WHEN draft_image_id = ?2 THEN NULL ELSE draft_image_id END
+             WHERE id = ?1 AND state = 'published' AND closed_at IS NULL
+               AND published_image_id IS NOT ?2
+               AND (verification_image_id = ?2 OR draft_image_id = ?2)",
+        )
+        .bind(session_id)
+        .bind(image_id)
+        .execute(&mut *transaction)
+        .await?;
+        anyhow::ensure!(
+            changed.rows_affected() == 1,
+            "published cleanup image reference changed"
+        );
+        Self::delete_in_transaction(&mut transaction, image_id, missing).await?;
+        Ok(transaction)
+    }
+
     async fn delete_in_transaction(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         id: &str,
