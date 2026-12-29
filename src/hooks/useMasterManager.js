@@ -1,4 +1,4 @@
-import { applySnapshot, deleteSnapshot, rollbackImageSnapshot, setDefaultImage, deleteImage } from "@/api/modules/images";
+import { getStorageOrderedSnapshots, applySnapshot, deleteSnapshot, rollbackImageSnapshot, setDefaultImage, deleteImage } from "@/api/modules/images";
 import { useConfirm } from "@/contexts/confirmDialog";
 import { useAppStore } from "@/store/useAppStore";
 import { useToastStore } from "@/store/useToastStore";
@@ -61,15 +61,18 @@ export const useMasterManager = () => {
     });
   }, [confirm, mutateAndRefresh, runAction, success]);
 
-  const handleRollbackSnapshot = useCallback(async (snapshot, image, newerSnapshots = []) => {
+  const handleRollbackSnapshot = useCallback(async (snapshot, image) => {
     if (!snapshot || !image) return;
-    const newerNames = newerSnapshots.map((entry) => entry.name);
-    const newerSummary = newerNames.length
-      ? `This permanently deletes ${newerNames.length} newer snapshot${
-          newerNames.length === 1 ? "" : "s"
-        }: ${newerNames.join(", ")}.`
-      : "No newer snapshots will be deleted.";
     return runAction(async () => {
+      const snapshots = await getStorageOrderedSnapshots(image);
+      const index = snapshots.findIndex((entry) => entry.name === snapshot);
+      if (index < 0) throw new Error("The snapshot no longer exists in ZFS.");
+      const newerNames = snapshots.slice(index + 1).map((entry) => entry.name);
+      const newerSummary = newerNames.length
+        ? `This permanently deletes ${newerNames.length} newer snapshot${
+            newerNames.length === 1 ? "" : "s"
+          }: ${newerNames.join(", ")}.`
+        : "No newer snapshots will be deleted.";
       const ok = await confirm({
         title: "Rollback Snapshot",
         description: `Restore image "${image}" to snapshot "${snapshot}"? ${newerSummary} Clients assigned to newer snapshots must be reassigned first. This cannot be undone.`,

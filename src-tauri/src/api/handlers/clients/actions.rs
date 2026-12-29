@@ -438,23 +438,13 @@ pub(super) async fn reset_client_writeback(
 
     preserve_persisted_target_iqn(&mut spec, client);
 
-    let current = storage_from_client(&state.config, &settings, client)
-        .await
-        .map_err(|error| {
-            client_internal_error(
-                &client.id,
-                "Failed to read the client's current storage",
-                error,
-            )
-        })?;
-
-    state
-        .application
-        .storage
-        .reset_client_storage(&current, &spec)
-        .map_err(|error| {
-            client_internal_error(&client.id, "Failed to reset client storage", error)
-        })?;
+    crate::application::client_lifecycle::reset_storage(
+        state,
+        spec,
+        client.chap_enabled.unwrap_or(false),
+    )
+    .await
+    .map_err(|error| client_internal_error(&client.id, "Failed to reset client storage", error))?;
 
     info!("Successfully reset writeback for client '{}'", client.name);
 
@@ -488,23 +478,13 @@ pub(super) async fn reset_client_clean(
 
     preserve_persisted_target_iqn(&mut spec, client);
 
-    let current = storage_from_client(&state.config, &settings, client)
-        .await
-        .map_err(|error| {
-            client_internal_error(
-                &client.id,
-                "Failed to read the client's current storage",
-                error,
-            )
-        })?;
-
-    state
-        .application
-        .storage
-        .reset_client_storage(&current, &spec)
-        .map_err(|error| {
-            client_internal_error(&client.id, "Failed to reset client storage", error)
-        })?;
+    crate::application::client_lifecycle::reset_storage(
+        state,
+        spec,
+        client.chap_enabled.unwrap_or(false),
+    )
+    .await
+    .map_err(|error| client_internal_error(&client.id, "Failed to reset client storage", error))?;
 
     info!("Successfully reset client '{}' to clean state", client.name);
 

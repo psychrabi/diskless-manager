@@ -434,6 +434,18 @@ impl ClientRepository {
     }
 
     pub async fn update(&self, client: &Client) -> Result<()> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM client_offline_resets WHERE client_id = ? AND operation IS NULL
+             AND ? <> (SELECT keep_writeback FROM clients WHERE id = ?)",
+        )
+        .bind(client.id.as_str())
+        .bind(client.keep_writeback)
+        .bind(client.id.as_str())
+        .execute(&mut *transaction)
+        .await
+        .context("failed to clear idle reset tracking")?;
+
         sqlx::query(
             r#"
             UPDATE clients
@@ -484,10 +496,11 @@ impl ClientRepository {
         .bind(if client.chap_enabled { 1 } else { 0 })
         .bind(&client.installer_media_id)
         .bind(client.id.as_str())
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
         .context("failed to update client")?;
 
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -1031,6 +1044,43 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_policy_update_keeps_idle_reset_tracking_for_retry() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        seed_super_client(&pool, &[]).await;
+        sqlx::raw_sql(
+            "INSERT INTO client_offline_resets (client_id, fingerprint) VALUES ('pc', '');
+             CREATE TRIGGER reject_policy BEFORE UPDATE OF keep_writeback ON clients
+             BEGIN SELECT RAISE(ABORT, 'policy update failed'); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repository = ClientRepository::new(pool.clone());
+        let id = ClientId::from_string("pc").unwrap();
+        let mut client = repository.find_by_id(&id).await.unwrap().unwrap();
+        client.keep_writeback = !client.keep_writeback;
+        assert!(repository.update(&client).await.is_err());
+        assert_eq!(count(&pool, "client_offline_resets").await, 1);
+        assert_ne!(
+            repository
+                .find_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .keep_writeback,
+            client.keep_writeback,
+        );
+
+        sqlx::query("DROP TRIGGER reject_policy")
+            .execute(&pool)
+            .await
+            .unwrap();
+        repository.update(&client).await.unwrap();
+        assert_eq!(count(&pool, "client_offline_resets").await, 0);
     }
 
     #[tokio::test]

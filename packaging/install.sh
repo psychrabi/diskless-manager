@@ -50,7 +50,7 @@ fi
 if [ -d /etc/logrotate.d ] && [ -f diskless-manager.logrotate ]; then
   install -m 0644 diskless-manager.logrotate /etc/logrotate.d/diskless-manager
 fi
-systemctl daemon-reload 2>/dev/null || true
+systemctl daemon-reload
 
 echo "Installed. Next steps:"
 echo "  1. Run Privileged Access setup from the app wizard (writes /etc/sudoers.d/diskless-manager)."

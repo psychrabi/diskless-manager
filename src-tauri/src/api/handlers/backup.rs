@@ -126,13 +126,17 @@ async fn open_db(path: &Path, readonly: bool) -> anyhow::Result<sqlx::SqlitePool
         .await?)
 }
 
-fn read_bounded(path: &Path) -> anyhow::Result<Vec<u8>> {
+fn open_regular_file(path: &Path) -> anyhow::Result<std::fs::File> {
     anyhow::ensure!(
         std::fs::symlink_metadata(path)?.file_type().is_file(),
         "Backup source must be a regular file"
     );
+    Ok(std::fs::File::open(path)?)
+}
+
+fn read_bounded(path: &Path) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    open_regular_file(path)?
         .take((MAX_BACKUP_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     anyhow::ensure!(
@@ -230,7 +234,12 @@ async fn validate_bundle(
         }
         write_private(&checked.path().join(name), &data)?;
     }
-    let pool = open_db(&checked.path().join("diskless.db"), false).await?;
+    validate_backup_database(&checked.path().join("diskless.db")).await?;
+    Ok(checked)
+}
+
+async fn validate_backup_database(path: &Path) -> anyhow::Result<()> {
+    let pool = open_db(path, false).await?;
     let result = async {
         let integrity: String = sqlite_maintenance::integrity_check(&pool).await?;
         anyhow::ensure!(integrity == "ok", "Backup database failed integrity check");
@@ -255,8 +264,7 @@ async fn validate_bundle(
     }
     .await;
     pool.close().await;
-    result?;
-    Ok(checked)
+    result
 }
 
 pub async fn apply_pending_restore(dir: &Path) -> anyhow::Result<()> {
@@ -283,15 +291,6 @@ async fn save_safety_snapshot(dir: &Path, configured: Option<&str>) -> anyhow::R
     if !dir.join("diskless.db").exists() {
         return Ok(());
     }
-    let secret = match configured {
-        Some(secret) => secret.as_bytes().to_vec(),
-        None => read_bounded(&dir.join("jwt-secret"))?,
-    };
-    let live = open_db(&dir.join("diskless.db"), false).await?;
-    let safety = create_bundle(&live, &secret).await;
-    live.close().await;
-    let safety = safety?;
-    validate_bundle(&safety, configured).await?;
     let backups = dir.join("backups");
     std::fs::create_dir_all(&backups)?;
     #[cfg(unix)]
@@ -299,10 +298,28 @@ async fn save_safety_snapshot(dir: &Path, configured: Option<&str>) -> anyhow::R
         &backups,
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )?;
-    write_private(
-        &backups.join(format!("before-restore-{}.json", uuid::Uuid::new_v4())),
-        &safety,
+    let snapshot = tempfile::tempdir_in(&backups)?;
+    let live = open_db(&dir.join("diskless.db"), false).await?;
+    let database = snapshot.path().join("diskless.db");
+    let result = sqlite_maintenance::snapshot(&live, database.to_string_lossy().as_ref()).await;
+    live.close().await;
+    result?;
+    validate_backup_database(&database).await?;
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &database,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )?;
+    std::fs::File::open(&database)?.sync_all()?;
+    let secret = match configured {
+        Some(secret) => secret.as_bytes().to_vec(),
+        None => read_bounded(&dir.join("jwt-secret"))?,
+    };
+    anyhow::ensure!(secret.len() >= 32, "Invalid signing secret");
+    write_private(&snapshot.path().join("jwt-secret"), &secret)?;
+    sync_dir(snapshot.path())?;
+    let destination = backups.join(format!("before-restore-{}", uuid::Uuid::new_v4()));
+    std::fs::rename(snapshot.path(), destination)?;
     sync_dir(&backups)?;
     Ok(())
 }
@@ -337,7 +354,11 @@ async fn try_apply_pending_restore(dir: &Path) -> anyhow::Result<()> {
         .filter(|name| dir.join(name).exists())
         .collect();
     for name in &originals {
-        write_private(&rollback.join(name), &read_bounded(&dir.join(name))?)?;
+        let mut source = open_regular_file(&dir.join(name))?;
+        let mut staged = tempfile::NamedTempFile::new_in(&rollback)?;
+        std::io::copy(&mut source, &mut staged)?;
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(rollback.join(name))?;
     }
     write_private(
         &rollback.join("original-files.json"),
@@ -389,9 +410,9 @@ fn recover_interrupted_restore(dir: &Path) -> anyhow::Result<()> {
         for name in LIVE_FILES {
             if originals.iter().any(|original| original == name) {
                 // Keep rollback copies until recovery finishes, so recovery is restartable.
-                let bytes = read_bounded(&rollback.join(name))?;
+                let mut source = open_regular_file(&rollback.join(name))?;
                 let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-                staged.write_all(&bytes)?;
+                std::io::copy(&mut source, &mut staged)?;
                 staged.as_file().sync_all()?;
                 staged.persist(dir.join(name))?;
             } else if dir.join(name).exists() {
@@ -489,13 +510,11 @@ mod tests {
             .unwrap()
             .unwrap()
             .path();
-        let bundle: Bundle = serde_json::from_slice(&std::fs::read(safety).unwrap()).unwrap();
-        let checked = validate_bundle(&serde_json::to_vec(&bundle).unwrap(), None)
-            .await
-            .unwrap();
-        let old = open_db(&checked.path().join("diskless.db"), true)
-            .await
-            .unwrap();
+        assert_eq!(
+            std::fs::read(safety.join("jwt-secret")).unwrap(),
+            std::fs::read(source.path().join("jwt-secret")).unwrap(),
+        );
+        let old = open_db(&safety.join("diskless.db"), true).await.unwrap();
         let old_name: String = sqlx::query_scalar("SELECT username FROM users")
             .fetch_one(&old)
             .await
@@ -505,6 +524,45 @@ mod tests {
         restored.close().await;
         pool.close().await;
     }
+    #[tokio::test]
+    async fn restore_accepts_a_live_database_larger_than_the_bundle_limit() {
+        let source = tempfile::tempdir().unwrap();
+        let pool = fixture(source.path()).await;
+        let bytes = create_bundle(&pool, b"test-signing-secret-at-least-32-bytes")
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let destination = tempfile::tempdir().unwrap();
+        let live = fixture(destination.path()).await;
+        sqlx::query("CREATE TABLE large_live_data (payload BLOB)")
+            .execute(&live)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO large_live_data VALUES (zeroblob(?))")
+            .bind(MAX_BACKUP_BYTES as i64)
+            .execute(&live)
+            .await
+            .unwrap();
+        live.close().await;
+        stage_restore(destination.path(), &bytes, None)
+            .await
+            .unwrap();
+        apply_pending_restore(destination.path()).await.unwrap();
+
+        let restored = open_db(&destination.path().join("diskless.db"), true)
+            .await
+            .unwrap();
+        let has_old_data: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'large_live_data')",
+        )
+        .fetch_one(&restored)
+        .await
+        .unwrap();
+        assert!(!has_old_data);
+        assert!(!destination.path().join(PENDING).exists());
+    }
+
     #[tokio::test]
     async fn rejects_unsafe_files_bad_database_no_admin_and_secret_override() {
         let dir = tempfile::tempdir().unwrap();

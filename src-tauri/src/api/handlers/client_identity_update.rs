@@ -75,7 +75,7 @@ pub async fn update_client(
         }
     }
 
-    let existing = state
+    state
         .application
         .clients
         .get_by_string(&id)
@@ -111,15 +111,6 @@ pub async fn update_client(
         .update_by_string(&id, update)
         .await
         .map_err(|error| client_internal_error(&id, "Failed to update client", error))?;
-
-    client::clear_idle_reset_on_policy_change(
-        &state.db_pool,
-        &id,
-        Some(client.keep_writeback),
-        Some(existing.keep_writeback),
-    )
-    .await
-    .map_err(|error| client_internal_error(&id, "Failed to update the idle reset policy", error))?;
 
     if let Err(error) = state.refresh_client_ips().await {
         tracing::warn!(%error, "failed to refresh client IP cache after update");

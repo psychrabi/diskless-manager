@@ -216,13 +216,29 @@ pub async fn get_image(
         })
 }
 
+#[derive(Deserialize)]
+pub struct SnapshotListQuery {
+    #[serde(default)]
+    latest_only: bool,
+    #[serde(default)]
+    storage_order: bool,
+}
+
 pub async fn get_snapshots(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<SnapshotListQuery>,
 ) -> Result<Json<Vec<Image>>, StatusCode> {
     let service = image_service(&state);
 
-    service.snapshots(&id).await.map(Json).map_err(|error| {
+    let snapshots = if query.latest_only || query.storage_order {
+        service
+            .storage_ordered_snapshots(&id, query.latest_only)
+            .await
+    } else {
+        service.snapshots(&id).await
+    };
+    snapshots.map(Json).map_err(|error| {
         log::error!("Failed to get snapshots for '{}': {}", id, error);
 
         StatusCode::INTERNAL_SERVER_ERROR

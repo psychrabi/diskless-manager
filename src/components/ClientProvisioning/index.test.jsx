@@ -35,8 +35,8 @@ vi.mock("@/api/modules/clientProvisioning", () => ({
   removeHardwareIdentity: api.remove,
   requestHardwareInventory: api.inventory,
 }));
-vi.mock("@/api/modules/images", () => ({ listMasters: vi.fn().mockResolvedValue([
-  { id: "source-other", name: "pool/other-windows", os_type: "windows", status: "ready", snapshots: [{ name: "gold" }] },
+vi.mock("@/api/modules/images", () => ({ getLatestImageSnapshot: vi.fn().mockResolvedValue("gold"), listMasters: vi.fn().mockResolvedValue([
+  { id: "source-other", name: "pool/other-windows", os_type: "windows", status: "ready", snapshots: [{ name: "gold" }, { name: "wrong-db-order" }] },
   { id: "not-ready", name: "pool/draft", os_type: "windows", status: "draft", snapshots: [] },
   { id: "linux", name: "pool/linux", os_type: "linux", status: "ready", snapshots: [] },
 ]) }));
@@ -158,6 +158,22 @@ describe("Client provisioning page", () => {
     });
   });
 
+  it("requires a valid draft size for interactive installation on an unassigned client", async () => {
+    store.clients = [{ ...client, master: "pending" }];
+    const user = userEvent.setup();
+    renderPage();
+    await user.selectOptions(screen.getByLabelText("Client"), client.id);
+    await user.selectOptions(screen.getByLabelText("Installer media"), "media-1");
+    const prepare = screen.getByRole("button", { name: /Start|Prepare/ });
+    expect(prepare).toBeDisabled();
+    const size = screen.getByLabelText("Size in GiB");
+    await user.type(size, "7");
+    expect(prepare).toBeDisabled();
+    await user.clear(size);
+    await user.type(size, "8");
+    expect(prepare).toBeEnabled();
+  });
+
   it("adapts an explicitly selected source snapshot without using the assignment or size", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -174,7 +190,7 @@ describe("Client provisioning page", () => {
     expect(within(source).queryByText("pool/draft")).not.toBeInTheDocument();
     expect(within(source).queryByText("pool/linux")).not.toBeInTheDocument();
     await user.selectOptions(source, "source-other");
-    expect(screen.getByLabelText("Source snapshot (newest only)")).toHaveValue("gold");
+    expect(screen.getByLabelText("Latest source snapshot")).toHaveValue("gold");
     expect(prepare).toBeDisabled();
     await user.type(screen.getByLabelText("New snapshot name"), "windows-adapted");
     expect(prepare).toBeEnabled();
@@ -191,7 +207,7 @@ describe("Client provisioning page", () => {
     await user.click(prepare);
     await waitFor(() => expect(api.start).toHaveBeenLastCalledWith("client-1", expect.objectContaining({ assign_on_ready: true })));
     await user.selectOptions(source, "");
-    expect(screen.getByLabelText("Source snapshot (newest only)")).toHaveValue("");
+    expect(screen.getByLabelText("Latest source snapshot")).toHaveValue("");
     expect(prepare).toBeDisabled();
   });
 

@@ -68,6 +68,11 @@ impl ImageBackend for FakeStorage {
         if self.fail_rollback {
             bail!("rollback failed");
         }
+        self.log.lock().unwrap().push("rollback-prune".into());
+        Ok(())
+    }
+    fn rollback_latest_snapshot(&self, _: &str, _: &str) -> Result<()> {
+        self.log.lock().unwrap().push("rollback-latest".into());
         Ok(())
     }
     fn resize(&self, _: &str, _: u64) -> Result<()> {
@@ -618,16 +623,35 @@ async fn listing_checks_identically_named_snapshots_against_their_own_parents() 
     assert_eq!(service.get("first-stable").await.unwrap().status, "ready");
 }
 
+async fn rollback_service(
+    snapshots: &[&str],
+) -> (ImageService, Arc<std::sync::Mutex<Vec<String>>>) {
+    let mut service = service(&[], false).await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    service.backend = Arc::new(FakeStorage {
+        present: HashSet::new(),
+        virtual_size: 0,
+        fail: false,
+        fail_rollback: false,
+        boot_probe: BootProbe::default(),
+        snapshots: snapshots.iter().map(|name| (*name).to_owned()).collect(),
+        imports: Arc::default(),
+        allow_destroy: false,
+        log: log.clone(),
+    });
+    (service, log)
+}
+
 #[tokio::test]
 async fn rollback_requires_approval_before_pruning_newer_snapshots() {
-    let service = service(&[], false).await;
+    let (service, _) = rollback_service(&["old", "newer"]).await;
     let now = Utc::now();
     let mut master = image("master", "pool/image", None);
     master.created_at = now;
     let mut old = image("old", "old", Some("master"));
-    old.created_at = now - chrono::Duration::minutes(1);
+    old.created_at = now + chrono::Duration::minutes(1);
     let mut newer = image("newer", "newer", Some("master"));
-    newer.created_at = now + chrono::Duration::minutes(1);
+    newer.created_at = now - chrono::Duration::minutes(1);
     for record in [&master, &old, &newer] {
         service.repository.insert(record).await.unwrap();
     }
@@ -643,8 +667,29 @@ async fn rollback_requires_approval_before_pruning_newer_snapshots() {
 }
 
 #[tokio::test]
+async fn rollback_to_latest_uses_the_non_pruning_command() {
+    let (service, log) = rollback_service(&["old", "newer"]).await;
+    let master = image("master", "pool/image", None);
+    let old = image("old", "old", Some("master"));
+    let newer = image("newer", "newer", Some("master"));
+    for record in [&master, &old, &newer] {
+        service.repository.insert(record).await.unwrap();
+    }
+
+    assert_eq!(
+        service
+            .rollback_snapshot("master", "newer", false, &[])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(*log.lock().unwrap(), ["rollback-latest"]);
+    assert!(service.repository.get("old").await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn rollback_rejects_a_stale_prune_approval() {
-    let service = service(&[], false).await;
+    let (service, _) = rollback_service(&["old", "newer"]).await;
     let now = Utc::now();
     let master = image("master", "pool/image", None);
     let mut old = image("old", "old", Some("master"));
@@ -666,7 +711,7 @@ async fn rollback_rejects_a_stale_prune_approval() {
 
 #[tokio::test]
 async fn rollback_prunes_newer_snapshot_metadata_only_after_storage_succeeds() {
-    let service = service(&[], false).await;
+    let (service, _) = rollback_service(&["old", "newer"]).await;
     let now = Utc::now();
     let master = image("master", "pool/image", None);
     let mut old = image("old", "old", Some("master"));
@@ -698,7 +743,7 @@ async fn rollback_failure_keeps_newer_snapshot_metadata() {
         fail: false,
         fail_rollback: true,
         boot_probe: BootProbe::default(),
-        snapshots: Vec::new(),
+        snapshots: vec!["old".into(), "newer".into()],
         imports: Arc::new(std::sync::Mutex::new(Vec::new())),
         allow_destroy: false,
         log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -727,7 +772,7 @@ async fn rollback_failure_keeps_newer_snapshot_metadata() {
 
 #[tokio::test]
 async fn rollback_refuses_images_with_dependent_clones() {
-    let service = service(&[], false).await;
+    let (service, _) = rollback_service(&["stable"]).await;
     let master = image("master", "pool/image", None);
     let mut snapshot = image("snapshot", "stable", Some("master"));
     snapshot.created_at = Utc::now() - chrono::Duration::minutes(1);
@@ -747,7 +792,7 @@ async fn rollback_refuses_images_with_dependent_clones() {
 }
 #[tokio::test]
 async fn rollback_refuses_clients_assigned_to_a_newer_snapshot() {
-    let service = service(&[], false).await;
+    let (service, _) = rollback_service(&["old", "newer"]).await;
     let now = Utc::now();
     let master = image("master", "pool/image", None);
     let mut old = image("old", "old", Some("master"));
@@ -782,7 +827,7 @@ async fn rollback_refuses_untracked_zfs_snapshots() {
         fail: false,
         fail_rollback: false,
         boot_probe: BootProbe::default(),
-        snapshots: vec!["manual-backup".into()],
+        snapshots: vec!["old".into(), "manual-backup".into()],
         imports: Arc::new(std::sync::Mutex::new(Vec::new())),
         allow_destroy: false,
         log: Arc::new(std::sync::Mutex::new(Vec::new())),

@@ -164,7 +164,10 @@ pub fn jwt_secret() -> &'static [u8] {
 }
 
 /// Fetch user from database by username
-async fn get_user_by_username(pool: &SqlitePool, username: &str) -> Result<User, AuthError> {
+async fn get_user_by_username(
+    pool: &SqlitePool,
+    username: &str,
+) -> Result<Option<User>, AuthError> {
     sqlx::query_as::<_, User>(
         r#"
         SELECT id, username, password_hash, role, session_version
@@ -173,7 +176,7 @@ async fn get_user_by_username(pool: &SqlitePool, username: &str) -> Result<User,
         "#,
     )
     .bind(username)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|_| AuthError {
         message: "Invalid username or password".to_string(),
@@ -205,21 +208,17 @@ pub async fn authenticate_user(
     username: &str,
     password: &str,
 ) -> Result<LoginResponse, AuthError> {
-    // Fetch user from database
+    // Use the normal bcrypt cost for accounts that do not exist.
+    const DUMMY_HASH: &str = "$2b$12$NjmBTbN8xaEfP/msM8J3De8V3eLXvqyV80euf9k1CuQMRDNLy2UD.";
     let user = get_user_by_username(pool, username).await?;
-
-    // Verify password against the hash from database
-    let valid = verify_password(password, &user.password_hash)
+    let hash = user.as_ref().map_or(DUMMY_HASH, |user| &user.password_hash);
+    let invalid_credentials = || AuthError {
+        message: "Invalid username or password".to_string(),
+    };
+    let valid = verify_password(password, hash)
         .await
-        .map_err(|_| AuthError {
-            message: "Invalid username or password".to_string(),
-        })?;
-
-    if !valid {
-        return Err(AuthError {
-            message: "Invalid username or password".to_string(),
-        });
-    }
+        .map_err(|_| invalid_credentials())?;
+    let user = user.filter(|_| valid).ok_or_else(invalid_credentials)?;
 
     // Update last login timestamp
     if let Err(error) = update_last_login(pool, &user.id).await {

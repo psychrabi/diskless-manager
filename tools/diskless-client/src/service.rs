@@ -83,18 +83,92 @@ pub fn run() -> Result<()> {
 /// The network disk this computer started from.
 fn target_iqn() -> Result<String> {
     let _ = Command::new("modprobe").arg("iscsi_ibft").output();
-    let firmware = fs::read_to_string("/sys/firmware/ibft/target0/target-name").ok();
-    let session = || {
-        let sessions = fs::read_dir("/sys/class/iscsi_session").ok()?;
-        sessions
-            .flatten()
-            .find_map(|session| fs::read_to_string(session.path().join("targetname")).ok())
-    };
-    firmware
-        .or_else(session)
-        .map(|name| name.trim_matches(['\0', '\n', ' ']).to_owned())
-        .filter(|name| !name.is_empty())
-        .context("this computer did not start from a Diskless Manager network disk")
+    if let Ok(firmware) = fs::read_to_string("/sys/firmware/ibft/target0/target-name") {
+        let name = firmware.trim_matches(['\0', '\n', ' ']);
+        if !name.is_empty() {
+            return Ok(name.to_owned());
+        }
+    }
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    root_target(&mounts, Path::new("/sys"))
+}
+
+fn root_target(mounts: &str, sysfs: &Path) -> Result<String> {
+    let (device, source) = mounts
+        .lines()
+        .filter_map(|line| {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let mut fields = mount.split_whitespace().skip(2);
+            let device = fields.next()?;
+            let source = filesystem.split_whitespace().nth(1)?;
+            fields
+                .nth(1)
+                .filter(|mount| *mount == "/")
+                .map(|_| (device, source))
+        })
+        .next_back()
+        .context("could not identify the root filesystem device")?;
+    let root = fs::canonicalize(sysfs.join("dev/block").join(device))
+        .or_else(|error| {
+            // Filesystems such as Btrfs can report a virtual device number.
+            let source = Path::new(source);
+            if !source.starts_with("/dev") {
+                return Err(error);
+            }
+            let source = fs::canonicalize(source)?;
+            let disk = source.file_name().ok_or(error)?;
+            fs::canonicalize(sysfs.join("class/block").join(disk))
+        })
+        .context("the root filesystem is not backed by a visible block device")?;
+    let mut devices = vec![root];
+    let mut targets = std::collections::BTreeSet::new();
+    while let Some(device) = devices.pop() {
+        for ancestor in device.ancestors() {
+            if ancestor
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("session").is_some_and(|id| {
+                        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                })
+            {
+                if let Some(session) = ancestor.file_name() {
+                    let name = fs::read_to_string(
+                        sysfs
+                            .join("class/iscsi_session")
+                            .join(session)
+                            .join("targetname"),
+                    )?;
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        targets.insert(name.to_owned());
+                    }
+                }
+                break;
+            }
+        }
+        let disk = if device.join("partition").is_file() {
+            device
+                .parent()
+                .context("root partition has no parent disk")?
+        } else {
+            &device
+        };
+        let slaves = disk.join("slaves");
+        if slaves.is_dir() {
+            for slave in fs::read_dir(slaves)? {
+                devices.push(fs::canonicalize(slave?.path())?);
+            }
+        }
+    }
+    ensure!(
+        targets.len() == 1,
+        "could not identify a unique iSCSI target backing the root filesystem"
+    );
+    targets
+        .pop_first()
+        .context("the root filesystem has no iSCSI target")
 }
 
 /// A change the server asked for, remembered so a failure is reported and
@@ -319,6 +393,36 @@ fn allow_through_firewall(registration: &ScreenRegistration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_the_root_iscsi_session_instead_of_the_first_session() {
+        let mut nonce = [0; 8];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let sysfs = std::env::temp_dir().join(format!(
+            "diskless-client-test-{:x}",
+            u64::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&sysfs).unwrap();
+        let result = (|| -> Result<String> {
+            let partition = sysfs.join("devices/host1/session9/target1:0:0/1:0:0:0/block/sdb/sdb1");
+            fs::create_dir_all(&partition)?;
+            fs::write(partition.join("partition"), "1")?;
+            let block = sysfs.join("dev/block");
+            fs::create_dir_all(&block)?;
+            std::os::unix::fs::symlink(partition, block.join("8:17"))?;
+            for (session, name) in [
+                ("session1", "iqn.example:data"),
+                ("session9", "iqn.example:boot"),
+            ] {
+                let path = sysfs.join("class/iscsi_session").join(session);
+                fs::create_dir_all(&path)?;
+                fs::write(path.join("targetname"), name)?;
+            }
+            root_target("20 1 8:17 / / rw - ext4 /dev/sdb1 rw", &sysfs)
+        })();
+        fs::remove_dir_all(&sysfs).unwrap();
+        assert_eq!(result.unwrap(), "iqn.example:boot");
+    }
 
     #[test]
     fn instructions_may_leave_everything_out() {

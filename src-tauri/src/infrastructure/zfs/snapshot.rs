@@ -53,6 +53,8 @@ impl ZfsSnapshotOperations {
             "snapshot",
             "-o",
             "name,used",
+            "-s",
+            "createtxg",
             "-r",
             root,
         ])?;

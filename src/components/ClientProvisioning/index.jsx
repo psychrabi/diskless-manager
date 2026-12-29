@@ -12,7 +12,7 @@ import {
   getHardwareIdentity, captureHardwareIdentity, applyHardwareIdentity,
   removeHardwareIdentity, requestHardwareInventory,
 } from "@/api/modules/clientProvisioning";
-import { listMasters } from "@/api/modules/images";
+import { getLatestImageSnapshot, listMasters } from "@/api/modules/images";
 import { listInstallerMedia } from "@/api/modules/installerMedia";
 import { ArrowRight, CheckCircle2, Circle, Disc3, HardDrive, MonitorCheck } from "lucide-react";
 import WinPeConsole from "./WinPeConsole";
@@ -67,6 +67,16 @@ export default function ClientProvisioning() {
   const capturing = recipe === "windows_capture";
   const rawCapturing = recipe === "windows_raw_capture";
   const sourceImage = images.find((image) => image.id === sourceImageId);
+  useEffect(() => {
+    if (!adapting || !sourceImageId) return;
+    let cancelled = false;
+    getLatestImageSnapshot(sourceImageId).then((snapshot) => {
+      if (!cancelled) setSourceSnapshot(snapshot);
+    }).catch((error) => {
+      if (!cancelled) toastError("Source snapshot", error.message);
+    });
+    return () => { cancelled = true; };
+  }, [adapting, sourceImageId, toastError]);
   const linux = ["ubuntu", "rhel", "fedora", "debian"].includes(recipe);
   const updateProfile = (field, value) => setProfile((current) => ({ ...current, [field]: value }));
   const profilePayload = () => {
@@ -159,7 +169,16 @@ export default function ClientProvisioning() {
     catch (err) { toastError("Installer preview", err.message || "Could not render the installer files."); }
     finally { setBusy(false); }
   };
-  const canStart = !busy && !loading && (rawCapturing ? sizeGb && rawSource.trim() && media.some((item) => item.id === mediaId && item.media_type === "linux_iso") : capturing ? sizeGb : mediaId) && (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : recipe === "interactive" || client?.master && client.master !== "pending" ? true : sizeGb) && (!linux || (username && passwordHash));
+  const validSize = Number.isSafeInteger(Number(sizeGb)) && Number(sizeGb) >= 8;
+  const assignedImage = client?.master && client.master !== "pending";
+  const validDraftSize = sizeGb ? validSize : assignedImage && !capturing && !rawCapturing;
+  const validMedia = rawCapturing
+    ? rawSource.trim() && media.some((item) => item.id === mediaId && item.media_type === "linux_iso")
+    : capturing || mediaId;
+  const canStart = !busy && !loading && validMedia
+    && (recipe === "interactive" || imageName)
+    && (adapting ? sourceImage && sourceSnapshot : validDraftSize)
+    && (!linux || (username && passwordHash));
 
   return (
     <div className="flex flex-col gap-5">
@@ -272,7 +291,7 @@ export default function ClientProvisioning() {
                 </div>}
                 <div className="grid gap-1.5">
                   <label htmlFor="factory-method" className="text-xs font-medium text-muted-foreground">Installation method</label>
-                  <NativeSelect id="factory-method" value={recipe} onChange={(event) => setRecipe(event.target.value)} disabled={busy}>
+                  <NativeSelect id="factory-method" value={recipe} onChange={(event) => { setRecipe(event.target.value); setSourceSnapshot(""); }} disabled={busy}>
                     {recipes.map(([value, label]) => <NativeSelectOption key={value} value={value}>{label}</NativeSelectOption>)}
                   </NativeSelect>
                 </div>
@@ -295,17 +314,14 @@ export default function ClientProvisioning() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="grid gap-1.5">
                     <label htmlFor="factory-source-image" className="text-xs font-medium text-muted-foreground">Source Windows image</label>
-                    <NativeSelect id="factory-source-image" value={sourceImageId} onChange={(event) => { setSourceImageId(event.target.value); setSourceSnapshot(images.find((image) => image.id === event.target.value)?.snapshots?.at(-1)?.name ?? ""); }} disabled={busy}>
+                    <NativeSelect id="factory-source-image" value={sourceImageId} onChange={(event) => { setSourceImageId(event.target.value); setSourceSnapshot(""); }} disabled={busy}>
                       <NativeSelectOption value="">Select ready Windows image</NativeSelectOption>
                       {images.map((image) => <NativeSelectOption key={image.id} value={image.id}>{image.name}</NativeSelectOption>)}
                     </NativeSelect>
                   </div>
                   <div className="grid gap-1.5">
-                    <label htmlFor="factory-source-snapshot" className="text-xs font-medium text-muted-foreground">Source snapshot (newest only)</label>
-                    <NativeSelect id="factory-source-snapshot" value={sourceSnapshot} onChange={(event) => setSourceSnapshot(event.target.value)} disabled={busy || !sourceImage}>
-                      <NativeSelectOption value="">Select source snapshot</NativeSelectOption>
-                      {sourceImage?.snapshots?.map((snapshot) => <NativeSelectOption key={snapshot.name} value={snapshot.name}>{snapshot.name}</NativeSelectOption>)}
-                    </NativeSelect>
+                    <label htmlFor="factory-source-snapshot" className="text-xs font-medium text-muted-foreground">Latest source snapshot</label>
+                    <Input id="factory-source-snapshot" value={sourceSnapshot} placeholder="No registered latest snapshot" readOnly />
                   </div>
                 </div>
               )}

@@ -340,6 +340,64 @@ async fn validate_deletion_owner(
     Ok(())
 }
 
+/// Stage and verify a replacement while retaining the old clone under a recovery journal.
+/// The caller must hold the client mutation lock until this operation returns.
+pub(crate) async fn reset_storage(
+    state: &AppState,
+    mut spec: ClientStorageSpec,
+    chap_enabled: bool,
+) -> Result<()> {
+    anyhow::ensure!(spec.owns_dataset(), "cannot reset shared storage");
+    let client_id = spec.client_id.clone();
+    spec.chap = crate::core::reconciliation::ensure_chap_credentials(
+        &state.db_pool,
+        &client_id,
+        &spec.client_name,
+        chap_enabled,
+    )
+    .await?;
+
+    let storage = state.application.storage.clone();
+    let mut work = OfflineReplacement::new(spec);
+    let mut journal = work.clone();
+    journal.spec.chap = None;
+    let check = OfflineDeletion::new(journal.spec.clone(), Vec::new());
+    let storage_for_check = storage.clone();
+    tokio::task::spawn_blocking(move || storage_for_check.ensure_offline_deletion(&check))
+        .await??;
+    let written = sqlx::query(
+        "INSERT INTO client_offline_resets (client_id, fingerprint, operation) VALUES (?, '', ?)
+         ON CONFLICT(client_id) DO UPDATE SET operation = excluded.operation
+         WHERE client_offline_resets.operation IS NULL",
+    )
+    .bind(&client_id)
+    .bind(serde_json::to_string(&journal)?)
+    .execute(&state.db_pool)
+    .await?;
+    anyhow::ensure!(
+        written.rows_affected() == 1,
+        "client already has a pending storage operation"
+    );
+    let storage_for_replace = storage.clone();
+    let replacement = work.clone();
+    tokio::task::spawn_blocking(move || storage_for_replace.replace_offline(&replacement))
+        .await??;
+
+    journal.committed = true;
+    work.committed = true;
+    sqlx::query("UPDATE client_offline_resets SET operation = ? WHERE client_id = ?")
+        .bind(serde_json::to_string(&journal)?)
+        .bind(&client_id)
+        .execute(&state.db_pool)
+        .await?;
+    tokio::task::spawn_blocking(move || storage.finish_offline_replacement(&work)).await??;
+    sqlx::query("UPDATE client_offline_resets SET operation = NULL WHERE client_id = ?")
+        .bind(&client_id)
+        .execute(&state.db_pool)
+        .await?;
+    Ok(())
+}
+
 async fn persist_deletion(
     state: &AppState,
     client_id: &str,
@@ -757,7 +815,17 @@ async fn recover_pending_operation(
         .or(client.block_store.as_deref())
         .ok_or_else(|| PendingRecoveryError::Other(anyhow::anyhow!("client has no disk")))?;
     let device = std::path::PathBuf::from(device);
-    let operation = operation.clone();
+    let mut operation = operation.clone();
+    if client.chap_enabled {
+        operation.spec.chap = crate::core::reconciliation::ensure_chap_credentials(
+            pool,
+            client.id.as_str(),
+            &client.name,
+            true,
+        )
+        .await
+        .map_err(PendingRecoveryError::Other)?;
+    }
     let result = tokio::task::spawn_blocking(move || {
         if operations
             .target_connected(&operation.spec.target_iqn)

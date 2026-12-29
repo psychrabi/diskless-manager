@@ -58,6 +58,8 @@ const hasClientStatusChanges = (currentClients, newClients) => {
 export const useAppStore = create()(
   persist(
     (set, get) => {
+      let clientRequest = 0;
+      let pendingClientRefreshes = 0;
       const runRequest = async (request, onSuccess, errorPrefix) => {
         try {
           const result = await request();
@@ -134,16 +136,22 @@ export const useAppStore = create()(
         _pollIntervalId: null, // Added
 
         fetchClients: async () => {
+          const request = ++clientRequest;
+          pendingClientRefreshes += 1;
           try {
             const clientsData = await listClients();
-            set({ clients: clientsData || [], clientsError: null });
+            if (request === clientRequest) {
+              set({ clients: clientsData || [], clientsError: null });
+            }
             return clientsData;
           } catch (err) {
             console.error("Failed to fetch clients:", err);
-            set({
-              clientsError: err?.message || "Unable to load clients.",
-            });
+            if (request === clientRequest) {
+              set({ clientsError: err?.message || "Unable to load clients." });
+            }
             return null;
+          } finally {
+            pendingClientRefreshes -= 1;
           }
         },
 
@@ -388,9 +396,14 @@ export const useAppStore = create()(
           const { _pollIntervalId } = get();
           if (_pollIntervalId) return; // already running
 
+          let polling = false;
           const id = setInterval(async () => {
+            if (polling || pendingClientRefreshes) return;
+            polling = true;
             try {
+              const request = clientRequest;
               const newClients = await listClients();
+              if (request !== clientRequest || get()._pollIntervalId !== id) return;
               const { clients: currentClients } = get();
 
               if (hasClientStatusChanges(currentClients, newClients)) {
@@ -399,6 +412,8 @@ export const useAppStore = create()(
             } catch (err) {
               // Log polling errors but don't set global error state to avoid UI flickering
               console.warn("Client status polling failed:", err);
+            } finally {
+              polling = false;
             }
           }, 30000);
 

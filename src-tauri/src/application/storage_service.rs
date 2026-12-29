@@ -1760,64 +1760,6 @@ impl StorageService {
     }
 
     // ====================================================================
-    // RESET
-    // ====================================================================
-
-    /// Reset a client's storage from its desired source.
-    pub fn reset_client_storage(
-        &self,
-        current: &ClientStorage,
-        spec: &ClientStorageSpec,
-    ) -> Result<ClientStorage> {
-        if current.client_id != spec.client_id {
-            bail!(
-                "storage client mismatch: current='{}', requested='{}'",
-                current.client_id,
-                spec.client_id
-            );
-        }
-
-        if !spec.owns_dataset() {
-            bail!("cannot reset client storage from an existing shared volume");
-        }
-
-        tracing::info!(
-            client_id = %spec.client_id,
-            old_dataset = %current.dataset(),
-            new_dataset = %spec.dataset,
-            "resetting client storage"
-        );
-
-        let owned_backstores = vec![
-            current.backstore().to_string(),
-            format!("installer_{}", sanitize_client_id(&current.client_id)),
-        ];
-
-        self.iscsi
-            .remove_target_with_backstores(current.target_iqn(), &owned_backstores)
-            .with_context(|| {
-                format!(
-                    "failed to remove existing iSCSI target '{}'",
-                    current.target_iqn()
-                )
-            })?;
-
-        if current.owns_dataset() && self.image_backend.exists(current.dataset())? {
-            self.image_backend
-                .destroy(current.dataset())
-                .with_context(|| {
-                    format!(
-                        "failed to destroy existing client storage '{}'",
-                        current.dataset()
-                    )
-                })?;
-        }
-
-        self.create_client_storage(spec)
-            .context("client storage reset failed")
-    }
-
-    // ====================================================================
     // TARGET REMOVAL
     // ====================================================================
 

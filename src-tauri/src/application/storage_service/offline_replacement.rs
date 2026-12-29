@@ -71,11 +71,14 @@ impl StorageService {
         if snapshot.split('@').next() == Some(spec.dataset.as_str()) {
             bail!("refusing to replace a master volume");
         }
-        if !self.image_backend.verify(&spec.dataset)? {
-            bail!("existing client volume is unavailable");
-        }
-        if self.image_backend.clone_origin(&spec.dataset)?.as_deref() != Some(snapshot.as_str()) {
+        let existing = self.image_backend.exists(&spec.dataset)?;
+        if existing
+            && self.image_backend.clone_origin(&spec.dataset)?.as_deref() != Some(snapshot.as_str())
+        {
             bail!("client clone origin does not match the configured snapshot");
+        }
+        if existing && !self.image_backend.verify(&spec.dataset)? {
+            bail!("existing client volume is unavailable");
         }
         if self.image_backend.exists(&operation.staged)?
             || self.image_backend.exists(&operation.backup)?
@@ -87,15 +90,33 @@ impl StorageService {
         if !self.image_backend.verify(&operation.staged)? {
             bail!("staged clone verification failed");
         }
+        if existing {
+            self.image_backend.validate_unmounted(&spec.dataset)?;
+        }
         self.iscsi.remove_target_with_backstores(
             &spec.target_iqn,
             std::slice::from_ref(&spec.backstore),
         )?;
-        self.image_backend
-            .rename(&spec.dataset, &operation.backup)?;
+        if existing {
+            self.image_backend
+                .rename(&spec.dataset, &operation.backup)?;
+        }
         self.image_backend
             .rename(&operation.staged, &spec.dataset)?;
         self.expose_existing(spec)
+    }
+
+    /// Remove the retained volume after its verified replacement is committed.
+    pub fn finish_offline_replacement(&self, operation: &OfflineReplacement) -> Result<()> {
+        anyhow::ensure!(
+            operation.committed,
+            "cannot remove an uncommitted replacement backup"
+        );
+        if self.image_backend.exists(&operation.backup)? {
+            self.image_backend.validate_unmounted(&operation.backup)?;
+            self.image_backend.destroy(&operation.backup)?;
+        }
+        Ok(())
     }
 
     /// Create a job-owned replacement clone without attaching it anywhere.
@@ -225,9 +246,7 @@ impl StorageService {
                 bail!("cannot clean backup while replacement is unavailable");
             }
             self.expose_existing(spec)?;
-            if self.image_backend.exists(&operation.backup)? {
-                self.image_backend.destroy(&operation.backup)?;
-            }
+            self.finish_offline_replacement(operation)?;
         } else if self.image_backend.exists(&operation.backup)? {
             self.iscsi.remove_target_with_backstores(
                 &spec.target_iqn,

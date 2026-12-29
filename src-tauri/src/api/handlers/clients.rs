@@ -740,8 +740,19 @@ pub async fn update_client(
             "super" => {
                 return toggle_super_mode(&state, &claims, &existing_client, &request).await;
             }
-            "reset" => return reset_client_writeback(&state, &existing_client).await,
-            "reset_clean" => return reset_client_clean(&state, &existing_client).await,
+            "reset" | "reset_clean" => {
+                let writeback = action == "reset";
+                return tokio::spawn(async move {
+                    let _guard = _client_guard;
+                    if writeback {
+                        reset_client_writeback(&state, &existing_client).await
+                    } else {
+                        reset_client_clean(&state, &existing_client).await
+                    }
+                })
+                .await
+                .map_err(|error| client_internal_error(&id, "Client reset task failed", error))?;
+            }
             _ => {
                 tracing::warn!("Unknown client action: {}", action);
             }

@@ -55,6 +55,21 @@ it("refreshes client status on its single polling interval", async () => {
   expect(useAppStore.getState().clients[0].status).toBe("Online");
 });
 
+it("discards a poll that started before a post-delete refresh", async () => {
+  const deleted = { id: "client-1", status: "Offline" };
+  useAppStore.setState({ clients: [deleted] });
+  const poll = Promise.withResolvers();
+  api.listClients.mockReturnValueOnce(poll.promise).mockResolvedValueOnce([]);
+
+  useAppStore.getState().startClientStatusPolling();
+  await vi.advanceTimersByTimeAsync(30_000);
+  await useAppStore.getState().fetchClients();
+  poll.resolve([deleted]);
+  await poll.promise;
+
+  expect(useAppStore.getState().clients).toEqual([]);
+});
+
 it("keeps cached images on fetch failure and clears the error after a successful retry", async () => {
   const cachedMaster = { id: "master-1", name: "cached" };
   useAppStore.setState({ masters: [cachedMaster], mastersError: null });

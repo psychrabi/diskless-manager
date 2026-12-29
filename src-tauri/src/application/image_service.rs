@@ -171,6 +171,40 @@ impl ImageService {
     }
 
     /// Read live ZFS clone origins for the image catalog.
+    /// Resolve registered snapshots in ZFS creation order for destructive confirmations.
+    pub async fn storage_ordered_snapshots(
+        &self,
+        image_id: &str,
+        latest_only: bool,
+    ) -> Result<Vec<Image>> {
+        let image = self.get(image_id).await?;
+        let mut registered: HashMap<_, _> = self
+            .snapshots(&image.id)
+            .await?
+            .into_iter()
+            .map(|snapshot| (snapshot.name.clone(), snapshot))
+            .collect();
+        let backend = self.backend.clone();
+        let names = tokio::task::spawn_blocking(move || backend.info(&image.name))
+            .await??
+            .snapshots;
+        if latest_only {
+            return Ok(names
+                .last()
+                .and_then(|name| registered.remove(name))
+                .into_iter()
+                .collect());
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                registered.remove(&name).with_context(|| {
+                    format!("Untracked ZFS snapshot '{name}'; import it before rolling back")
+                })
+            })
+            .collect()
+    }
+
     pub async fn clone_origins(&self) -> Result<HashMap<String, String>> {
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || backend.clone_origins())
@@ -944,9 +978,35 @@ impl ImageService {
                 )
             })?;
 
+        // `zfs rollback -r` also destroys snapshots that have no metadata row.
+        // Refuse instead of silently deleting operator- or replication-created
+        // snapshots; `import-scan` can register them first.
+        let tracked_names: HashSet<&str> = snapshots
+            .iter()
+            .map(|snapshot| snapshot.name.as_str())
+            .collect();
+        let storage = self.backend.info(&master.name)?;
+        let untracked: Vec<&str> = storage
+            .snapshots
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !tracked_names.contains(name))
+            .collect();
+        if !untracked.is_empty() {
+            bail!(
+                "cannot rollback while untracked ZFS snapshots exist: {}; import or remove them first",
+                untracked.join(", ")
+            );
+        }
+
+        let target_index = storage
+            .snapshots
+            .iter()
+            .position(|name| name == &target.name)
+            .context("rollback target is missing from ZFS")?;
         let newer_snapshots: Vec<&Image> = snapshots
             .iter()
-            .filter(|snapshot| snapshot.created_at > target.created_at)
+            .filter(|snapshot| storage.snapshots[target_index + 1..].contains(&snapshot.name))
             .collect();
         let newer_ids: Vec<String> = newer_snapshots
             .iter()
@@ -999,29 +1059,13 @@ impl ImageService {
             }
         }
 
-        // `zfs rollback -r` also destroys snapshots that have no metadata row.
-        // Refuse instead of silently deleting operator- or replication-created
-        // snapshots; `import-scan` can register them first.
-        let tracked_names: HashSet<&str> = snapshots
-            .iter()
-            .map(|snapshot| snapshot.name.as_str())
-            .collect();
-        let storage = self.backend.info(&master.name)?;
-        let untracked: Vec<&str> = storage
-            .snapshots
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !tracked_names.contains(name))
-            .collect();
-        if !untracked.is_empty() {
-            bail!(
-                "cannot rollback while untracked ZFS snapshots exist: {}; import or remove them first",
-                untracked.join(", ")
-            );
-        }
-
         let transaction = self.repository.begin_delete_snapshots(&newer_ids).await?;
-        self.backend.rollback_snapshot(&master.name, &target.name)?;
+        if newer_ids.is_empty() {
+            self.backend
+                .rollback_latest_snapshot(&master.name, &target.name)?;
+        } else {
+            self.backend.rollback_snapshot(&master.name, &target.name)?;
+        }
         transaction.commit().await?;
 
         Ok(newer_ids.len())

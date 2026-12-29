@@ -88,6 +88,15 @@ export async function deleteImage(id) {
   return apiRequest(`/api/images/${id}`, { method: "DELETE" });
 }
 
+export async function getStorageOrderedSnapshots(image) {
+  return apiRequest(`/api/images/${encodeURIComponent(image)}/snapshots?storage_order=true`);
+}
+
+export async function getLatestImageSnapshot(id) {
+  const snapshots = await apiRequest(`/api/images/${encodeURIComponent(id)}/snapshots?latest_only=true`);
+  return snapshots[0]?.name ?? "";
+}
+
 export async function createSnapshot(sourceId, snapshotName) {
   return apiRequest(`/api/images/${encodeURIComponent(sourceId)}/snapshots`, {
     method: "POST",

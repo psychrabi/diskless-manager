@@ -907,11 +907,6 @@ try {
         if ($UsedBytes -le 0 -or $ExpectedBytes -lt (2 * $UsedBytes + 2GB)) {
             throw 'The capture draft must hold twice the used space on the source Windows volume plus 2 GiB'
         }
-        $UsedLetters = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name })
-        $FreeLetters = @(('E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','Y','Z') | Where-Object { $_ -notin $UsedLetters })
-        if ($FreeLetters.Count -lt 2) { throw 'Capture needs two free WinPE drive letters for the private draft' }
-        $EspDrive = $FreeLetters[0]
-        $WindowsDrive = $FreeLetters[1]
     } else {
         # Confirm the image is served before the first destructive instruction. The
         # image itself cannot be staged on X: because WinPE's RAM disk is sized from
@@ -922,9 +917,15 @@ try {
         if ($Available.StatusCode -ne 200) { throw "install.wim is unavailable, refusing to repartition the target ($($Available.StatusCode))" }
         $ImageBytes = [Int64]([string]@($Available.Headers['Content-Length'])[0])
         if ($ImageBytes -le 0) { throw 'install.wim has no size, refusing to repartition the target' }
-        $EspDrive = 'E'
-        $WindowsDrive = 'W'
     }
+    $UsedLetters = @(
+        Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name }
+        Get-Volume | ForEach-Object { [string]$_.DriveLetter }
+    )
+    $FreeLetters = @(('E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','Y','Z') | Where-Object { $_ -notin $UsedLetters })
+    if ($FreeLetters.Count -lt 2) { throw 'Installation needs two free WinPE drive letters for the private draft' }
+    $EspDrive = $FreeLetters[0]
+    $WindowsDrive = $FreeLetters[1]
     $Again = @(Get-TargetDisks $Sessions[0] | Where-Object { $_.Number -eq $Disk.Number -and $_.BusType -eq 'iSCSI' -and $_.Size -eq $ExpectedBytes })
     if ($Again.Count -ne 1 -or $Again[0].IsBoot -or $Again[0].IsSystem) { throw 'Target identity changed before partition' }
     $Disk | Set-Disk -IsOffline $false
@@ -947,11 +948,22 @@ try {
     Set-Content -LiteralPath 'X:\diskpart.txt' -Value $DpScript -Encoding Ascii
     Run 'diskpart.exe' @('/s', 'X:\diskpart.txt')
     $WindowsRoot = "${WindowsDrive}:\"
+    function Test-DriveOnDisk($Letter, $DiskNumber) {
+        $Partitions = @(Get-Partition -DriveLetter $Letter -ErrorAction SilentlyContinue)
+        if ($Partitions.Count -eq 1) { return $Partitions[0].DiskNumber -eq $DiskNumber }
+        # StorageWMI can temporarily miss iSCSI partitions in WinPE.
+        $Volume = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID = '${Letter}:'" -ErrorAction SilentlyContinue
+        if (-not $Volume) { return $false }
+        $Partitions = @(Get-CimAssociatedInstance -InputObject $Volume -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue)
+        return $Partitions.Count -eq 1 -and $Partitions[0].DiskIndex -eq $DiskNumber
+    }
+    if (-not (Test-DriveOnDisk $WindowsDrive $Disk.Number) -or
+        -not (Test-DriveOnDisk $EspDrive $Disk.Number)) {
+        throw 'Private draft drive letters do not belong to the target disk'
+    }
     if ($CaptureWindows) {
-        if ((Get-Partition -DriveLetter $WindowsDrive).DiskNumber -ne $Disk.Number -or
-            (Get-Partition -DriveLetter $EspDrive).DiskNumber -ne $Disk.Number -or
-            (Get-Partition -DriveLetter $CaptureSource.Letter).DiskNumber -ne $CaptureSource.DiskNumber) {
-            throw 'Capture source or private draft drive letters changed'
+        if (-not (Test-DriveOnDisk $CaptureSource.Letter $CaptureSource.DiskNumber)) {
+            throw 'Capture source drive letter changed'
         }
         $Scratch = Join-Path $WindowsRoot ("diskless-capture-" + [Guid]::NewGuid().ToString('N'))
         $ImagePath = Join-Path $Scratch 'capture.wim'

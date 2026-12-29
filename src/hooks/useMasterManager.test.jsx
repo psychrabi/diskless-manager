@@ -4,11 +4,11 @@ import { useMasterManager } from "./useMasterManager";
 
 const mocks = vi.hoisted(() => ({
   confirm: vi.fn(), success: vi.fn(), error: vi.fn(), fetchMasters: vi.fn(),
-  deleteSnapshot: vi.fn(), rollbackImageSnapshot: vi.fn(), applySnapshot: vi.fn(),
+  getStorageOrderedSnapshots: vi.fn(), deleteSnapshot: vi.fn(), rollbackImageSnapshot: vi.fn(), applySnapshot: vi.fn(),
   setDefaultImage: vi.fn(), deleteImage: vi.fn(),
 }));
 vi.mock("@/api/modules/images", () => ({
-  deleteSnapshot: mocks.deleteSnapshot, rollbackImageSnapshot: mocks.rollbackImageSnapshot,
+  getStorageOrderedSnapshots: mocks.getStorageOrderedSnapshots, deleteSnapshot: mocks.deleteSnapshot, rollbackImageSnapshot: mocks.rollbackImageSnapshot,
   applySnapshot: mocks.applySnapshot,
   setDefaultImage: mocks.setDefaultImage, deleteImage: mocks.deleteImage,
 }));
@@ -19,6 +19,7 @@ vi.mock("@/store/useToastStore", () => ({ useToastStore: () => ({ success: mocks
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.confirm.mockResolvedValue(true);
+  mocks.getStorageOrderedSnapshots.mockResolvedValue([{ name: "stable" }]);
   mocks.deleteSnapshot.mockResolvedValue({});
   mocks.applySnapshot.mockResolvedValue({ name: "pool/windows-restored" });
   mocks.fetchMasters.mockResolvedValue(undefined);
@@ -69,10 +70,10 @@ it("shows an error when snapshot deletion fails", async () => {
 it("lists the exact newer snapshots before approving pruning", async () => {
   mocks.rollbackImageSnapshot.mockResolvedValue({ message: "restored" });
   const { result } = renderHook(() => useMasterManager());
-  const newer = [{ name: "snap-b" }, { name: "snap-c" }];
+  mocks.getStorageOrderedSnapshots.mockResolvedValue([{ name: "stable" }, { name: "snap-b" }, { name: "snap-c" }]);
 
   await act(() =>
-    result.current.handleRollbackSnapshot("stable", "pool/windows", newer)
+    result.current.handleRollbackSnapshot("stable", "pool/windows")
   );
 
   expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
@@ -87,7 +88,7 @@ it("does not request pruning when the selected snapshot is already latest", asyn
   mocks.rollbackImageSnapshot.mockResolvedValue({ message: "restored" });
   const { result } = renderHook(() => useMasterManager());
 
-  await act(() => result.current.handleRollbackSnapshot("stable", "pool/windows", []));
+  await act(() => result.current.handleRollbackSnapshot("stable", "pool/windows"));
 
   expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
     description: expect.stringContaining("No newer snapshots will be deleted"),
