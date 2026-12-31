@@ -472,12 +472,23 @@ pub async fn get_service_pid(service: &str) -> anyhow::Result<Option<u32>> {
     Ok(None)
 }
 
+/// Tests may run where `sudo -n` works, on a server with live clients.
+fn refuse_sudo_in_tests() -> Result<(), AppError> {
+    if cfg!(test) {
+        return Err(AppError::Command(
+            "tests must not run commands as root".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Run a command through `sudo -n`.
 pub async fn run_sudo_command<II>(args: II) -> Result<(), AppError>
 where
     II: IntoIterator,
     II::Item: AsRef<std::ffi::OsStr> + std::fmt::Debug,
 {
+    refuse_sudo_in_tests()?;
     let args_vec: Vec<_> = args.into_iter().collect();
 
     let status = Command::new("sudo")
@@ -499,6 +510,7 @@ where
 
 /// Write content to a path using `sudo tee`.
 pub async fn write_with_sudo_tee(path: &str, content: &str) -> Result<(), AppError> {
+    refuse_sudo_in_tests()?;
     let mut child = Command::new("sudo")
         .arg("-n")
         .arg("tee")

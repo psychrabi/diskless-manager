@@ -147,13 +147,24 @@ fn lock_dhcp_config() -> Result<std::fs::File, String> {
     Ok(lock_file)
 }
 
+/// Tests may run where `sudo -n` works, on a server with live clients. They
+/// must never read or replace that machine's DHCP configuration.
+fn refuse_in_tests() -> Result<(), String> {
+    if cfg!(test) {
+        return Err("tests must not use this machine's DHCP configuration".into());
+    }
+    Ok(())
+}
+
 fn read_optional_config(path: &str) -> Result<String, String> {
+    refuse_in_tests()?;
     crate::infrastructure::command::read_file_with_sudo(Path::new(path))
         .map(|content| content.unwrap_or_default())
         .map_err(|e| format!("Cannot read {path}: {e}"))
 }
 
 async fn install_reservations(clients: &str) -> Result<(), String> {
+    refuse_in_tests()?;
     let primary = crate::infrastructure::command::read_file_with_sudo(Path::new(DHCP_CONFIG_PATH))
         .map_err(|e| format!("Cannot read DHCP configuration: {e}"))?
         .ok_or_else(|| {
@@ -167,6 +178,7 @@ async fn install_reservations(clients: &str) -> Result<(), String> {
 
 // Caller holds the shared DHCP lock through staging, validation, and rollback.
 async fn install_configuration(primary: &str, clients: &str) -> Result<(), String> {
+    refuse_in_tests()?;
     let primary = super::reconcile_dynamic_pool(primary, clients).map_err(|e| format!("{e:#}"))?;
     // Staging lives in the user-writable temp directory; /srv/tftp is root-only
     // on Fedora/RHEL and would otherwise turn every install into an EACCES.
@@ -554,5 +566,21 @@ fixed-address 192.168.1.102;
             .installed
             .as_deref()
             .is_some_and(|v| v == "first\n" || v == "second\n"));
+    }
+
+    #[tokio::test]
+    async fn tests_cannot_replace_this_machines_configuration() {
+        for result in [
+            replace_dhcp_clients_config("\n").await,
+            replace_dhcp_config("\n").await,
+            update_dhcp_clients_config(|| async { Ok("\n".to_string()) })
+                .await
+                .map(|_| ()),
+            crate::services::run_sudo_command(["true"])
+                .await
+                .map_err(|error| error.to_string()),
+        ] {
+            assert!(result.unwrap_err().contains("tests must not"));
+        }
     }
 }

@@ -557,8 +557,8 @@ mod tests {
     #[tokio::test]
     async fn adapting_an_image_here_needs_a_card_to_add() {
         let (service, host) = build(None, false).await;
-        service.state.settings.write().await.dhcp.enabled = true;
         service.advance().await.unwrap();
+        service.state.settings.write().await.dhcp.enabled = true;
         let error = service
             .start(request(serde_json::json!({
                 "media_id": "m",
