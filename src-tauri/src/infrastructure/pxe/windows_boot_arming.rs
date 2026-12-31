@@ -523,7 +523,7 @@ pub fn boot_arm_policy_digest(config: &WindowsBootArmConfig) -> String {
         .collect::<Vec<_>>();
     nic_instances.sort();
     format!(
-        "disk_timeout={};task_offload={};crash_dump={};paging_files={};wfp_lwf={};cddb={};nic_groups={};nic_instances={};nic_stability={};nic_identity_policy=2;network_boot_policy=2",
+        "disk_timeout={};task_offload={};crash_dump={};paging_files={};wfp_lwf={};cddb={};nic_groups={};nic_instances={};nic_stability={};nic_identity_policy=2;network_boot_policy=3",
         flag(config.increase_disk_timeout),
         flag(config.disable_task_offload),
         flag(config.disable_crash_dump),
@@ -1963,6 +1963,16 @@ pub fn build_plan(
         1,
         "prevent automatic BitLocker device encryption of a shared network-backed boot image",
     );
+    // On Modern Standby PCs, stopping the connection manager at shutdown powers
+    // off the network card. The boot disk goes with it, and Windows crashes with
+    // CRITICAL_PROCESS_DIED. PCs without Modern Standby ignore this value.
+    push_dword(
+        &mut changes,
+        format!("{}\\Control\\Power", inventory.active_control_set),
+        "PlatformAoAcOverride",
+        0,
+        "keep Modern Standby from powering off the boot network card during shutdown",
+    );
 
     if config.increase_disk_timeout && existing.contains("disk") {
         push_dword(
@@ -3133,7 +3143,7 @@ mod tests {
     }
 
     /// Network-backed boot volumes need the iSCSI disk policy, a generous disk
-    /// timeout, and no automatic encryption.
+    /// timeout, no automatic encryption, and no Modern Standby.
     #[test]
     fn plan_sets_network_boot_disk_policy() {
         let plan = build_plan(&inventory(), &WindowsBootArmConfig::default()).unwrap();
@@ -3147,6 +3157,11 @@ mod tests {
             change.key == "ControlSet001\\Control\\BitLocker"
                 && change.name == "PreventDeviceEncryption"
                 && matches!(change.value, RegistryArmValue::Dword(1))
+        }));
+        assert!(plan.changes.iter().any(|change| {
+            change.key == "ControlSet001\\Control\\Power"
+                && change.name == "PlatformAoAcOverride"
+                && matches!(change.value, RegistryArmValue::Dword(0))
         }));
         assert!(plan.changes.iter().any(|change| {
             change.key == "ControlSet001\\Services\\disk"
