@@ -152,6 +152,8 @@ impl ImageBackend for FakeImages {
 #[derive(Default)]
 struct FakeIscsi {
     target: Mutex<Option<IscsiTargetSpec>>,
+    /// Backstores and their devices. As in LIO, they outlive their target.
+    backstores: Mutex<HashMap<String, std::path::PathBuf>>,
     fail_create_once: AtomicBool,
     extra_after_create: AtomicBool,
     active_session: AtomicBool,
@@ -177,6 +179,19 @@ impl IscsiProvisioner for FakeIscsi {
         if self.fail_create_once.swap(false, Ordering::SeqCst) {
             anyhow::bail!("injected target create failure");
         }
+        {
+            let mut backstores = self.backstores.lock().unwrap();
+            for lun in &spec.luns {
+                let device = backstores
+                    .entry(lun.backstore.clone())
+                    .or_insert_with(|| lun.block_device.clone());
+                anyhow::ensure!(
+                    *device == lun.block_device,
+                    "existing iSCSI backstore '{}' has a different device or readonly state",
+                    lun.backstore
+                );
+            }
+        }
         self.seen_lun_counts.lock().unwrap().push(spec.luns.len());
         let mut created = spec.clone();
         if self.extra_after_create.swap(false, Ordering::SeqCst) {
@@ -192,7 +207,11 @@ impl IscsiProvisioner for FakeIscsi {
         *self.target.lock().unwrap() = None;
         Ok(())
     }
-    fn remove_target_with_backstores(&self, _: &str, _: &[String]) -> Result<()> {
+    fn remove_target_with_backstores(&self, _: &str, owned: &[String]) -> Result<()> {
+        self.backstores
+            .lock()
+            .unwrap()
+            .retain(|name, _| !owned.contains(name));
         *self.target.lock().unwrap() = None;
         Ok(())
     }
@@ -1330,6 +1349,48 @@ async fn super_save_preserves_an_existing_writeback_from_the_previous_snapshot()
         saved.snapshot.as_deref()
     );
     assert!(!backend.exists(&session.working_clone).unwrap());
+}
+
+/// Entering Super removes the client's target but LIO keeps the backstore of its
+/// persistent disk. The release writeback must not collide with it.
+#[tokio::test]
+async fn super_save_replaces_the_backstore_left_by_an_exported_persistent_disk() {
+    let (service, clients, sessions, backend, iscsi, mut client, _root) = fixture().await;
+    let dataset = "pool/CLIENT-A-disk";
+    backend.clone_image("pool/master@v1", dataset).unwrap();
+    client.writeback = Some(dataset.into());
+    client.block_device = Some(format!("/dev/zvol/{dataset}"));
+    clients.update(&client).await.unwrap();
+    let old = service.normal_spec(&client).await.unwrap();
+    // Export the disk for real; the fixture only pretends a target exists.
+    service.iscsi.remove_target(&old.target_iqn).unwrap();
+    service
+        .storage
+        .ensure_client_storage_for_boot(&old)
+        .unwrap();
+    assert_eq!(
+        iscsi.backstores.lock().unwrap().get(&old.backstore),
+        Some(&old.block_device())
+    );
+    service
+        .enter(client.id.as_str(), false, false)
+        .await
+        .unwrap();
+
+    service
+        .save(client.id.as_str(), Some("release-2".into()))
+        .await
+        .unwrap();
+
+    let saved = clients.find_by_id(&client.id).await.unwrap().unwrap();
+    let writeback = saved.writeback.as_deref().unwrap();
+    assert_ne!(writeback, dataset);
+    assert!(backend.exists(dataset).unwrap());
+    assert_eq!(
+        iscsi.backstores.lock().unwrap().get(&old.backstore),
+        Some(&std::path::PathBuf::from(format!("/dev/zvol/{writeback}")))
+    );
+    assert!(sessions.list_incomplete().await.unwrap().is_empty());
 }
 
 #[tokio::test]

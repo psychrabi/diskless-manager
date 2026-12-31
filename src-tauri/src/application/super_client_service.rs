@@ -1388,6 +1388,7 @@ impl SuperClientService {
         };
 
         let mut normal = self.normal_spec(&client).await?;
+        let mut replaces_disk = false;
         if let (true, StorageSource::Snapshot(release)) = (save, &normal.source) {
             let parent = normal
                 .dataset
@@ -1402,6 +1403,7 @@ impl SuperClientService {
                     && self.storage.clone_origin(&normal.dataset)?.as_deref() != Some(release))
             {
                 normal.dataset = replacement;
+                replaces_disk = true;
             }
             client.writeback = Some(normal.dataset.clone());
             client.block_device = Some(normal.block_device().to_string_lossy().into_owned());
@@ -1491,6 +1493,13 @@ impl SuperClientService {
                 }
                 self.images.remove_super_checkpoint(master, checkpoint)?;
             }
+        }
+        if replaces_disk {
+            // Starting Super removed the client's target but not the backstore
+            // of its old disk, which has the same name as the new disk's. This
+            // drops only the export: the old disk itself is kept.
+            self.storage
+                .remove_super_session_target(target, std::slice::from_ref(&normal.backstore))?;
         }
         let storage = self.storage.ensure_client_storage_for_boot(&normal)?;
         anyhow::ensure!(
