@@ -4,7 +4,6 @@ import { FlaskConical, ShieldCheck } from "lucide-react";
 
 const RUN_REASON_ID = "servicing-run-blocker";
 const COMMIT_REASON_ID = "servicing-commit-blocker";
-const PUBLISH_REASON_ID = "servicing-publish-blocker";
 
 /**
  * The dialog's always-visible actions. Each disabled action is described by
@@ -13,19 +12,15 @@ const PUBLISH_REASON_ID = "servicing-publish-blocker";
  */
 export function ActionFooter({
   preparing,
-  publishSubmitting,
   updates,
   runBlocker,
   commitBlocker,
-  publishBlocker,
   onDryRun,
   onCommit,
-  onPublish,
   onClose,
 }) {
   const showRunReason = !preparing && runBlocker;
   const showCommitReason = !preparing && !runBlocker && commitBlocker;
-  const showPublishReason = !preparing && !publishSubmitting && publishBlocker;
   const commitDescribedBy = showRunReason ? RUN_REASON_ID : showCommitReason ? COMMIT_REASON_ID : undefined;
 
   return (
@@ -57,20 +52,11 @@ export function ActionFooter({
         >
           Prepare and Commit
         </Button>
-        <Button
-          variant="secondary"
-          loading={publishSubmitting}
-          disabled={Boolean(publishBlocker) || preparing || publishSubmitting}
-          aria-describedby={showPublishReason ? PUBLISH_REASON_ID : undefined}
-          onClick={onPublish}
-        >
-          Publish Version
-        </Button>
         <Button variant="ghost" disabled={preparing} onClick={onClose}>
           Close
         </Button>
       </div>
-      {(showRunReason || showCommitReason || showPublishReason) && (
+      {(showRunReason || showCommitReason) && (
         <div className="space-y-1 text-xs text-muted-foreground">
           {showRunReason && (
             <p id={RUN_REASON_ID}>
@@ -80,11 +66,6 @@ export function ActionFooter({
           {showCommitReason && (
             <p id={COMMIT_REASON_ID}>
               <span className="font-medium text-foreground">Commit unavailable:</span> {commitBlocker}
-            </p>
-          )}
-          {showPublishReason && (
-            <p id={PUBLISH_REASON_ID}>
-              <span className="font-medium text-foreground">Publish unavailable:</span> {publishBlocker}
             </p>
           )}
         </div>

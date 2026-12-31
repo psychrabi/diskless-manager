@@ -48,7 +48,6 @@ use crate::api::handlers::{
         start_game_disk_update,
     },
     image_copy::{cancel_copy, copy_image, list_copies},
-    image_versions::image_version_routes,
     images::{
         apply_snapshot, clone_image, create_image, create_snapshot, delete_image, delete_snapshot,
         get_driver_readiness, get_image, get_image_health, get_image_info, get_snapshots,
@@ -338,7 +337,6 @@ pub fn create_app(state: AppState) -> Router {
             get(crate::api::handlers::remote_console::credentials),
         )
         .merge(client_routes())
-        .merge(image_version_routes())
         .merge(image_routes())
         .merge(installer_media_routes(media_body_limit))
         .merge(system_routes())

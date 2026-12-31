@@ -19,7 +19,6 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { FilterToggleGroup, NoMatchesState } from "@/components/ui/FilterToolbar";
 import {
-  Boxes,
   Copy,
   Edit,
   History,
@@ -49,7 +48,6 @@ import ImageSshModal from "./ImageSshModal";
 import RenameImageModal from "./RenameImageModal";
 import ResizeImageModal from "./ResizeImageModal";
 import { SnapshotsList } from "./SnapshotsList";
-import ImageVersionModal from "./ImageVersionModal";
 import CopyImageModal from "./CopyImageModal";
 import ClientToolsModal from "./ClientToolsModal";
 import { cn } from "@/lib/utils";
@@ -111,8 +109,6 @@ function ImageActionDialog({ action, masters, onClose }) {
       return <CopyImageModal openCopyModal setOpenCopyModal={onOpenChange} selectedImage={image} />;
     case "clientTools":
       return <ClientToolsModal onClose={onClose} image={image} />;
-    case "versions":
-      return <ImageVersionModal openVersionModal setOpenVersionModal={onOpenChange} selectedImage={image} />;
     case "health":
       return <ImageHealthDialog open onOpenChange={onOpenChange} image={image} />;
     default:
@@ -246,15 +242,6 @@ export const ImagesList = ({ masters, canManageSsh }) => {
                           title={`Snapshots for ${master.name}`}
                         >
                           Snapshots ({master.snapshots?.length ?? 0})
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          icon={Boxes}
-                          onClick={() => openAction("versions", master)}
-                          title={`Published versions of ${master.name}`}
-                        >
-                          Versions
                         </Button>
                         <DropdownMenu>
                           <DropdownMenuTrigger

@@ -1,7 +1,6 @@
 pub mod boot_log;
 pub mod client;
 pub mod errors;
-pub mod image;
 pub mod installer_profile;
 pub mod network_diagnostics;
 pub mod provisioning;

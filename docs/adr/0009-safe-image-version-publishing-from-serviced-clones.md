@@ -1,6 +1,6 @@
 # ADR 0009 — Safe image version publishing from serviced clones
 
-**Status:** Accepted (publishing only; explicit client migration, pinning and comment endpoints are not implemented)  
+**Status:** Superseded by ADR 0017 (snapshots are the versions of an image). The version API and UI were removed on 2027-01-01; the empty `image_versions` table remains because migrations are never rewritten.  
 **Date:** 2026-11-01  
 **Related:** ADR 0004 (non-destructive restore-point apply), ADR 0008 (offline Windows personalization), handoff `docs/architecture/WRITEBACK-SPARES-2026-10-31.md`  
 **Decisions:** Image versions are a first-class assignable metadata record, created from a verified serviced clone. Existing masters, snapshots, and existing clones are never renamed or promoted in place by default. Client assignment is intentional and explicit, not implicit mass-migration.

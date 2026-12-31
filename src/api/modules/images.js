@@ -8,29 +8,6 @@ export async function listMasters({ includeDependencies = false } = {}) {
   return apiRequest(includeDependencies ? "/api/masters?include_dependencies=true" : "/api/masters");
 }
 
-/** Published image versions (ADR 0009), newest first per base name. */
-export async function listImageVersions(baseName, all = false) {
-  const params = new URLSearchParams();
-  if (baseName) params.set("base_name", baseName);
-  if (all) params.set("all", "true");
-  const query = params.toString();
-  return apiRequest(`/api/image-versions${query ? `?${query}` : ""}`);
-}
-
-/** Publish a committed Windows servicing clone as a new image version. */
-export async function publishImageVersion(request) {
-  return apiRequest("/api/image-versions/post-commit", {
-    method: "POST",
-    body: JSON.stringify(request),
-  });
-}
-
-export async function validateWindowsComputerName(computerName) {
-  return apiRequest(
-    `/api/image-versions/validate-computer-name?computer_name=${encodeURIComponent(computerName ?? "")}`
-  );
-}
-
 /** Start an independent image copy (Phase 4C); returns the copy job. */
 export async function copyImage(id, name) {
   return apiRequest(`/api/images/${encodeURIComponent(id)}/copy`, {

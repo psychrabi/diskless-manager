@@ -78,9 +78,9 @@ export function PersonalizationSection({ form, update, disabled, computerNameErr
         />
       </div>
       <p className="text-xs text-muted-foreground">
-        A committed run publishes these changes as a new image version. Use
-        it to prepare an identity-neutral image (DHCP plus cleared drive
-        letters) or a single-purpose master.
+        A committed run saves these changes as a new image. Use it to prepare
+        an identity-neutral image (DHCP plus cleared drive letters) or a
+        single-purpose master.
       </p>
       {worker && !worker.personalization && personalizationPlan && (
         <p role="alert" className="text-sm text-destructive">

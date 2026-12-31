@@ -92,15 +92,6 @@ Rename is available for images without client assignments or managed descendants
 
 After an interruption, the server uses the saved rename record to reconcile ZFS with the catalog. It cleans up a failed import only when the volume still carries the matching import ID and is unmounted. Ambiguous cases stay in the recovery log. Inspect the named dataset and its ownership before making manual storage changes.
 
-## Publishing image versions
-
-Committing a Windows servicing clone and publishing it are separate steps. After a run commits, **Publish version** posts the clone's asset id and a version name to `/api/image-versions/post-commit`. The clone becomes a `ready` master and a version record keeps the base name, version label, OS type, provenance and the authenticated administrator who published it. The source image, its snapshots and every client assignment are left untouched.
-
-- Version identity is `(base_name, version)`. Publishing the same pair twice is refused with `409 state_conflict` and the existing row is kept. Omitting `base_name` groups the version under the asset name.
-- Only a committed Windows servicing clone can be published: kind `clone`, status `preparing`, with a snapshot. Other assets, non-Windows images and unknown ids are refused with `409` or `404`.
-- A locked version refuses deletion with `409`; an unknown version returns `404`. Deleting a version never deletes its image asset or snapshots.
-- Listing returns the newest version per base name; `?all=true` returns every version.
-
 ## Preview a Linux answer file
 
 `POST /api/clients/{id}/installation-preview` accepts the same body as starting a factory session and returns the rendered `user-data` and `meta-data` (Ubuntu), `ks.cfg` (RHEL or Fedora), or `preseed.cfg` (Debian). It creates no session, writes no storage, and needs no powered-off client. The Image factory page exposes the profile fields and the same preview, so an administrator can inspect the exact answer file before confirming an erase.

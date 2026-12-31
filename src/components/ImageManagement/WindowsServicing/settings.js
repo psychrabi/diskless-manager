@@ -121,11 +121,3 @@ export function getCommitBlocker({ imageMode, driverSource }) {
   }
   return null;
 }
-
-/** Returns why Publish Version cannot run, or `null` when it can. */
-export function getPublishBlocker({ imageMode, form, computerNameError }) {
-  if (imageMode !== "managed") return "Publishing a version applies to managed image snapshots only.";
-  if (!form.newName.trim()) return "Enter a new image name to publish a version.";
-  if (computerNameError) return "Fix the computer name before publishing.";
-  return null;
-}

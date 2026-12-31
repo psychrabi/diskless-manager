@@ -143,7 +143,6 @@ export const ResultSection = forwardRef(function ResultSection({ result }, ref) 
   if (!preparation) return null;
   const plan = preparation.boot_arm?.plan;
   const personalization = preparation.personalization;
-  const published = result.publishedVersion;
 
   return (
     <section
@@ -164,7 +163,7 @@ export const ResultSection = forwardRef(function ResultSection({ result }, ref) 
             <p className="mt-1 text-sm">Updates {preparation.committed ? "committed" : "tested and discarded"} · {preparation.update_packages.map((item) => item.file).join(", ")}</p>
           )}
           {result.image && (
-            <p className="mt-1 text-sm">Saved {result.image.name}@{result.snapshot?.name}. Select this image and snapshot for the client’s boot test. {published ? `(published version ${published.name}@${published.version})` : ""}</p>
+            <p className="mt-1 text-sm">Saved {result.image.name}@{result.snapshot?.name}. Select this image and snapshot for the client’s boot test.</p>
           )}
           {result.staging && (
             <p className="mt-1 text-xs text-muted-foreground">

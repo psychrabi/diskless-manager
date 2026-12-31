@@ -2,8 +2,6 @@ import { windowsUpdates } from "@/schema/windowsUpdates";
 import {
   getDriverReadiness,
   listMasters,
-  publishImageVersion,
-  validateWindowsComputerName,
 } from "@/api/modules/images";
 import { listBootTests, listDriverRevisions, listNetworkDrivers } from "@/api/modules/networkDrivers";
 import {
@@ -28,7 +26,6 @@ import {
   DEFAULTS,
   REMEMBER_KEY,
   getCommitBlocker,
-  getPublishBlocker,
   getRunBlocker,
   rememberedSettings,
   validateComputerName,
@@ -64,7 +61,6 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
   // Operation progress and outcome.
   const [checking, setChecking] = useState(false);
   const [preparing, setPreparing] = useState(false);
-  const [publishSubmitting, setPublishSubmitting] = useState(false);
   const [result, setResult] = useState(null);
   const resultRef = useRef(null);
   const { success, error } = useToastStore();
@@ -199,8 +195,6 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
   });
   const canRun = !runBlocker;
   const commitBlocker = getCommitBlocker({ imageMode, driverSource });
-  const publishBlocker = getPublishBlocker({ imageMode, form, computerNameError });
-  const versionCanPublish = !publishBlocker && !preparing;
 
   // A new result renders at the end of the scrolling body; bring it into
   // view so the outcome is not hidden below the fold.
@@ -249,34 +243,6 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
         ? current.filter((existing) => existing !== id)
         : [...current, id]
     );
-  };
-
-  const handlePublishVersion = async () => {
-    if (!versionCanPublish || publishSubmitting) return;
-    setPublishSubmitting(true);
-    try {
-      const validation = await validateWindowsComputerName(form.computerName);
-      if (!validation.valid) {
-        throw new Error(validation.error || "Computer name validation failed.");
-      }
-
-      const published = await publishImageVersion({
-        image_id: form.imageId,
-        version_name: form.newName.trim(),
-        source_description: "Committed Windows servicing result",
-        comment: null,
-        parent_version_id: null,
-      });
-      setResult((previous) => (previous ? { ...previous, publishedVersion: published } : null));
-      success(
-        "Windows Servicing",
-        "Published image version " + published.name + " @ " + published.version
-      );
-    } catch (err) {
-      error("Windows Servicing", err?.message || String(err));
-    } finally {
-      setPublishSubmitting(false);
-    }
   };
 
   const checkWorker = async () => {
@@ -505,14 +471,11 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
 
       <ActionFooter
         preparing={preparing}
-        publishSubmitting={publishSubmitting}
         updates={updates}
         runBlocker={runBlocker}
         commitBlocker={commitBlocker}
-        publishBlocker={publishBlocker}
         onDryRun={() => runPreparation(false)}
         onCommit={() => runPreparation(true)}
-        onPublish={() => handlePublishVersion()}
         onClose={resetAndClose}
       />
     </Modal>
