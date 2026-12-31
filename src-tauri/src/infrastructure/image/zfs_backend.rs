@@ -176,7 +176,7 @@ impl ZfsImageBackend {
             self.create_volume(destination, size_gb)?;
         }
         let device = format!("/dev/zvol/{destination}");
-        let result = self.settle_device_changes().and_then(|()| {
+        let result = self.settle_device_changes(&[destination]).and_then(|()| {
             if format != ImageFormat::Raw {
                 return QemuImgBackend::new().convert_to_raw(source, Path::new(&device));
             }
@@ -245,16 +245,25 @@ impl ImageBackend for ZfsImageBackend {
         Self::validate_mountpoints(name, &mountpoints)
     }
 
-    fn settle_device_changes(&self) -> Result<()> {
-        crate::infrastructure::command::run_command_output_no_sudo([
+    fn settle_device_changes(&self, volumes: &[&str]) -> Result<()> {
+        // Normally the whole event queue empties at once. When unrelated
+        // events keep it busy, only the named volumes decide the result.
+        if let Err(error) = crate::infrastructure::command::run_command_output_no_sudo([
             "udevadm",
             "settle",
-            "--timeout=10",
-        ])
-        .map(|_| ())
-        .map_err(anyhow::Error::from)
+            "--timeout=1",
+        ]) {
+            tracing::debug!(%error, ?volumes, "device event queue is busy");
+        }
+        super::device_links::wait_for_volumes(volumes, |volume| {
+            Ok(self
+                .volumes
+                .info(volume)?
+                .is_some_and(|info| info.volsize.is_some()))
+        })
         .context("failed to settle ZVOL device changes")
     }
+
     fn clone_origin(&self, name: &str) -> Result<Option<String>> {
         self.command.get_property("origin", name)
     }

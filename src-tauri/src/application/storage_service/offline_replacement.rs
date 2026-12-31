@@ -50,7 +50,7 @@ impl StorageService {
     fn expose_existing(&self, spec: &ClientStorageSpec) -> Result<()> {
         // A renamed ZVOL's old symlink can briefly remain present. Merely
         // checking path existence could attach the previous disk by mistake.
-        self.image_backend.settle_device_changes()?;
+        self.image_backend.settle_device_changes(&[&spec.dataset])?;
         let mut existing = spec.clone();
         // Target provisioning must never delete a retained volume on failure.
         existing.source = StorageSource::ExistingVolume(spec.dataset.clone());
@@ -64,7 +64,7 @@ impl StorageService {
     pub fn replace_offline(&self, operation: &OfflineReplacement) -> Result<()> {
         let spec = &operation.spec;
         self.validate_spec(spec)?;
-        self.image_backend.settle_device_changes()?;
+        self.image_backend.settle_device_changes(&[&spec.dataset])?;
         let StorageSource::Snapshot(snapshot) = &spec.source else {
             bail!("automatic reset requires a snapshot clone");
         };
@@ -193,7 +193,8 @@ impl StorageService {
                 && spare.contains("-spare-"),
             "spare dataset is outside the client's storage namespace"
         );
-        self.image_backend.settle_device_changes()?;
+        self.image_backend
+            .settle_device_changes(&[&spec.dataset, spare])?;
         if self.image_backend.exists(&spec.dataset)? {
             bail!("client already has boot storage; a spare must not replace it");
         }
@@ -350,7 +351,7 @@ mod tests {
             }
             Ok(())
         }
-        fn settle_device_changes(&self) -> Result<()> {
+        fn settle_device_changes(&self, _volumes: &[&str]) -> Result<()> {
             Ok(())
         }
         fn clone_origin(&self, name: &str) -> Result<Option<String>> {
@@ -835,7 +836,7 @@ mod spare_tests {
         fn validate_unmounted(&self, _: &str) -> Result<()> {
             Ok(())
         }
-        fn settle_device_changes(&self) -> Result<()> {
+        fn settle_device_changes(&self, _volumes: &[&str]) -> Result<()> {
             Ok(())
         }
         fn clone_origin(&self, name: &str) -> Result<Option<String>> {

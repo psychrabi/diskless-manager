@@ -277,7 +277,7 @@ impl StorageService {
     }
 
     fn attach_assignment(&self, spec: &ClientStorageSpec) -> Result<ClientStorage> {
-        self.image_backend.settle_device_changes()?;
+        self.image_backend.settle_device_changes(&[&spec.dataset])?;
         let mut attached = spec.clone();
         if spec.owns_dataset() {
             attached.source = StorageSource::ExistingVolume(spec.dataset.clone());

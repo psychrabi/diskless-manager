@@ -67,7 +67,7 @@ impl ImageBackend for FakeImageBackend {
         );
         Ok(())
     }
-    fn settle_device_changes(&self) -> anyhow::Result<()> {
+    fn settle_device_changes(&self, _volumes: &[&str]) -> anyhow::Result<()> {
         Ok(())
     }
     fn clone_origin(&self, name: &str) -> anyhow::Result<Option<String>> {

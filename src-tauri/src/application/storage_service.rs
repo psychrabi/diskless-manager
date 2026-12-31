@@ -1399,7 +1399,15 @@ impl StorageService {
                 clone
             );
         }
-        self.image_backend.settle_device_changes()?;
+        let volumes: Vec<String> = std::iter::once(spec.dataset.clone())
+            .chain(
+                selected
+                    .iter()
+                    .map(|master| game_clone_dataset(&spec.client_id, master)),
+            )
+            .collect();
+        let volumes: Vec<&str> = volumes.iter().map(String::as_str).collect();
+        self.image_backend.settle_device_changes(&volumes)?;
         let settle_ms = stage_ms(&mut stage);
         if exists && !self.image_backend.verify(&spec.dataset)? {
             bail!("configured client volume is unavailable: {}", spec.dataset);
@@ -1448,7 +1456,7 @@ impl StorageService {
         let desired = self.desired_iscsi_spec(&spec)?;
         self.iscsi.ensure_initiator_acl(&desired)?;
         self.set_target_chap(&spec.target_iqn, spec.chap.as_ref())?;
-        self.image_backend.settle_device_changes()?;
+        self.image_backend.settle_device_changes(&volumes)?;
         anyhow::ensure!(
             self.image_backend.verify(&spec.dataset)?,
             "configured client volume is unavailable: {}",
@@ -1627,8 +1635,12 @@ impl StorageService {
         }
 
         if settle_devices {
+            let volumes: Vec<&str> = luns
+                .iter()
+                .filter_map(|lun| lun.block_device.to_str()?.strip_prefix("/dev/zvol/"))
+                .collect();
             self.image_backend
-                .settle_device_changes()
+                .settle_device_changes(&volumes)
                 .context("failed to settle client ZVOL devices before iSCSI provisioning")?;
         }
 

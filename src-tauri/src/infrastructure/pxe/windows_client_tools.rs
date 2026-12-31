@@ -77,13 +77,13 @@ pub fn install(
     server_url: &str,
     options: ClientToolsOptions,
 ) -> Result<()> {
-    backend.settle_device_changes()?;
+    backend.settle_device_changes(&[clone])?;
     let found = with_windows_volume(backend, clone, VolumeAccess::ReadWrite, |root| {
         install_into(root, source, server_url, options)?;
         Ok(true)
     })?;
     ensure!(found, "no Windows installation was found in the image");
-    backend.settle_device_changes()?;
+    backend.settle_device_changes(&[clone])?;
     backend.validate_unmounted(clone)
 }
 

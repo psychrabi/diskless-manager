@@ -47,9 +47,9 @@ pub fn install(
     program: &Path,
     server_url: &str,
 ) -> Result<()> {
-    backend.settle_device_changes()?;
+    backend.settle_device_changes(&[clone])?;
     install_on(&probe_volumes(backend, clone)?, program, server_url)?;
-    backend.settle_device_changes()?;
+    backend.settle_device_changes(&[clone])?;
     backend.validate_unmounted(clone)
 }
 

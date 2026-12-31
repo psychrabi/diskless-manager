@@ -37,8 +37,11 @@ pub trait ImageBackend: Send + Sync {
         anyhow::bail!("volume mount inspection is unavailable")
     }
 
-    /// Wait until device names reflect completed storage changes.
-    fn settle_device_changes(&self) -> Result<()> {
+    /// Wait until the device names of `volumes` reflect completed storage changes.
+    ///
+    /// A listed name may have no volume, such as after a rename; the wait then
+    /// ensures that its old device name is gone. Other devices are not waited for.
+    fn settle_device_changes(&self, _volumes: &[&str]) -> Result<()> {
         anyhow::bail!("device settling is unavailable")
     }
     /// Authoritative immutable origin; unknown backends cannot auto-reset safely.

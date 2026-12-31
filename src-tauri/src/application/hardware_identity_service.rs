@@ -638,7 +638,7 @@ mod operation_tests {
             }
             Ok(())
         }
-        fn settle_device_changes(&self) -> Result<()> {
+        fn settle_device_changes(&self, _volumes: &[&str]) -> Result<()> {
             Ok(())
         }
         fn clone_origin(&self, name: &str) -> Result<Option<String>> {

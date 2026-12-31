@@ -730,9 +730,8 @@ fn build_image(
         ],
     )?;
     run("partprobe", [device.as_os_str()])?;
-    run("udevadm", [OsStr::new("settle")])?;
     ensure!(
-        is_block_device(&efi) && is_block_device(&root),
+        wait_for_block_devices(&[&efi, &root]),
         "kernel did not expose expected ZVOL partition devices"
     );
     run(
@@ -1474,6 +1473,17 @@ fn chroot_args(root: &Path, arguments: Vec<String>) -> Result<()> {
     let mut command = Command::new("chroot");
     command.arg(root).args(arguments);
     run_command(command).context("run command in Linux image root")
+}
+
+/// Wait for these devices only: unrelated device events can keep the server's
+/// event queue busy for minutes.
+fn wait_for_block_devices(paths: &[&Path]) -> bool {
+    (0..100).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        paths.iter().all(|path| is_block_device(path))
+    })
 }
 
 fn is_block_device(path: &Path) -> bool {

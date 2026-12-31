@@ -935,7 +935,7 @@ mod tests {
         fn validate_unmounted(&self, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
-        fn settle_device_changes(&self) -> anyhow::Result<()> {
+        fn settle_device_changes(&self, _volumes: &[&str]) -> anyhow::Result<()> {
             Ok(())
         }
         fn clone_origin(&self, name: &str) -> anyhow::Result<Option<String>> {

@@ -34,7 +34,7 @@ impl ImageBackend for FakeZfs {
     fn validate_unmounted(&self, _: &str) -> Result<()> {
         Ok(())
     }
-    fn settle_device_changes(&self) -> Result<()> {
+    fn settle_device_changes(&self, _volumes: &[&str]) -> Result<()> {
         Ok(())
     }
     fn clone_origin(&self, name: &str) -> Result<Option<String>> {

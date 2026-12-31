@@ -15,7 +15,7 @@ use std::process::Command;
 
 /// Inspect a detached candidate without writing to its Windows volume.
 pub(crate) fn verify_super_candidate(backend: &dyn ImageBackend, clone: &str) -> Result<()> {
-    backend.settle_device_changes()?;
+    backend.settle_device_changes(&[clone])?;
     anyhow::ensure!(
         with_windows_volume(backend, clone, VolumeAccess::ReadOnly, verify_super_volume)?,
         "no Windows installation was found on the candidate"

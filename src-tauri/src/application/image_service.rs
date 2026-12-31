@@ -1902,7 +1902,7 @@ impl ImageService {
             self.backend.clone_image(&origin, working)?;
         }
         self.verify_super_working_volume(working, &origin)?;
-        self.backend.settle_device_changes()
+        self.backend.settle_device_changes(&[working])
     }
 
     pub(crate) fn remove_super_working_volume(
@@ -1945,7 +1945,7 @@ impl ImageService {
             }
             self.backend
                 .adopt_clone_release(&origin, &staged, &release)?;
-            self.backend.settle_device_changes()?;
+            self.backend.settle_device_changes(&[&image.name])?;
             anyhow::ensure!(
                 self.backend.exists(&release)?,
                 "published release snapshot is missing"
@@ -2087,7 +2087,7 @@ impl ImageService {
                 self.remove_super_checkpoint(clone, release)?;
                 return Ok(Publication::Refused(format!("{error:#}")));
             }
-            self.backend.settle_device_changes()?;
+            self.backend.settle_device_changes(&[&image.name])?;
             anyhow::ensure!(
                 self.backend.exists(&target)?,
                 "published snapshot is missing"
