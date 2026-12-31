@@ -1449,13 +1449,20 @@ impl StorageService {
                 "client storage is incomplete while the client is connected"
             );
         }
-        let (mut storage, _) = self.create_client_storage_transaction_inner(&spec, false, true)?;
+        let (mut storage, provisioned) =
+            self.create_client_storage_transaction_inner(&spec, false, true)?;
         // Keep ownership/source metadata authoritative for callers even though
         // the additive transaction treated a pre-existing clone as shared.
         storage.source = original_source;
+        let create_ms = stage_ms(&mut stage);
         let desired = self.desired_iscsi_spec(&spec)?;
-        self.iscsi.ensure_initiator_acl(&desired)?;
-        self.set_target_chap(&spec.target_iqn, spec.chap.as_ref())?;
+        // A target created just now already carries this ACL and CHAP. One that
+        // existed can hold older ACLs, which need the current credentials.
+        if !provisioned.target_created {
+            self.iscsi.ensure_initiator_acl(&desired)?;
+            self.set_target_chap(&spec.target_iqn, spec.chap.as_ref())?;
+        }
+        let acl_chap_ms = stage_ms(&mut stage);
         self.image_backend.settle_device_changes(&volumes)?;
         anyhow::ensure!(
             self.image_backend.verify(&spec.dataset)?,
@@ -1470,6 +1477,18 @@ impl StorageService {
             );
         }
         self.verify_boot_target(&desired)?;
+        let boot_target_ms = stage_ms(&mut stage);
+        tracing::info!(
+            client_id = %spec.client_id,
+            checks_ms,
+            settle_ms,
+            verify_ms,
+            inspect_ms,
+            create_ms,
+            acl_chap_ms,
+            boot_target_ms,
+            "boot storage readiness stages (provisioned)"
+        );
         Ok(storage)
     }
 

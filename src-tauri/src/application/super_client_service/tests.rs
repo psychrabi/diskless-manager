@@ -151,6 +151,7 @@ impl ImageBackend for FakeImages {
 
 #[derive(Default)]
 struct FakeIscsi {
+    access_updates: Mutex<Vec<&'static str>>,
     target: Mutex<Option<IscsiTargetSpec>>,
     /// Backstores and their devices. As in LIO, they outlive their target.
     backstores: Mutex<HashMap<String, std::path::PathBuf>>,
@@ -203,6 +204,19 @@ impl IscsiProvisioner for FakeIscsi {
         *self.target.lock().unwrap() = Some(created);
         Ok(())
     }
+    fn create_target_transaction(
+        &self,
+        spec: &IscsiTargetSpec,
+    ) -> Result<crate::infrastructure::iscsi::IscsiProvisionResult> {
+        let mut created = crate::infrastructure::iscsi::IscsiProvisionResult::new();
+        created.target_created = self.target.lock().unwrap().is_none();
+        self.create_target(spec)?;
+        Ok(created)
+    }
+    fn ensure_initiator_acl(&self, _: &IscsiTargetSpec) -> Result<()> {
+        self.access_updates.lock().unwrap().push("acl");
+        Ok(())
+    }
     fn remove_target(&self, _: &str) -> Result<()> {
         *self.target.lock().unwrap() = None;
         Ok(())
@@ -219,6 +233,7 @@ impl IscsiProvisioner for FakeIscsi {
         Ok(self.target.lock().unwrap().is_some())
     }
     fn set_chap_auth(&self, _: &str, _: Option<&ChapCredentials>) -> Result<()> {
+        self.access_updates.lock().unwrap().push("chap");
         Ok(())
     }
     fn list_target_luns(&self, _: &str) -> Result<Vec<IscsiLunState>> {
@@ -1391,6 +1406,27 @@ async fn super_save_replaces_the_backstore_left_by_an_exported_persistent_disk()
         Some(&std::path::PathBuf::from(format!("/dev/zvol/{writeback}")))
     );
     assert!(sessions.list_incomplete().await.unwrap().is_empty());
+}
+
+/// Creating a target sets its ACL and CHAP; repeating that slows every cold boot.
+/// A target that already existed must still get the current ones.
+#[tokio::test]
+async fn boot_updates_access_only_on_a_target_that_already_existed() {
+    let (service, _, _, _, iscsi, client, _root) = fixture().await;
+    let spec = service.normal_spec(&client).await.unwrap();
+    service.iscsi.remove_target(&spec.target_iqn).unwrap();
+    iscsi.access_updates.lock().unwrap().clear();
+
+    let ensure = || service.storage.ensure_client_storage_for_boot(&spec);
+    ensure().unwrap();
+    assert!(iscsi.access_updates.lock().unwrap().is_empty());
+    assert_eq!(
+        iscsi.target.lock().unwrap().as_ref().unwrap().chap,
+        spec.chap
+    );
+
+    ensure().unwrap();
+    assert_eq!(*iscsi.access_updates.lock().unwrap(), ["acl", "chap"]);
 }
 
 #[tokio::test]
