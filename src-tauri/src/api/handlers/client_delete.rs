@@ -105,6 +105,18 @@ pub async fn delete_client(
             })?;
     }
 
+    // Only now can the target be empty: both steps above detach LUNs from it.
+    if let Some(target_iqn) = client.target_iqn.as_deref() {
+        state
+            .application
+            .storage
+            .remove_empty_client_target(target_iqn)
+            .map_err(|error| {
+                tracing::error!(client_id = %id, error = %format_args!("{error:#}"), "failed to remove client iSCSI target; retaining client record");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+    }
+
     crate::infrastructure::dhcp::remove_client_ipxe_menu(&state.settings.read().await.clone(), client.mac.as_str())
         .await
         .map_err(|error| {

@@ -1187,6 +1187,28 @@ impl StorageService {
         Ok(())
     }
 
+    /// Remove a deleted client's iSCSI target once nothing is attached to it.
+    ///
+    /// Call after the client's own disks were detached. A target that still
+    /// has a LUN is kept, because that LUN belongs to something else.
+    pub fn remove_empty_client_target(&self, target_iqn: &str) -> Result<()> {
+        if target_iqn.trim().is_empty() || !self.iscsi.target_exists(target_iqn)? {
+            return Ok(());
+        }
+        let attached = self.iscsi.list_target_backstores(target_iqn)?;
+        if !attached.is_empty() {
+            tracing::warn!(
+                target_iqn = %target_iqn,
+                backstores = ?attached,
+                "keeping the deleted client's iSCSI target: other disks are attached"
+            );
+            return Ok(());
+        }
+        self.iscsi
+            .remove_target(target_iqn)
+            .with_context(|| format!("failed to remove empty iSCSI target '{target_iqn}'"))
+    }
+
     /// Synchronize game attachments without touching the boot clone.
     ///
     /// Used when only the game configuration changed: missing clones are
@@ -2202,6 +2224,7 @@ mod game_version_tests {
     };
     use anyhow::{bail, Context, Result};
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     const MASTER: &str = "pool/games/steam-games";
@@ -2273,16 +2296,17 @@ mod game_version_tests {
         }
     }
 
-    /// One existing target whose attached backstores are tracked.
+    /// One target whose attached backstores and removal are tracked.
     #[derive(Default)]
-    struct Target(Mutex<Vec<String>>);
+    struct Target(Mutex<Vec<String>>, AtomicBool);
 
     impl IscsiProvisioner for Target {
         fn create_target(&self, _: &IscsiTargetSpec) -> Result<()> {
             bail!("unexpected create")
         }
         fn remove_target(&self, _: &str) -> Result<()> {
-            bail!("unexpected target removal")
+            anyhow::ensure!(!self.1.swap(true, Ordering::SeqCst), "already removed");
+            Ok(())
         }
         fn remove_target_with_backstores(&self, _: &str, backstores: &[String]) -> Result<()> {
             self.0
@@ -2292,7 +2316,7 @@ mod game_version_tests {
             Ok(())
         }
         fn target_exists(&self, _: &str) -> Result<bool> {
-            Ok(true)
+            Ok(!self.1.load(Ordering::SeqCst))
         }
         fn set_chap_auth(&self, _: &str, _: Option<&ChapCredentials>) -> Result<()> {
             Ok(())
@@ -2324,6 +2348,37 @@ mod game_version_tests {
                 },
             ]);
         (service, disks, target)
+    }
+
+    #[test]
+    fn a_deleted_clients_target_goes_once_its_last_lun_is_gone() {
+        let (service, _, target) = service();
+        service.ensure_game_clone("pc1", MASTER).unwrap();
+        let backstore = StorageService::game_backstore_name("pc1", MASTER);
+        target.0.lock().unwrap().push(backstore);
+
+        service
+            .destroy_client_game_clones("pc1", Some(TARGET))
+            .unwrap();
+        assert!(
+            target.target_exists(TARGET).unwrap(),
+            "disabling games keeps the client's target"
+        );
+        service.remove_empty_client_target(TARGET).unwrap();
+        assert!(!target.target_exists(TARGET).unwrap());
+        // Retrying a deletion that stopped later is safe.
+        service.remove_empty_client_target(TARGET).unwrap();
+    }
+
+    #[test]
+    fn a_target_with_someone_elses_lun_is_kept() {
+        let (service, _, target) = service();
+        target.0.lock().unwrap().push("block_other".into());
+
+        service.remove_empty_client_target(TARGET).unwrap();
+
+        assert!(target.target_exists(TARGET).unwrap());
+        assert_eq!(*target.0.lock().unwrap(), ["block_other"]);
     }
 
     #[test]
@@ -2370,6 +2425,8 @@ mod game_version_tests {
             .unwrap_err()
             .to_string()
             .contains("already has an update session"));
+
+        assert!(target.target_exists(TARGET).unwrap());
 
         // The working copy survives a stale-clone refresh at boot.
         service

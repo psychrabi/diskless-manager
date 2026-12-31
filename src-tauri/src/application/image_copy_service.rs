@@ -461,7 +461,13 @@ async fn destroy_dataset(backend: Arc<dyn ImageBackend>, name: String) {
     }
 }
 
+/// Snapshot name `zfs recv` gives a stream sent from a volume without one.
+const RECEIVED_HEAD_SNAPSHOT: &str = "--head--";
+
 /// Verify the copy and publish it as an independent master image record.
+///
+/// The transfer's own snapshot is removed first: it is not a restore point,
+/// and an image with an unregistered snapshot cannot be used for building.
 async fn register_copy(
     pool: &sqlx::SqlitePool,
     backend: &Arc<dyn ImageBackend>,
@@ -470,9 +476,21 @@ async fn register_copy(
 ) -> Result<Image> {
     let backend = backend.clone();
     let name = destination.to_string();
-    let info = tokio::task::spawn_blocking(move || backend.info(&name))
-        .await
-        .context("image copy verification worker failed")??;
+    let info = tokio::task::spawn_blocking(move || -> Result<_> {
+        let info = backend.info(&name)?;
+        if info
+            .snapshots
+            .iter()
+            .any(|snapshot| snapshot == RECEIVED_HEAD_SNAPSHOT)
+        {
+            backend
+                .destroy_snapshot(&name, RECEIVED_HEAD_SNAPSHOT)
+                .context("failed to remove the transfer snapshot from the copy")?;
+        }
+        Ok(info)
+    })
+    .await
+    .context("image copy verification worker failed")??;
 
     let expected = source.size_gb.saturating_mul(1024 * 1024 * 1024);
     if info.virtual_size != expected {
@@ -512,6 +530,136 @@ async fn register_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::image::ImageBackendInfo;
+    use std::sync::Mutex;
+
+    const COPY: &str = "pool/image-disk/windows11-copy";
+
+    /// One received volume with its snapshots.
+    struct ReceivedVolume {
+        snapshots: Mutex<Vec<String>>,
+        fail_destroy: bool,
+    }
+
+    impl ImageBackend for ReceivedVolume {
+        fn info(&self, name: &str) -> Result<ImageBackendInfo> {
+            assert_eq!(name, COPY);
+            Ok(ImageBackendInfo {
+                virtual_size: 20 * 1024 * 1024 * 1024,
+                actual_size: 0,
+                format: crate::core::image::ImageFormat::Raw,
+                backing_file: None,
+                snapshots: self.snapshots.lock().unwrap().clone(),
+            })
+        }
+        fn destroy_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
+            assert_eq!(dataset, COPY);
+            if self.fail_destroy {
+                bail!("snapshot is busy");
+            }
+            self.snapshots
+                .lock()
+                .unwrap()
+                .retain(|existing| existing != snapshot);
+            Ok(())
+        }
+        fn exists(&self, _: &str) -> Result<bool> {
+            unreachable!()
+        }
+        fn verify(&self, _: &str) -> Result<bool> {
+            unreachable!()
+        }
+        fn create_volume(&self, _: &str, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn destroy(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn rename(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn clone_image(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn create_snapshot(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn rollback_snapshot(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn resize(&self, _: &str, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn import_raw(&self, _: &std::path::Path, _: &str, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn set_os_type(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn image_parent(&self) -> Result<String> {
+            unreachable!()
+        }
+    }
+
+    async fn register(
+        snapshots: &[&str],
+        fail_destroy: bool,
+    ) -> (Result<Image>, Vec<String>, usize) {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let volume = Arc::new(ReceivedVolume {
+            snapshots: Mutex::new(snapshots.iter().map(|name| name.to_string()).collect()),
+            fail_destroy,
+        });
+        let backend: Arc<dyn ImageBackend> = volume.clone();
+        let now = Utc::now();
+        let source = Image {
+            id: "source".into(),
+            name: "pool/image-disk/windows11".into(),
+            kind: ImageKind::Master,
+            os_type: crate::core::image::OsType::Windows,
+            size_gb: 20,
+            path: "/dev/zvol/pool/image-disk/windows11".into(),
+            format: crate::core::image::ImageFormat::Raw,
+            status: "ready".into(),
+            description: None,
+            parent_id: None,
+            source_snapshot: None,
+            checksum: None,
+            is_default: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let result = register_copy(&pool, &backend, &source, COPY).await;
+        let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM images WHERE name = ?")
+            .bind(COPY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let left = volume.snapshots.lock().unwrap().clone();
+        (result, left, records as usize)
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_published_without_the_transfer_snapshot() {
+        let (result, left, records) = register(&["--head--"], false).await;
+        assert_eq!(result.unwrap().name, COPY);
+        assert!(left.is_empty());
+        assert_eq!(records, 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_transfer_snapshot_is_removed_from_a_copy() {
+        let (result, left, _) = register(&["installed", "--head--"], false).await;
+        result.unwrap();
+        assert_eq!(left, ["installed"]);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_keeps_its_transfer_snapshot_is_not_published() {
+        let (result, _, records) = register(&["--head--"], true).await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("snapshot is busy"));
+        assert_eq!(records, 0);
+    }
 
     fn job(id: &str, state: CopyState) -> CopyJob {
         CopyJob {
