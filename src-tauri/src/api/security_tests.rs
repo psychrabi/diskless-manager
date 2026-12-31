@@ -975,6 +975,49 @@ async fn super_status_shows_the_windows_sessions_boot_nic_observation() {
             "service": "e2fexpress", "network_boot_enabled": false, "reported_at": reported_at
         })
     );
+
+    let status = get_status().await;
+    assert_eq!(status["installation_pending"], false);
+    assert_eq!(status["session"]["boot_verified_at"], json!(null));
+    // The maintenance client only lends its disk; another PC runs the check.
+    sqlx::query("UPDATE clients SET ip = '192.0.2.11' WHERE id = 'check-client'")
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+    insert_report_client(&state.db_pool, "test-pc", 2, None).await;
+    let add_verification = |id: &'static str, created_at: &'static str| {
+        sqlx::query("INSERT INTO installation_sessions (id, client_id, kind, recipe, source_ip, firmware, config_json, published_image_id, state, created_at, updated_at) VALUES (?, 'test-pc', 'factory', 'windows', '192.0.2.2', 'uefi', '{\"super_client_id\":\"check-client\",\"super_session_id\":\"super\"}', 'image', 'published', ?, ?)")
+            .bind(id).bind(created_at).bind(created_at).execute(&state.db_pool)
+    };
+    add_verification("first", "2026-12-10T08:02:00Z")
+        .await
+        .unwrap();
+    let status = get_status().await;
+    assert_eq!(status["installation_pending"], true);
+    assert_eq!(status["session"]["boot_verified_at"], json!(null));
+
+    let verified_at = "2026-12-10T08:05:00Z";
+    sqlx::query("UPDATE installation_sessions SET closed_at = ?")
+        .bind(verified_at)
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+    let status = get_status().await;
+    assert_eq!(status["installation_pending"], false);
+    assert_eq!(status["session"]["boot_verified_at"], verified_at);
+
+    // A newer verification that did not pass replaces the earlier result.
+    add_verification("second", "2026-12-10T08:10:00Z")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE installation_sessions SET state = 'completed', closed_at = 'later' WHERE id = 'second'")
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_status().await["session"]["boot_verified_at"],
+        json!(null)
+    );
 }
 
 #[tokio::test]

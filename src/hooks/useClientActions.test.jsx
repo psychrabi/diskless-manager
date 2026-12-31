@@ -69,6 +69,35 @@ it("shows a missing network boot flag before confirming Save", async () => {
   expect(mocks.saveSuper).not.toHaveBeenCalled();
 });
 
+it("reports a passed boot verification instead of a missing NIC check before Save", async () => {
+  const { result } = renderHook(() => useClientActions());
+  const client = { id: "client-1", name: "PC001", status: "Offline" };
+  const session = { state: "active", boot_nic_check: null };
+
+  await act(() => result.current.saveSuper(client, { session }));
+  expect(mocks.confirm.mock.calls[0][0].description).toContain("This session has no boot NIC check");
+
+  await act(() => result.current.saveSuper(client, { session: { ...session, boot_verified_at: "2026-12-10T08:05:00Z" } }));
+  const { description } = mocks.confirm.mock.calls[1][0];
+  expect(description).toContain("Windows boot verification passed at");
+  expect(description).toContain("Changes made after that are not verified.");
+  expect(description).not.toContain("no boot NIC check");
+});
+
+it("blocks Super actions while an Image Factory session uses the disk", async () => {
+  const { result } = renderHook(() => useClientActions());
+  const client = { id: "client-1", name: "PC001", status: "Offline" };
+  const active = { installation_pending: true, session: { state: "active" } };
+
+  await act(() => result.current.saveSuper(client, active));
+  await act(() => result.current.discardSuper(client, active));
+  await act(() => result.current.startSuper(client, false, { installation_pending: true, session: null }));
+
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(mocks.error).toHaveBeenCalledTimes(3);
+  expect(mocks.error).toHaveBeenLastCalledWith("Client Management", expect.stringContaining("open Image Factory session"));
+});
+
 it("confirms discard and calls the lifecycle API", async () => {
   const { result } = renderHook(() => useClientActions());
 

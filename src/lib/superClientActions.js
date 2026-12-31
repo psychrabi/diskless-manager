@@ -9,7 +9,9 @@ export function getSuperActionState(client, status) {
   const isManagedSuper = Boolean(session && sessionState !== "completed");
   const isOnline = isOnlineStatus(client?.status);
   const hasPendingRecovery = Boolean(client?.recovery_required || status?.storage_recovery);
-  const canChange = Boolean(client && !isOnline && !client.mutation_state && !hasPendingRecovery);
+  // An open image verification borrows the working disk until it is closed.
+  const isDiskReserved = Boolean(status?.installation_pending);
+  const canChange = Boolean(client && !isOnline && !client.mutation_state && !hasPendingRecovery && !isDiskReserved);
   const retrySave = sessionState === "recoveryrequired" && session?.resume_state === "saving";
   const retryDiscard = sessionState === "recoveryrequired" && session?.resume_state === "discarding";
 
@@ -20,6 +22,7 @@ export function getSuperActionState(client, status) {
     isManagedSuper,
     isOnline,
     hasPendingRecovery,
+    isDiskReserved,
     retrySave,
     retryDiscard,
     canStart: canChange && !isLegacySuper && !isManagedSuper,

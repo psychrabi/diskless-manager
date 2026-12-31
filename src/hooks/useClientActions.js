@@ -7,6 +7,7 @@ import { isOnlineStatus } from "@/lib/clientStatus";
 import { getSuperActionState } from "@/lib/superClientActions";
 
 const TITLE = "Client Management";
+const DISK_RESERVED = "An open Image Factory session is using this client's disk. Finish it or clear its recovery first.";
 const describeError = (error) => error?.message || String(error);
 
 // Whether the client's group would put its own snapshot back at the next boot.
@@ -36,11 +37,14 @@ function saveDescription(client, session) {
   const previousDisk = client.keep_writeback === false
     ? "The client's previous disk is deleted."
     : "The client starts on a fresh disk; its previous one, with its own changes, is kept.";
-  const description = [publication, previousDisk, rolloutDescription(client, session.rollout)]
+  let description = [publication, previousDisk, rolloutDescription(client, session.rollout)]
     .filter(Boolean)
     .join(" ");
   const check = session.boot_nic_check;
-  if (check === null) {
+  if (session.boot_verified_at) {
+    const verifiedAt = new Date(session.boot_verified_at).toLocaleString();
+    description += ` Windows boot verification passed at ${verifiedAt}. Changes made after that are not verified.`;
+  } else if (check === null) {
     return `${description} This session has no boot NIC check. After driver changes, run diskless-windows-servicer.exe check-boot-nic before shutting down the Super Client.`;
   }
   if (!check) return description;
@@ -178,8 +182,9 @@ export function useClientActions({ refresh, openEdit, openPower } = {}) {
       },
       async startSuper(client, verificationOnly = false, status) {
         if (!client) return;
-        if (!getSuperActionState(client, status).canStart) {
-          showError(TITLE, "Client must be offline with no open Super session, pending mutation, or recovery to start Super mode.");
+        const { canStart, isDiskReserved } = getSuperActionState(client, status);
+        if (!canStart) {
+          showError(TITLE, isDiskReserved ? DISK_RESERVED : "Client must be offline with no open Super session, pending mutation, or recovery to start Super mode.");
           return;
         }
         return runConfirmed({
@@ -197,11 +202,11 @@ export function useClientActions({ refresh, openEdit, openPower } = {}) {
       },
       async saveSuper(client, status) {
         if (!client) return;
-        const { session, retrySave, canSave } = getSuperActionState(client, status);
+        const { session, retrySave, canSave, isDiskReserved } = getSuperActionState(client, status);
         if (!canSave) {
           showError(TITLE, session?.verification_only
             ? "Verification-only sessions cannot be saved."
-            : "Save is available only for an offline client with an active Super session or a matching pending operation.");
+            : isDiskReserved ? DISK_RESERVED : "Save is available only for an offline client with an active Super session or a matching pending operation.");
           return;
         }
         const snapshotRequired = !retrySave;
@@ -233,9 +238,9 @@ export function useClientActions({ refresh, openEdit, openPower } = {}) {
       },
       async discardSuper(client, status) {
         if (!client) return;
-        const { session, retryDiscard, canDiscard } = getSuperActionState(client, status);
+        const { session, retryDiscard, canDiscard, isDiskReserved } = getSuperActionState(client, status);
         if (!canDiscard) {
-          showError(TITLE, "Discard is available only for an offline client with an active Super session or a matching pending operation.");
+          showError(TITLE, isDiskReserved ? DISK_RESERVED : "Discard is available only for an offline client with an active Super session or a matching pending operation.");
           return;
         }
         return runConfirmed({

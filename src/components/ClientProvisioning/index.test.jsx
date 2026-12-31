@@ -477,6 +477,37 @@ describe("Client provisioning page", () => {
     }
   });
 
+  it("does not ask for power on until the verification disk is ready", async () => {
+    const user = userEvent.setup();
+    api.list.mockResolvedValue([installation("saving", 88, { kind: "factory", recipe: "windows" })]);
+    renderPage();
+    await selectClient(user);
+
+    expect(await screen.findByText("Preparing the verification disk. Do not power on PC001 yet.")).toBeInTheDocument();
+    expect(screen.queryByText(/^Power on PC001/)).not.toBeInTheDocument();
+  });
+
+  it("follows recovery cleanup until the session closes, then stops polling", async () => {
+    vi.useFakeTimers();
+    try {
+      api.list.mockResolvedValue([installation("verification_failed")]);
+      renderPage();
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText("Client"), { target: { value: client.id } });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      api.list.mockResolvedValue([installation("completed", 100, { closed_at: "now", cleanup_state: "complete" })]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(screen.getByText(/completed · 100%/)).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const loads = api.list.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+      expect(api.list.mock.calls.length).toBe(loads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps clear history disabled until a closed session has complete cleanup and no pending assignment", async () => {
     const user = userEvent.setup();
     api.list.mockResolvedValue([

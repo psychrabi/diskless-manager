@@ -111,7 +111,7 @@ export const ContextMenu = ({
   if (!isOpen || !targetClient) return null;
 
   const {
-    session, sessionState, isOnline, isLegacySuper, isManagedSuper, hasPendingRecovery,
+    session, sessionState, isOnline, isLegacySuper, isManagedSuper, hasPendingRecovery, isDiskReserved,
     retrySave, retryDiscard, canSave, canDiscard, canStart,
   } = getSuperActionState(targetClient, superStatus);
   const isSuper = !isLegacySuper && (isManagedSuper || (superStatus == null && isSuperClient(targetClient)));
@@ -179,6 +179,7 @@ export const ContextMenu = ({
                   {session?.verification_only && <p className="mt-1">Verification only · changes are disposable</p>}
                   {targetClient.use_game_disk && <p className="mt-1">Use game disk stays enabled; its LUN is temporarily unmapped.</p>}
                   {hasPendingRecovery && <p className="mt-1 text-destructive">Client storage recovery is pending; retry recovery before finishing this session.</p>}
+                  {isDiskReserved && <p className="mt-1">An open Image Factory session is using this disk. Finish it before saving or discarding.</p>}
                 </div>
                 <MenuItem
                   icon={History}
@@ -209,6 +210,7 @@ export const ContextMenu = ({
                   onClick={() => canStartNormal && handleAction(actions.startSuper, false, superStatus)}
                 />
                 {!superLoading && !superError && hasPendingRecovery && <p className="px-3 pb-2 text-xs text-destructive">Client storage recovery is pending; retry recovery before starting a session.</p>}
+                {!superLoading && !superError && isDiskReserved && <p className="px-3 pb-2 text-xs text-muted-foreground">An open Image Factory session is using this client. Finish it before starting a session.</p>}
                 {!superLoading && superError && <p className="px-3 pb-2 text-xs text-destructive">Unable to load Super-session status. Reopen the menu to retry.</p>}
                 {!superLoading && !superError && !hasReadyAssignment && <p className="px-3 pb-2 text-xs text-muted-foreground">An assigned ready image revision is required.</p>}
               </>

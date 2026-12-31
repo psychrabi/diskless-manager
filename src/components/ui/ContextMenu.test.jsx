@@ -99,6 +99,14 @@ it("allows a ready direct image assignment without a snapshot to start Super", (
   expect(screen.getByRole("button", { name: "Start Super session" })).toBeEnabled();
 });
 
+it("disables Save and Discard while an Image Factory session uses the working disk", () => {
+  const client = { id: "c1", name: "PC001", ip: "192.0.2.1", mac: "02:00:00:00:00:01", status: "Offline", master: "tank/image/windows" };
+  show(client, { superStatus: { installation_pending: true, session: { state: "active", verification_only: false } } });
+  expect(screen.getByRole("button", { name: "Save Super Changes" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Discard Super Changes" })).toBeDisabled();
+  expect(screen.getByText(/open Image Factory session is using this disk/)).toBeInTheDocument();
+});
+
 it("shows session state and prevents saving a verification-only session while retaining game-disk preference", () => {
   const client = { id: "c1", name: "PC001", ip: "192.0.2.1", mac: "02:00:00:00:00:01", status: "Offline", master: "tank/image/windows", snapshot: "tank/image/windows@clean", use_game_disk: true };
   show(client, { superStatus: { session: { state: "active", verification_only: true } } });

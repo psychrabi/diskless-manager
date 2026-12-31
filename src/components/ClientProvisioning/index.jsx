@@ -32,9 +32,6 @@ const recipes = [
 ];
 const factoryPhases = ["Prepare", "Install", "Adapt", "Save", "Verify", "Publish"];
 const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2, saving: 3, verifying: 4, published: 5 };
-// States worth polling for: installers and hardware-identity capture still in
-// flight. Terminal states stop the poll instead of refreshing forever.
-const activeInstallStates = new Set(["preparing", "waiting", "installing", "adapting", "saving", "verifying", "manual"]);
 const activeIdentityStates = new Set(["preparing", "applying", "deleting"]);
 const canClearSession = (session) =>
   Boolean(session?.closed_at) &&
@@ -150,13 +147,13 @@ export default function ClientProvisioning() {
       if (notify && isCurrent()) toastError("Client provisioning", err.message || "Could not load client operations.");
     } finally { if (isCurrent()) setLoading(false); }
   }, [clientId, toastError]);
-  // Poll only while the selected client has work in flight; a selected but
-  // idle client must not issue two requests every five seconds.
+  // Poll until every session is closed: recovery cleanup can outlast the
+  // request that started it. A selected but idle client must not issue two
+  // requests every five seconds.
   const hasActiveWork = useMemo(
     () =>
       consoleId !== null ||
-      sessions.some(({ session, super_client_id }) => activeInstallStates.has(session?.state) ||
-        (super_client_id && session?.state === "published" && !session.closed_at && !session.error)) ||
+      sessions.some(({ session }) => session && !session.closed_at) ||
       activeIdentityStates.has(identity?.cache?.state),
     [consoleId, sessions, identity]
   );
@@ -177,9 +174,10 @@ export default function ClientProvisioning() {
   const run = async (action, message, question) => {
     if (question && !await confirm({ title: question.title, description: question.description, confirmText: "Continue", confirmVariant: question.destructive ? "destructive" : "default" })) return;
     setBusy(true);
-    try { await action(); success("Client provisioning", message); await load(); }
+    try { await action(); success("Client provisioning", message); }
     catch (err) { toastError("Client provisioning", err.message || "The operation failed."); }
-    finally { setBusy(false); }
+    // A failed or timed-out request can still have changed the session.
+    finally { await load(); setBusy(false); }
   };
   const chooseClient = (id) => {
     loadGeneration.current += 1;
@@ -529,9 +527,9 @@ export default function ClientProvisioning() {
                         )}
                         {session.kind === "factory" && <p className="break-all font-mono-data text-xs text-muted-foreground">Image: {session.image_name || "preparing"} · Verification attempt: {session.attempt} · Cleanup: {session.cleanup_state}</p>}
                         {session.state === "verifying" && <p className="text-xs">{events?.find((event) => event.state === "verifying")?.message}</p>}
-                        {session.state === "saving" && <p className="text-xs">{previousCheck?.message}</p>}
+                        {session.state === "saving" && <p className="text-xs">{previousCheck?.message || `Preparing the verification disk. Do not power on ${verificationClient.name} yet.`}</p>}
                         {session.phase_deadline && !session.closed_at && <p className="text-xs text-muted-foreground">Phase deadline: {new Date(session.phase_deadline).toLocaleString()}</p>}
-                        {(session.state === "verifying" || (session.state === "saving" && !previousCheck)) && !isOnlineStatus(verificationClient?.status) && <p role="status" className="rounded-lg border border-info/20 bg-info/5 p-2.5 text-xs text-info">Power on {verificationClient.name} so it can PXE boot and report the verification result.</p>}
+                        {session.state === "verifying" && !isOnlineStatus(verificationClient?.status) && <p role="status" className="rounded-lg border border-info/20 bg-info/5 p-2.5 text-xs text-info">Power on {verificationClient.name} so it can PXE boot and report the verification result.</p>}
                         {super_client_id && session.state === "published" && <p className="text-xs">{session.closed_at ? "Verification passed. Publish from the maintenance client with Super Save." : "Verification passed. Shut down the verification client to finish cleanup."}</p>}
                         {!super_client_id && session.published_image_id && <p className="break-all text-[12px] text-foreground">Published image: {session.image_name || session.published_image_id} · Assignment: {session.assignment_state}{session.assignment_error ? ` — ${session.assignment_error}` : ""}</p>}
                         {session.error && <p className="text-[12px] text-destructive">{session.error}</p>}

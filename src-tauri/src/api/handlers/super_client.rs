@@ -16,9 +16,12 @@ use crate::{
     api::error::{api_error, ApiResult},
     application::{client_groups, super_client_service::SuperSessionConflict},
     domain::ClientId,
-    persistence::repositories::installer_media::{
-        BootVerification, InstallerMedia, InstallerMediaType, SuperImageReserved,
-        SuperMasterShared, SuperSessionState,
+    persistence::repositories::{
+        installation::InstallationRepository,
+        installer_media::{
+            BootVerification, InstallerMedia, InstallerMediaType, SuperImageReserved,
+            SuperMasterShared, SuperSessionState,
+        },
     },
     state::AppState,
     types::Claims,
@@ -452,6 +455,12 @@ pub async fn super_status(
                 "Unable to read session status",
             )
         })?;
+    let installations = InstallationRepository::new(state.db_pool.clone());
+    let installation_pending = installations
+        .active(&id)
+        .await
+        .map_err(|error| safe_error(&error))?
+        .is_some();
     let value = if let Some(s) = session {
         let mut value = json!({"id":s.id,"client_id":s.client_id,"prior_image_id":s.prior_image_id,"prior_snapshot":s.prior_snapshot,"installer_media_id":s.installer_media_id,"verification_only":s.verification_only,"direct_master":s.master_checkpoint().is_some(),"isolated":s.isolated_base().is_some(),"state":format!("{:?}",s.state).to_lowercase(),"resume_state":s.resume_state.map(|state| state.as_str()),"created_at":s.created_at,"updated_at":s.updated_at});
         if let (false, Some(master)) = (s.verification_only, master.as_deref()) {
@@ -460,6 +469,10 @@ pub async fn super_status(
                 .map_err(|error| safe_error(&error.into()))?);
         }
         if s.state == SuperSessionState::Active && !s.verification_only {
+            value["boot_verified_at"] = json!(installations
+                .super_verified_at(&s.id)
+                .await
+                .map_err(|error| safe_error(&error))?);
             let check = state
                 .application
                 .super_sessions
@@ -485,7 +498,7 @@ pub async fn super_status(
         Value::Null
     };
     Ok(Json(
-        json!({"client_id":id,"mode":mode,"legacy":mode == "super" && value.is_null(),"session":value}),
+        json!({"client_id":id,"mode":mode,"legacy":mode == "super" && value.is_null(),"installation_pending":installation_pending,"session":value}),
     ))
 }
 

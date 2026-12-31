@@ -157,6 +157,18 @@ impl InstallationRepository {
         .fetch_optional(&self.pool)
         .await?)
     }
+    /// When the latest boot verification of this Super session passed. The
+    /// working disk is reserved until the verification closes, so later
+    /// changes to it are not covered. `None` if the latest one did not pass.
+    pub async fn super_verified_at(&self, super_session_id: &str) -> Result<Option<String>> {
+        let latest: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT CASE WHEN state='published' THEN closed_at END FROM installation_sessions WHERE json_extract(config_json,'$.super_session_id')=? ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(super_session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(latest.flatten())
+    }
     /// Every open session whose client may currently be running WinPE.
     pub async fn running_windows_sessions(&self) -> Result<Vec<InstallationSession>> {
         Ok(sqlx::query_as(&format!(

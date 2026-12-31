@@ -32,6 +32,7 @@ const ClientManagement = () => {
     clientsError,
     fetchClients,
     fetchImages,
+    fetchMasters,
     masters,
     loading,
   } = useAppStore(
@@ -40,6 +41,7 @@ const ClientManagement = () => {
       clientsError: state.clientsError,
       fetchClients: state.fetchClients,
       fetchImages: state.fetchImages,
+      fetchMasters: state.fetchMasters,
       masters: state.masters,
       loading: state.loading,
     })),
@@ -95,13 +97,16 @@ const ClientManagement = () => {
 
   // refreshData callback for actions
   const refreshData = useCallback(async () => {
-    await Promise.all([fetchClients(), fetchImages()]);
-  }, [fetchClients, fetchImages]);
+    // Saving a Super session adds a snapshot, which the image list carries.
+    await Promise.all([fetchClients(), fetchImages(), fetchMasters()]);
+  }, [fetchClients, fetchImages, fetchMasters]);
 
   const openEdit = useCallback((client) => {
+    // Snapshots may have been published since this page loaded its images.
+    void fetchMasters();
     setClient(client);
     setIsModalOpen(true);
-  }, []);
+  }, [fetchMasters]);
   const openPower = useCallback((client, operation) => {
     setClient(client);
     setPowerAction(operation);

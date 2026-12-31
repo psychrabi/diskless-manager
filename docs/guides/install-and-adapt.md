@@ -51,8 +51,9 @@ before resetting it.
    maintenance client, and select any additional UEFI PCs to check. Select
    **Install Diskless Client tools on the working disk** to include the tools
    in the same release.
-3. Boot the selected PC into WinPE. It prepares the boot NIC and Windows
-   reporter on the existing Super working disk. Cold-boot each test PC when
+3. Boot the selected PC into WinPE and click **Connect and service Windows
+   image**. WinPE prepares the boot NIC and Windows reporter on the existing
+   Super working disk. When it finishes, cold-boot each test PC when
    the session names it, then shut it down. Each check uses a disposable clone
    of the same verification snapshot.
 4. After all checks and cleanup finish, use **Super Save** on the maintenance
