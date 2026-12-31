@@ -19,6 +19,7 @@ const { api, store, toast, confirm } = vi.hoisted(() => ({
     inventory: vi.fn(),
     serverBuild: vi.fn(),
     startServerBuild: vi.fn(),
+    editions: vi.fn(),
   },
   store: { clients: [] },
   toast: { success: vi.fn(), error: vi.fn() },
@@ -46,7 +47,7 @@ vi.mock("@/api/modules/images", () => ({ getStorageOrderedSnapshots: vi.fn().moc
   { id: "not-ready", name: "pool/draft", os_type: "windows", status: "draft", snapshots: [] },
   { id: "linux", name: "pool/linux", os_type: "linux", status: "ready", snapshots: [] },
 ]) }));
-vi.mock("@/api/modules/installerMedia", () => ({ listInstallerMedia: vi.fn().mockResolvedValue([{ id: "media-1", display_name: "Ubuntu ISO", media_type: "linux_iso", validation_state: "valid" }, { id: "media-win", display_name: "Windows ISO", media_type: "windows_iso", validation_state: "valid" }]) }));
+vi.mock("@/api/modules/installerMedia", () => ({ listWindowsEditions: api.editions, listInstallerMedia: vi.fn().mockResolvedValue([{ id: "media-1", display_name: "Ubuntu ISO", media_type: "linux_iso", validation_state: "valid" }, { id: "media-win", display_name: "Windows ISO", media_type: "windows_iso", validation_state: "valid" }]) }));
 // A stable fetchClients identity keeps the mount effect from re-running each render.
 vi.mock("@/store/useAppStore", () => {
   const fetchClients = vi.fn().mockResolvedValue([]);
@@ -110,6 +111,7 @@ beforeEach(() => {
   confirm.mockResolvedValue(true);
   api.list.mockResolvedValue([]);
   api.serverBuild.mockResolvedValue({ unavailable: null, client_id: null });
+  api.editions.mockResolvedValue([{ index: 1, name: "Windows 11 Home" }, { index: 6, name: "Windows 11 Pro" }]);
   api.identity.mockResolvedValue({ profile: null, cache: null });
     api.start.mockResolvedValue({ id: "session-ready", state: "waiting", progress: 0 });
   api.preview.mockResolvedValue({ files: { "user-data": "hostname: preview-pc\n", "meta-data": "instance-id: preview\n" } });
@@ -137,12 +139,29 @@ describe("Building on this server", () => {
     await user.type(screen.getByLabelText("Published image name"), "win11-lab");
     expect(create).toBeDisabled();
     await user.type(screen.getByLabelText("Size in GiB"), "64");
+    const editions = await screen.findByRole("option", { name: "Windows 11 Pro" });
+    await user.selectOptions(screen.getByLabelText("Windows edition"), editions);
     await user.click(create);
-    expect(api.startServerBuild).toHaveBeenCalledWith({ media_id: "media-win", image_name: "win11-lab", size_gb: 64 });
+    expect(api.editions).toHaveBeenCalledWith("media-win");
+    expect(api.startServerBuild).toHaveBeenCalledWith({ media_id: "media-win", image_name: "win11-lab", size_gb: 64, windows_image_index: 6 });
     expect(api.start).not.toHaveBeenCalled();
     expect(await screen.findByText(/Windows installation: installing · 35%/)).toBeInTheDocument();
     expect(api.list).toHaveBeenCalledWith("vm-1");
     expect(screen.queryByLabelText("Published image name")).not.toBeInTheDocument();
+  });
+
+  it("installs the first edition when the ISO cannot be read", async () => {
+    const user = userEvent.setup();
+    api.editions.mockRejectedValue(new Error("unreadable"));
+    api.startServerBuild.mockResolvedValue({ client_id: "vm-1" });
+    renderPage();
+    await user.selectOptions(screen.getByLabelText("Client"), screen.getByRole("option", { name: option }));
+    await user.selectOptions(screen.getByLabelText("Installer media"), await screen.findByRole("option", { name: /Windows ISO/ }));
+    await user.type(screen.getByLabelText("Published image name"), "win11-lab");
+    await user.type(screen.getByLabelText("Size in GiB"), "64");
+    expect(await screen.findByText(/could not be read, so the first one is installed/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Create verified image" }));
+    expect(api.startServerBuild).toHaveBeenCalledWith({ media_id: "media-win", image_name: "win11-lab", size_gb: 64 });
   });
 
   it("explains why this server cannot build", async () => {

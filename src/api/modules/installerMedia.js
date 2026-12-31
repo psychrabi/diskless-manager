@@ -12,6 +12,10 @@ export function uploadInstallerMedia({ displayName, mediaType, file, onProgress 
   return apiUpload("/api/installer-media/upload", body, { onProgress });
 }
 
+export function listWindowsEditions(id) {
+  return apiRequest(`/api/installer-media/${encodeURIComponent(id)}/windows-editions`);
+}
+
 export function setDefaultInstallerMedia(id) {
   return apiRequest(`/api/installer-media/${encodeURIComponent(id)}/default`, { method: "POST" });
 }

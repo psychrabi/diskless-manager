@@ -106,6 +106,15 @@ impl InstallationSession {
             .and_then(|config| config["raw_capture_source"].as_str().map(str::to_owned))
     }
 
+    /// The image in `install.wim` to install; the first unless one was chosen.
+    pub fn windows_image_index(&self) -> u32 {
+        serde_json::from_str::<serde_json::Value>(&self.config_json)
+            .ok()
+            .and_then(|config| config["windows_image_index"].as_u64())
+            .and_then(|index| u32::try_from(index).ok())
+            .unwrap_or(1)
+    }
+
     pub fn captures_windows(&self) -> bool {
         self.recipe == "windows"
             && serde_json::from_str::<serde_json::Value>(&self.config_json)

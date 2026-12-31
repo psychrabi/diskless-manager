@@ -446,6 +446,7 @@ pub(crate) async fn assignment_workflow(
                     profile: None,
                     recipe: "windows".into(),
                     media_id,
+                    windows_image_index: None,
                     // The result is added to the source image, under the
                     // revision's own snapshot name.
                     image_name: None,

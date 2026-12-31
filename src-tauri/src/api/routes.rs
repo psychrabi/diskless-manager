@@ -81,8 +81,8 @@ use crate::api::handlers::{
     storage_retention::{get_retention_plan, run_retention},
     storage_spares::list_storage_spares,
     super_client::{
-        delete_media, discard_super, enter_super, list_media, record_verification, save_super,
-        set_media_default, super_status, upload_media,
+        delete_media, discard_super, enter_super, list_media, list_windows_editions,
+        record_verification, save_super, set_media_default, super_status, upload_media,
     },
     system::{
         apply_network_settings, check_dependencies, check_privileged_access, clear_cache,
@@ -562,6 +562,10 @@ fn installer_media_routes(media_body_limit: usize) -> Router<AppState> {
             post(upload_media).layer(DefaultBodyLimit::max(media_body_limit)),
         )
         .route("/api/installer-media/{id}/default", post(set_media_default))
+        .route(
+            "/api/installer-media/{id}/windows-editions",
+            get(list_windows_editions),
+        )
         .route(
             "/api/installer-media/{id}/verification",
             post(record_verification),

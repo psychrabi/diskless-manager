@@ -7,6 +7,7 @@ use crate::{
     infrastructure::pxe::{
         installation::{self, RenderContext},
         windows_client_tools,
+        windows_editions::windows_editions,
     },
     persistence::repositories::installation::{InstallationRepository, InstallationSession},
     state::AppState,
@@ -32,6 +33,9 @@ pub struct CreateInstallation {
     pub raw_capture_sparse: bool,
     #[serde(default)]
     pub media_id: String,
+    /// Edition to install from Windows media: its image number in
+    /// `install.wim`. The first one if absent.
+    pub windows_image_index: Option<u32>,
     pub image_name: Option<String>,
     pub size_gb: Option<u64>,
     pub source_image_id: Option<String>,
@@ -749,6 +753,14 @@ impl InstallationService {
             )
             .await?;
         }
+        if let (Some(index), Some(media)) = (request.windows_image_index, &media) {
+            let iso = media.managed_path.clone();
+            let editions = tokio::task::spawn_blocking(move || windows_editions(&iso)).await??;
+            ensure!(
+                editions.iter().any(|edition| edition.index == index),
+                "the Windows ISO has no edition number {index}"
+            );
+        }
         let assigned = self
             .state
             .application
@@ -866,6 +878,7 @@ impl InstallationService {
             token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             config_json: json!({"username":request.username,"password_hash":request.password_hash,
                 "profile":request.profile.as_ref(),
+                "windows_image_index":request.windows_image_index,
                 "capture_windows":request.capture_windows, "raw_capture_source":request.raw_capture_source, "raw_capture_sparse":request.raw_capture_sparse, "adapt_existing":source.is_some() || super_session.is_some(), "super_client_id":request.super_client_id, "super_verify_only":request.super_verify_only, "super_session_id":super_session.as_ref().map(|s| &s.id), "super_image_id":super_image.as_ref().map(|image| &image.id), "source_image_id":source.as_ref().map(|image| &image.id),
                 "source_image_name":source.as_ref().map(|image| &image.name), "source_snapshot":request.source_snapshot,
                 "publish_snapshot":release,
@@ -2403,6 +2416,15 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
             "raw capture requires the whole-disk name from /dev/disk/by-id"
         );
     }
+    ensure!(
+        r.windows_image_index.is_none()
+            || (r.recipe == "windows"
+                && !r.capture_windows
+                && r.raw_capture_source.is_none()
+                && r.source_image_id.is_none()
+                && r.super_client_id.is_none()),
+        "a Windows edition can be chosen only for a new Windows installation"
+    );
     if r.capture_windows {
         ensure!(
             r.recipe == "windows" && r.media_id.is_empty()
@@ -2615,6 +2637,28 @@ mod tests {
     }
 
     #[test]
+    fn an_edition_is_accepted_only_for_a_new_windows_installation() {
+        let clean = json!({"recipe":"windows", "media_id":"windows-iso", "image_name":"image",
+            "size_gb":64, "windows_image_index":6, "confirm_erase":true});
+        validate_request(&serde_json::from_value(clean.clone()).unwrap()).unwrap();
+        for changes in [
+            json!({"recipe":"interactive", "image_name":null}),
+            json!({"capture_windows":true, "media_id":""}),
+            json!({"raw_capture_source":"nvme-eui.0025380000000000"}),
+            json!({"source_image_id":"image", "source_snapshot":"gold",
+                "publish_snapshot":"next", "image_name":null, "size_gb":null}),
+            json!({"super_client_id":"owner", "image_name":null, "size_gb":null}),
+        ] {
+            let mut invalid = clean.clone();
+            for (key, value) in changes.as_object().unwrap() {
+                invalid[key] = value.clone();
+            }
+            let error = validate_request(&serde_json::from_value(invalid).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("edition"), "{changes}: {error}");
+        }
+    }
+
+    #[test]
     fn direct_super_verification_accepts_no_media_or_release_name() {
         let clean = json!({"recipe":"windows", "super_client_id":"owner",
             "super_verify_only":true, "confirm_erase":true});
@@ -2726,6 +2770,7 @@ mod tests {
             raw_capture_source: None,
             raw_capture_sparse: false,
             media_id: "media-a".into(),
+            windows_image_index: None,
             image_name: Some("factory-image".into()),
             size_gb: Some(20),
             source_image_id: None,

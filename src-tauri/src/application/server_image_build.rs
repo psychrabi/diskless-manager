@@ -52,6 +52,8 @@ pub struct ServerBuildRequest {
     pub media_id: String,
     pub image_name: String,
     pub size_gb: u64,
+    /// Edition to install; the first on the ISO if absent.
+    pub windows_image_index: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,6 +141,7 @@ impl ServerBuildService {
             "media_id": request.media_id,
             "image_name": request.image_name,
             "size_gb": request.size_gb,
+            "windows_image_index": request.windows_image_index,
             "confirm_erase": true,
         }))?;
         let client = self.register_client(&bridge).await?;
@@ -521,6 +524,7 @@ mod tests {
                 media_id: "m".into(),
                 image_name: "image".into(),
                 size_gb: 64,
+                windows_image_index: None,
             })
             .await
             .unwrap_err();

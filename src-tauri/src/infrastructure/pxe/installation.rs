@@ -442,6 +442,10 @@ impl RenderContext<'_> {
                     "$false"
                 },
             )
+            .replace(
+                "@@IMAGE_INDEX@@",
+                &self.session.windows_image_index().to_string(),
+            )
             .replace("@@IQN@@", &self.session.target_iqn)
             .replace("@@BOOT_NIC_MAC@@", self.client.mac.as_str())
             .replace(
@@ -584,6 +588,41 @@ impl RenderContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_script_applies_the_chosen_edition() {
+        let client = crate::domain::Client::create(
+            serde_json::from_value(serde_json::json!({
+                "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (config, index) in [
+            (r#"{"windows_image_index":6}"#, 6),
+            (r#"{"windows_image_index":null}"#, 1),
+            (r#"{"windows_image_index":"6; Clear-Disk"}"#, 1),
+            ("{}", 1),
+        ] {
+            let session = InstallationSession {
+                recipe: "windows".into(),
+                config_json: config.into(),
+                ..Default::default()
+            };
+            let script = RenderContext {
+                session: &session,
+                base: "http://boot",
+                api: "http://installer",
+                server: "192.0.2.1",
+                client: &client,
+                username: "",
+                password_hash: "",
+                profile: None,
+            }
+            .windows_script();
+            assert!(script.contains(&format!("$ImageIndex = {index}\n")));
+            assert!(script.contains("\"/Index:$ImageIndex\""));
+        }
+    }
     #[test]
     fn windows_render_uses_only_persisted_literal_boolean() {
         let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({

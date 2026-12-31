@@ -16,6 +16,7 @@ mod windows_acl;
 pub mod windows_boot_arming;
 pub mod windows_client_tools;
 pub mod windows_driver_injection;
+pub mod windows_editions;
 pub mod windows_image_preparation;
 pub mod windows_inf;
 pub mod windows_iscsi_servicing;

@@ -16,6 +16,7 @@ use crate::{
     api::error::{api_error, ApiResult},
     application::{client_groups, super_client_service::SuperSessionConflict},
     domain::ClientId,
+    infrastructure::pxe::windows_editions::{windows_editions, WindowsEdition},
     persistence::repositories::{
         installation::InstallationRepository,
         installer_media::{
@@ -262,6 +263,40 @@ pub async fn upload_media(
         )),
         Err(UploadCoordinationError::Service(error)) => Err(safe_error(&error)),
     }
+}
+
+/// The Windows editions an administrator can install from this ISO.
+pub async fn list_windows_editions(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<WindowsEdition>>> {
+    admin(&claims)?;
+    let media = state
+        .application
+        .installer_media
+        .get(&id)
+        .await
+        .map_err(|e| safe_error(&e))?
+        .ok_or_else(|| reply(StatusCode::NOT_FOUND, "Installer media not found"))?;
+    if media.media_type != InstallerMediaType::WindowsIso {
+        return Err(reply(
+            StatusCode::BAD_REQUEST,
+            "Only Windows installer media has Windows editions",
+        ));
+    }
+    tokio::task::spawn_blocking(move || windows_editions(&media.managed_path))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|editions| editions)
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(media_id = id, error = %format_args!("{error:#}"), "could not list Windows editions");
+            reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Could not read the Windows editions on this ISO",
+            )
+        })
 }
 
 pub async fn set_media_default(

@@ -9,6 +9,7 @@ $ExpectedBytes = [UInt64]'@@BYTES@@'
 $AdaptExisting = @@ADAPT_EXISTING@@
 $CaptureWindows = @@CAPTURE_WINDOWS@@
 $RawCapture = @@RAW_CAPTURE@@
+$ImageIndex = @@IMAGE_INDEX@@
 $Portal = '@@PORTAL@@'
 $InitiatorIqn = '@@INITIATOR@@'
 $ChapUser = '@@CHAP_USER@@'
@@ -985,7 +986,7 @@ try {
         Run 'dism.exe' @('/Capture-Image',"/ImageFile:$ImagePath","/CaptureDir:$($CaptureSource.Root)",'/Name:Captured Windows','/Compress:fast',"/ScratchDir:$Scratch",'/Verify')
         Report 'installing' 50 'Applying the captured Windows volume to the private draft'
     } else {
-        Report 'installing' 35 'Assigned target partitioned; downloading and applying Windows image index 1'
+        Report 'installing' 35 ('Assigned target partitioned; downloading and applying Windows image index ' + $ImageIndex)
         $ImagePath = Join-Path $WindowsRoot 'install.wim'
         $Scratch = Join-Path $WindowsRoot 'dism-scratch'
         New-Item -ItemType Directory -Path $Scratch -Force | Out-Null
@@ -995,7 +996,7 @@ try {
         $Received = (Get-Item -LiteralPath $ImagePath).Length
         if ($Received -ne $ImageBytes) { throw "install.wim download is incomplete: $Received of $ImageBytes bytes" }
     }
-    Run 'dism.exe' @('/Apply-Image',"/ImageFile:$ImagePath",'/Index:1',"/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch",'/Verify')
+    Run 'dism.exe' @('/Apply-Image',"/ImageFile:$ImagePath","/Index:$ImageIndex","/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch",'/Verify')
     # The staged image and DISM scratch are not part of the installed system.
     Remove-Item $ImagePath -Force
     Remove-Item $Scratch -Recurse -Force

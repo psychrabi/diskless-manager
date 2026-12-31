@@ -16,7 +16,7 @@ Publishing leaves the client's existing assignment in place by default. If **Ass
 
 ## Build a Windows image without a client
 
-In **Image factory**, choose **This server (temporary virtual machine)** instead of a client, select a Windows ISO, and enter the image name and size. The server registers a temporary client, installs Windows on a private draft in a virtual machine, and boots the result once before publishing it. It switches the virtual machine on and off by itself, and removes it and the temporary client when the build closes. One build can run at a time.
+In **Image factory**, choose **This server (temporary virtual machine)** instead of a client, select a Windows ISO and its **Windows edition**, and enter the image name and size. The server registers a temporary client, installs Windows on a private draft in a virtual machine, and boots the result once before publishing it. It switches the virtual machine on and off by itself, and removes it and the temporary client when the build closes. One build can run at a time.
 
 The server needs:
 

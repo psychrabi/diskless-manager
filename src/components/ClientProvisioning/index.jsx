@@ -14,7 +14,7 @@ import {
   removeHardwareIdentity, requestHardwareInventory, getServerBuild, startServerBuild,
 } from "@/api/modules/clientProvisioning";
 import { getStorageOrderedSnapshots, listMasters } from "@/api/modules/images";
-import { listInstallerMedia } from "@/api/modules/installerMedia";
+import { listInstallerMedia, listWindowsEditions } from "@/api/modules/installerMedia";
 import { ArrowRight, CheckCircle2, Circle, Disc3, HardDrive, MonitorCheck } from "lucide-react";
 import WinPeConsole from "./WinPeConsole";
 import { cn } from "@/lib/utils";
@@ -61,6 +61,8 @@ export default function ClientProvisioning() {
   const [sourceSnapshot, setSourceSnapshot] = useState("");
   const [media, setMedia] = useState([]);
   const [mediaId, setMediaId] = useState("");
+  const [editions, setEditions] = useState(null);
+  const [edition, setEdition] = useState("");
   const [imageName, setImageName] = useState("");
   const [sizeGb, setSizeGb] = useState("");
   const [rawSource, setRawSource] = useState("");
@@ -100,6 +102,19 @@ export default function ClientProvisioning() {
     });
     return () => { cancelled = true; };
   }, [adapting, sourceImageId, toastError]);
+  const editionMediaId = recipe === "windows" && media.find((item) => item.id === mediaId)?.media_type === "windows_iso" ? mediaId : "";
+  const currentEditions = editionMediaId && editions?.mediaId === editionMediaId ? editions : null;
+  useEffect(() => {
+    if (!editionMediaId) return;
+    let cancelled = false;
+    listWindowsEditions(editionMediaId).then((items) => {
+      if (cancelled) return;
+      setEditions({ mediaId: editionMediaId, items });
+      setEdition(String(items[0]?.index ?? ""));
+    }).catch(() => { if (!cancelled) setEditions({ mediaId: editionMediaId, items: [] }); });
+    return () => { cancelled = true; };
+  }, [editionMediaId]);
+  const editionPayload = currentEditions?.items.length ? { windows_image_index: Number(edition) } : {};
   const linux = ["ubuntu", "rhel", "fedora", "debian"].includes(recipe);
   const updateProfile = (field, value) => setProfile((current) => ({ ...current, [field]: value }));
   const profilePayload = () => {
@@ -123,6 +138,7 @@ export default function ClientProvisioning() {
     return {
       recipe: superMaintenance || adapting || capturing || rawCapturing ? "windows" : recipe,
       ...(capturing ? { capture_windows: true } : { media_id: directVerification ? "" : mediaId }),
+      ...editionPayload,
       ...(rawCapturing ? { raw_capture_source: rawSource.trim(), ...(sparseCapture ? { raw_capture_sparse: true } : {}) } : {}),
       ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}),
       // An adaptation names the snapshot it adds; a fresh install names an image.
@@ -233,7 +249,7 @@ export default function ClientProvisioning() {
     })) return;
     setBusy(true);
     try {
-      const { client_id } = await startServerBuild({ media_id: mediaId, image_name: imageName, size_gb: Number(sizeGb) });
+      const { client_id } = await startServerBuild({ media_id: mediaId, image_name: imageName, size_gb: Number(sizeGb), ...editionPayload });
       setServerBuild({ unavailable: null, client_id });
       chooseClient(client_id);
       void fetchClients();
@@ -262,7 +278,7 @@ export default function ClientProvisioning() {
   const validMedia = directVerification || (rawCapturing
     ? rawSource.trim() && media.some((item) => item.id === mediaId && item.media_type === "linux_iso")
     : capturing || mediaId);
-  const canStart = !busy && !loading && validMedia && !(onServer && (serverBuild?.unavailable || buildClientId))
+  const canStart = !busy && !loading && validMedia && (!editionMediaId || currentEditions) && !(onServer && (serverBuild?.unavailable || buildClientId))
     && (superMaintenance ? superClientId : (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : validDraftSize))
     && (!linux || (username && passwordHash));
 
@@ -391,6 +407,18 @@ export default function ClientProvisioning() {
                   </NativeSelect>
                 </div>
               </div>
+
+              {editionMediaId && (
+                <div className="grid gap-1.5">
+                  <label htmlFor="factory-edition" className="text-xs font-medium text-muted-foreground">Windows edition</label>
+                  <NativeSelect id="factory-edition" value={currentEditions?.items.length ? edition : ""} onChange={(event) => setEdition(event.target.value)} disabled={busy || !currentEditions?.items.length}>
+                    {currentEditions?.items.length
+                      ? currentEditions.items.map(({ index, name }) => <NativeSelectOption key={index} value={index}>{name}</NativeSelectOption>)
+                      : <NativeSelectOption value="">{currentEditions ? "First edition on the ISO" : "Reading the ISO…"}</NativeSelectOption>}
+                  </NativeSelect>
+                  {currentEditions && !currentEditions.items.length && <p className="text-xs text-muted-foreground">The editions on this ISO could not be read, so the first one is installed.</p>}
+                </div>
+              )}
 
               {rawCapturing && (
                 <div className="grid gap-1.5">

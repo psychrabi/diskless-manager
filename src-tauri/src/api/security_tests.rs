@@ -584,6 +584,11 @@ async fn installer_media_and_super_mutations_are_authenticated_and_admin_only() 
         request(&app, "GET", "/api/installer-media", &user, json!(null)).await,
         StatusCode::FORBIDDEN
     );
+    let editions = "/api/installer-media/media-1/windows-editions";
+    assert_eq!(
+        request(&app, "GET", editions, &user, json!(null)).await,
+        StatusCode::FORBIDDEN
+    );
     // A well-formed preparation request must still be refused before any storage work.
     assert_eq!(
         request(
