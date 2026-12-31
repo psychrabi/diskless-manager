@@ -509,6 +509,9 @@ pub async fn ensure_client_boot_ready(
             "failed to record the boot handoff window"
         );
     }
+    if let Err(error) = crate::infrastructure::iscsi::discard_closed_connections(client.ip).await {
+        tracing::warn!(client_id = id.as_str(), %error, "could not discard closed iSCSI connections");
+    }
     tracing::info!(
         client_id = id.as_str(),
         elapsed_ms = readiness_started.elapsed().as_millis(),

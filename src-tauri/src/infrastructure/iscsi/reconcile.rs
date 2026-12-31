@@ -11,6 +11,58 @@ fn dynamic_sessions_path(target_iqn: &str) -> PathBuf {
     ))
 }
 
+/// `ss` arguments that discard one peer's iSCSI connections in `state`.
+fn discard_connections_args(peer: IpAddr, state: &str) -> Vec<String> {
+    vec![
+        "--no-header".into(),
+        "--kill".into(),
+        "--tcp".into(),
+        "--numeric".into(),
+        "state".into(),
+        state.into(),
+        match peer {
+            // A dual-stack portal reports IPv4 peers as mapped IPv6 addresses.
+            IpAddr::V4(ip) => {
+                format!("sport = :3260 and ( dst = {ip} or dst = [::ffff:{ip}] )")
+            }
+            IpAddr::V6(ip) => format!("sport = :3260 and dst = [{ip}]"),
+        },
+    ]
+}
+
+/// Forget iSCSI connections of a restarting client that LIO has already closed.
+///
+/// Windows does not finish closing its connection at shutdown, and always uses
+/// the same source port. Until the kernel gives up on the old connection, it
+/// refuses the new one, and Windows waits over 3 seconds before trying again.
+///
+/// Only connections the server has closed itself are matched, so an unexpected
+/// request can never cut off a running client. Needs root; without it nothing
+/// matches and the client only starts slower.
+pub async fn discard_closed_connections(peer: IpAddr) -> Result<()> {
+    for state in ["fin-wait-1", "last-ack"] {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::process::Command::new("ss")
+                .args(discard_connections_args(peer, state))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .context("ss timed out")?
+        .context("failed to run ss")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "ss failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        if !output.stdout.is_empty() {
+            tracing::info!(%peer, state, "discarded a closed iSCSI connection of a restarting client");
+        }
+    }
+    Ok(())
+}
+
 /// Active TCP peers for the client's named initiator ACL. Missing or unreadable state
 /// is an error so a report cannot authenticate from an unknown session.
 pub fn active_session_peer_ips(target_iqn: &str, client_name: &str) -> Result<Vec<IpAddr>> {
@@ -194,6 +246,27 @@ pub fn target_has_active_sessions(target_iqn: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::has_active_sessions_content;
+
+    /// `ss` accepts the filter, and it leaves a live connection alone.
+    #[tokio::test]
+    async fn discarding_closed_connections_keeps_live_ones() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let args = super::discard_connections_args("127.0.0.1".parse().unwrap(), "fin-wait-1");
+        assert!(args.last().unwrap().starts_with("sport = :3260 and ("));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        for peer in ["127.0.0.1", "::1"] {
+            super::discard_closed_connections(peer.parse().unwrap())
+                .await
+                .unwrap();
+        }
+        client.write_all(b"x").await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), b'x');
+    }
 
     #[test]
     fn connected_targets_cover_dynamic_and_named_sessions() {
