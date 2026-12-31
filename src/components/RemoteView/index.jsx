@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { consolePaths, listRemoteConsoles } from "@/api/modules/remote";
-import VncConsole from "@/components/common/VncConsole";
+import FullScreenConsole from "@/components/common/FullScreenConsole";
 import { Input, PageHeader } from "@/components/ui";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useClientMetrics } from "@/hooks/useClientMetrics";
 import { isOnlineStatus } from "@/lib/clientStatus";
 import { useAppStore } from "@/store/useAppStore";
@@ -89,17 +88,16 @@ export default function RemoteView() {
           />
         ))}
       </ul>
-      <Dialog open={!!opened} onOpenChange={(open) => { if (!open) setOpenId(null); }}>
-        <DialogContent className="sm:max-w-5xl">
-          <DialogHeader>
-            <DialogTitle>Console: {opened?.client.name}</DialogTitle>
-            <DialogDescription>Relayed through the boot server. Keyboard and mouse input reach the client.</DialogDescription>
-          </DialogHeader>
-          {opened && (
-            <VncConsole {...consolePaths(opened.target)} label={opened.client.name} onClose={() => setOpenId(null)} />
-          )}
-        </DialogContent>
-      </Dialog>
+      {opened && (
+        <FullScreenConsole
+          open
+          title={`Console: ${opened.client.name}`}
+          description="Relayed through the boot server. Keyboard and mouse input reach the client."
+          {...consolePaths(opened.target)}
+          label={opened.client.name}
+          onClose={() => setOpenId(null)}
+        />
+      )}
     </div>
   );
 }
