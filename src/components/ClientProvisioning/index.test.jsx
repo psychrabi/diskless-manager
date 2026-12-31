@@ -307,7 +307,7 @@ describe("Client provisioning page", () => {
     });
   });
 
-  it("adapts an explicitly selected source snapshot without using the assignment or size", async () => {
+  it("adapts only the newest source snapshot, without using the assignment or size", async () => {
     const user = userEvent.setup();
     store.clients = [client, { ...client, id: "client-regression", name: "Existing NIC PC" }];
     renderPage();
@@ -325,7 +325,8 @@ describe("Client provisioning page", () => {
     expect(within(source).queryByText("pool/linux")).not.toBeInTheDocument();
     await user.selectOptions(source, "source-other");
     expect(screen.getByLabelText("Source snapshot")).toHaveValue("gold");
-    await user.selectOptions(screen.getByLabelText("Source snapshot"), "previous");
+    expect(within(screen.getByLabelText("Source snapshot")).queryByText("previous")).not.toBeInTheDocument();
+    expect(screen.getByText(/Only the newest snapshot can be adapted/)).toBeInTheDocument();
     expect(prepare).toBeDisabled();
     await user.type(screen.getByLabelText("New snapshot name"), "windows-adapted");
     expect(prepare).toBeEnabled();
@@ -334,7 +335,7 @@ describe("Client provisioning page", () => {
     expect(api.start).not.toHaveBeenCalled();
     await user.click(prepare);
     await waitFor(() => expect(api.start).toHaveBeenCalledWith("client-1", {
-      recipe: "windows", media_id: "media-1", source_image_id: "source-other", source_snapshot: "previous",
+      recipe: "windows", media_id: "media-1", source_image_id: "source-other", source_snapshot: "gold",
       publish_snapshot: "windows-adapted", assign_on_ready: false, confirm_erase: true,
     }));
     expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringMatching(/private copy.*After all selected clients verify a normal boot.*added to the source image.*explicitly opt in/) }));

@@ -73,6 +73,9 @@ impl ImageBackend for FakeImageBackend {
     fn clone_origin(&self, name: &str) -> anyhow::Result<Option<String>> {
         Ok(self.origins.lock().unwrap().get(name).cloned())
     }
+    fn is_latest_snapshot(&self, snapshot: &str) -> anyhow::Result<bool> {
+        Ok(snapshot.ends_with("@newest"))
+    }
     fn exists(&self, name: &str) -> anyhow::Result<bool> {
         Ok(self.datasets.lock().unwrap().contains(name)
             || self.snapshots.lock().unwrap().contains(name))
@@ -691,6 +694,50 @@ async fn interactive_iso_creates_target_before_verifying_readonly_file_lun() {
     assert_eq!(status, StatusCode::OK, "manual session failed: {session}");
     assert_eq!(session["state"], "manual");
     assert!(fixture.iscsi.file_lun_verified.load(Ordering::SeqCst));
+}
+
+/// Reading a Windows ISO takes most of a minute, so a snapshot that cannot be
+/// built upon is refused first.
+#[tokio::test]
+async fn an_older_source_snapshot_is_refused_before_the_media_is_read() {
+    let fixture = fixture().await;
+    for name in ["older", "newest"] {
+        sqlx::query(
+            "INSERT INTO images (id, name, kind, os_type, size_gb, path, format, status, parent_id, created_at, updated_at)
+             VALUES (?1, ?1, 'snapshot', 'windows', 20, '', 'raw', 'ready', 'image-b', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(name)
+        .execute(&fixture.state.db_pool)
+        .await
+        .unwrap();
+    }
+    let media: String =
+        sqlx::query_scalar("SELECT managed_path FROM installer_media WHERE id = 'media-a'")
+            .fetch_one(&fixture.state.db_pool)
+            .await
+            .unwrap();
+    std::fs::remove_file(media).unwrap();
+    for (snapshot, refusal) in [
+        ("older", "only the newest snapshot"),
+        ("newest", "installer media file is missing"),
+    ] {
+        let (status, body) = fixture
+            .management(
+                "POST",
+                &format!("/api/clients/{}/installation-sessions", fixture.client_id),
+                Some(json!({
+                    "recipe": "windows",
+                    "media_id": "media-a",
+                    "source_image_id": "image-b",
+                    "source_snapshot": snapshot,
+                    "publish_snapshot": "more-cards",
+                    "confirm_erase": true
+                })),
+            )
+            .await;
+        assert!(!status.is_success(), "{body}");
+        assert!(body.to_string().contains(refusal), "{snapshot}: {body}");
+    }
 }
 
 async fn install_fake_winpe_assets(fixture: &Fixture) {

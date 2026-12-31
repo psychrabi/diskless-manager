@@ -465,10 +465,11 @@ export default function ClientProvisioning() {
                     <label htmlFor="factory-source-snapshot" className="text-xs font-medium text-muted-foreground">Source snapshot</label>
                     <NativeSelect id="factory-source-snapshot" value={sourceSnapshot} onChange={(event) => setSourceSnapshot(event.target.value)} disabled={busy}>
                       <NativeSelectOption value="">Select source snapshot</NativeSelectOption>
-                      {sourceSnapshots.map(({ name }) => <NativeSelectOption key={name} value={name}>{name}</NativeSelectOption>)}
+                      {/* ZFS adds a new snapshot only on top of the newest one. */}
+                      {sourceSnapshots.slice(-1).map(({ name }) => <NativeSelectOption key={name} value={name}>{name}</NativeSelectOption>)}
                     </NativeSelect>
-                    {sourceSnapshot && sourceSnapshot !== sourceSnapshots.at(-1)?.name && (
-                      <p className="text-xs text-muted-foreground">An older snapshot can produce a separate verified image.</p>
+                    {sourceSnapshots.length > 1 && (
+                      <p className="text-xs text-muted-foreground">Only the newest snapshot can be adapted. To use an older one, apply it as a new image on the Images page and adapt that image.</p>
                     )}
                   </div>
                 </div>

@@ -80,8 +80,9 @@ Discard** if you want to abandon those changes.
 
 ## Add a boot NIC to a shared Windows snapshot
 
-In **Image Factory**, select **Adapt existing Windows image**, the exact source snapshot,
-and a powered-off client with the new NIC. Name the release snapshot and select
+In **Image Factory**, select **Adapt existing Windows image**, the source image,
+and a powered-off client with the new NIC. Only the newest snapshot of an image can
+be adapted. To use an older one, apply it as a new image on the **Images** page first. Name the release snapshot and select
 up to eight powered-off clients under **Recheck existing boot NICs**. Choose
 clients that already boot the source snapshot and represent the NICs you need
 to keep working.

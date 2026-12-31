@@ -782,6 +782,42 @@ impl InstallationService {
             );
             self.ensure_offline(&regression).await?;
         }
+        let source = match (&request.source_image_id, &request.source_snapshot) {
+            (Some(image), Some(snapshot)) => Some(
+                self.state
+                    .application
+                    .images
+                    .adaptation_source(image, snapshot)
+                    .await?,
+            ),
+            _ => None,
+        };
+        // Before the media check, which reads the whole ISO.
+        let release = match &source {
+            Some(source) => {
+                let release = match request.shared_driver_revision_id.as_deref() {
+                    Some(revision) => serviced_snapshot_name(revision)?,
+                    None => request
+                        .publish_snapshot
+                        .clone()
+                        .context("adaptation needs a name for the new snapshot")?,
+                };
+                self.state
+                    .application
+                    .images
+                    .ensure_publishable(
+                        &source.id,
+                        request
+                            .source_snapshot
+                            .as_deref()
+                            .context("adaptation snapshot is missing")?,
+                        &release,
+                    )
+                    .await?;
+                Some(release)
+            }
+            None => None,
+        };
         let media = if request.capture_windows || request.super_verify_only {
             None
         } else {
@@ -800,16 +836,6 @@ impl InstallationService {
                     .verify_integrity(media_id)
                     .await?,
             )
-        };
-        let source = match (&request.source_image_id, &request.source_snapshot) {
-            (Some(image), Some(snapshot)) => Some(
-                self.state
-                    .application
-                    .images
-                    .adaptation_source(image, snapshot)
-                    .await?,
-            ),
-            _ => None,
         };
         if request.super_verify_only {
             ensure!(
@@ -854,31 +880,6 @@ impl InstallationService {
             .or_else(|| assigned.as_ref().map(|image| image.size_gb))
             .context("size_gb is required when the client has no assigned image")?;
         ensure!(size_gb >= 8, "draft image must be at least 8 GiB");
-        let release = match &source {
-            Some(source) => {
-                let release = match request.shared_driver_revision_id.as_deref() {
-                    Some(revision) => serviced_snapshot_name(revision)?,
-                    None => request
-                        .publish_snapshot
-                        .clone()
-                        .context("adaptation needs a name for the new snapshot")?,
-                };
-                self.state
-                    .application
-                    .images
-                    .ensure_publishable(
-                        &source.id,
-                        request
-                            .source_snapshot
-                            .as_deref()
-                            .context("adaptation snapshot is missing")?,
-                        &release,
-                    )
-                    .await?;
-                Some(release)
-            }
-            None => None,
-        };
         // An adaptation works on a private draft named after what it adds, which
         // stays as an image only if the source can no longer take the result.
         let image_name = match (&source, &release) {
