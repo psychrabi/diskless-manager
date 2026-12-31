@@ -50,10 +50,18 @@ impl ServerBuilds {
 #[serde(deny_unknown_fields)]
 pub struct ServerBuildRequest {
     pub media_id: String,
-    pub image_name: String,
-    pub size_gb: u64,
+    /// A new image: its name and size.
+    pub image_name: Option<String>,
+    pub size_gb: Option<u64>,
     /// Edition to install; the first on the ISO if absent.
     pub windows_image_index: Option<u32>,
+    /// An existing image to add network cards to: the snapshot to start from
+    /// and the name of the snapshot that gets them.
+    pub source_image_id: Option<String>,
+    pub source_snapshot: Option<String>,
+    pub publish_snapshot: Option<String>,
+    #[serde(default)]
+    pub saved_network_cards: Vec<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,14 +144,24 @@ impl ServerBuildService {
             "another image is already being built on this server"
         );
         let bridge = self.check().await?;
-        let request: CreateInstallation = serde_json::from_value(serde_json::json!({
+        // The virtual card is all an adaptation without saved cards would add.
+        ensure!(
+            request.source_image_id.is_none() || !request.saved_network_cards.is_empty(),
+            "choose the network cards to add to the image"
+        );
+        let mut request: CreateInstallation = serde_json::from_value(serde_json::json!({
             "recipe": "windows",
             "media_id": request.media_id,
             "image_name": request.image_name,
             "size_gb": request.size_gb,
             "windows_image_index": request.windows_image_index,
+            "source_image_id": request.source_image_id,
+            "source_snapshot": request.source_snapshot,
+            "publish_snapshot": request.publish_snapshot,
+            "saved_network_cards": request.saved_network_cards,
             "confirm_erase": true,
         }))?;
+        request.unattended = true;
         let client = self.register_client(&bridge).await?;
         let client_id = client.id.to_string();
         let result = self.prepare(&client, bridge, request).await;
@@ -520,12 +538,9 @@ mod tests {
     async fn a_second_build_is_refused_while_one_is_open() {
         let (service, _host) = build(Some("failed"), false).await;
         let error = service
-            .start(ServerBuildRequest {
-                media_id: "m".into(),
-                image_name: "image".into(),
-                size_gb: 64,
-                windows_image_index: None,
-            })
+            .start(request(
+                serde_json::json!({"media_id": "m", "image_name": "image", "size_gb": 64}),
+            ))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("already being built"), "{error}");
@@ -533,6 +548,37 @@ mod tests {
             service.status().await.unwrap().client_id.as_deref(),
             Some("vm")
         );
+    }
+
+    fn request(body: serde_json::Value) -> ServerBuildRequest {
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn adapting_an_image_here_needs_a_card_to_add() {
+        let (service, host) = build(None, false).await;
+        service.state.settings.write().await.dhcp.enabled = true;
+        service.advance().await.unwrap();
+        let error = service
+            .start(request(serde_json::json!({
+                "media_id": "m",
+                "source_image_id": "windows",
+                "source_snapshot": "installed",
+                "publish_snapshot": "more-cards",
+            })))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("choose the network cards"),
+            "{error}"
+        );
+        assert!(service.current().await.unwrap().is_none());
+        assert!(!host
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("start")));
     }
 
     #[tokio::test]

@@ -435,8 +435,26 @@ pub async fn adaptation_bundle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((id, token)): Path<(String, String)>,
 ) -> Result<Response<Body>, ApiError> {
+    driver_bundle(state, peer, &id, &token, None).await
+}
+
+pub async fn saved_card_bundle(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((id, token, card)): Path<(String, String, i64)>,
+) -> Result<Response<Body>, ApiError> {
+    driver_bundle(state, peer, &id, &token, Some(card)).await
+}
+
+async fn driver_bundle(
+    state: AppState,
+    peer: SocketAddr,
+    id: &str,
+    token: &str,
+    card: Option<i64>,
+) -> Result<Response<Body>, ApiError> {
     let body = InstallationService::new(state)
-        .adaptation_bundle(&id, &token, peer.ip())
+        .adaptation_bundle(id, token, peer.ip(), card)
         .await
         .map_err(|_| {
             error(

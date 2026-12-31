@@ -115,6 +115,24 @@ impl InstallationSession {
             .unwrap_or(1)
     }
 
+    /// Saved network cards to add to the image besides the client's own.
+    pub fn saved_network_cards(&self) -> Result<Vec<i64>> {
+        let mut config: serde_json::Value = serde_json::from_str(&self.config_json)?;
+        // Absent in sessions from before saved cards existed.
+        Ok(
+            serde_json::from_value::<Option<_>>(config["saved_network_cards"].take())?
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Whether WinPE must work without a person at the client.
+    pub fn unattended(&self) -> bool {
+        serde_json::from_str::<serde_json::Value>(&self.config_json)
+            .ok()
+            .and_then(|config| config["unattended"].as_bool())
+            == Some(true)
+    }
+
     pub fn captures_windows(&self) -> bool {
         self.recipe == "windows"
             && serde_json::from_str::<serde_json::Value>(&self.config_json)

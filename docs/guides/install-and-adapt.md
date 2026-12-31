@@ -99,6 +99,29 @@ snapshot can pick it up on their next boot. If the source cannot accept the
 release, for example because a newer snapshot exists, Image Factory keeps the
 verified result as a separate image.
 
+## Add saved network cards
+
+A Windows image starts only on network cards it is prepared for. The server
+keeps each prepared card, so you can add it to other images without its PC.
+
+Cards are saved when Image Factory publishes an image adapted on a PC. To save
+the cards of an image you already have, open **Network Drivers**, choose the
+image and snapshot under **Saved network cards**, and select **Save cards from
+image**.
+
+To use them in Image Factory, tick the cards under **Add saved network cards**:
+
+- For a new image, choose **Windows installation**.
+- For an existing image, choose **This server (temporary virtual machine)** and
+  **Adapt existing Windows image**. The cards are added as a new snapshot; the
+  source snapshot does not change.
+
+If a card cannot be added, the session fails and names the card. The
+verification boot does not use the added cards, so start one PC with each card
+before you roll the image out. A card is saved with its position in the PC. Some
+models have a different position in another mainboard; if such a PC does not
+boot, adapt it once on that PC.
+
 ## Rename and import recovery
 
 Rename is available for images without client assignments or managed descendants. Move client assignments to another image before renaming. Renaming a dataset changes the paths clients and snapshots use to find it.

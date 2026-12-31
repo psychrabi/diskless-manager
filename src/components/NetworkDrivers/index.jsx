@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Card, CardTitle, CardDescription } from "@/components/ui/card";
 import { useConfirm } from "@/contexts/confirmDialog";
 import { apiRequest, apiUpload } from "@/api/client";
+import SavedNetworkCards from "./SavedNetworkCards";
 
 const catalogUrl = "/api/pxe/network-drivers";
 
@@ -219,6 +220,7 @@ export default function NetworkDrivers() {
           </p>
         )}
       </div>
+      <SavedNetworkCards />
       <Card className="p-6">
         <CardTitle>Common Network Adapters</CardTitle>
         <CardDescription>

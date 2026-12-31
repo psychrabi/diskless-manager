@@ -239,14 +239,14 @@ function Connect-Target([string]$Target, [string]$Portal) {
 }
 # Offline INFs that install the same driver version and service for the adapter's
 # exact matching ID. The caller accepts only a single result.
-function Find-EquivalentNicInf([string]$InfFolder, $Driver, [string]$Service) {
+function Find-EquivalentNicInf([string]$InfFolder, $Driver, [string]$Service, [switch]$AnyVersion) {
     if (-not $Driver.MatchingDeviceId -or -not $Driver.DriverVersion) { return }
     $Model = '(?im)^[^;=\r\n]+=\s*([^\s,;]+)\s*,[^;\r\n]*?' + [regex]::Escape($Driver.MatchingDeviceId) + '\s*(?:[,;]|\r?$)'
     $Version = '(?im)^\s*DriverVer\s*=[^,;\r\n]*,\s*' + [regex]::Escape($Driver.DriverVersion) + '\s*(?:;|\r?$)'
     $AddService = '(?im)^\s*AddService\s*=\s*' + [regex]::Escape($Service) + '\s*,'
     foreach ($File in @(Get-ChildItem -LiteralPath $InfFolder -Filter '*.inf' -File)) {
         $Text = [IO.File]::ReadAllText($File.FullName)
-        if ($Text -notmatch $Version -or $Text -notmatch $AddService) { continue }
+        if ((-not $AnyVersion -and $Text -notmatch $Version) -or $Text -notmatch $AddService) { continue }
         $Sections = @([regex]::Matches($Text, $Model) | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
         if ($Sections.Count -ne 1) { continue }
         $Header = '(?im)^\s*\[' + [regex]::Escape($Sections[0] + $Driver.InfSectionExt) + '\]'
@@ -254,10 +254,11 @@ function Find-EquivalentNicInf([string]$InfFolder, $Driver, [string]$Service) {
         [pscustomobject]@{ File = $File; Section = $Sections[0] }
     }
 }
-function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId, [bool]$PreserveOtherAdapters) {
+# Copies the adapter WinPE runs on into the offline image. For a saved network
+# card, $Source is its imported registry copy and $SavedInfHash its driver INF.
+function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId, [bool]$PreserveOtherAdapters, [string]$Source = 'SYSTEM\CurrentControlSet', [string]$SavedInfHash) {
     if ($InstanceId -notmatch '^PCI\\[A-Z0-9_&.-]+\\[A-Z0-9_&.-]+$') { return 'The WinPE adapter has no usable PCI instance ID' }
     $ClassGuid = '{4d36e972-e325-11ce-bfc1-08002be10318}'
-    $Source = 'SYSTEM\CurrentControlSet'
     $Device = "Enum\$InstanceId"
     $Adapter = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Source\$Device"
     if ($Adapter.Driver -notmatch ('^' + [regex]::Escape($ClassGuid) + '\\[0-9]{4}$') -or
@@ -269,8 +270,11 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId, [boo
         $Driver.InfPath -notmatch '^[A-Z0-9_.-]+\.inf$' -or
         $Driver.NetLuidIndex -le 0) { return 'The WinPE adapter has no usable interface identity or INF' }
     # WinPE and the offline image can publish the same package under different OEM INF names.
-    $SourceInf = Join-Path "$env:SystemRoot\INF" $Driver.InfPath
-    $Hash = (Get-FileHash -LiteralPath $SourceInf).Hash
+    $Hash = $SavedInfHash
+    if (-not $Hash) {
+        $SourceInf = Join-Path "$env:SystemRoot\INF" $Driver.InfPath
+        $Hash = (Get-FileHash -LiteralPath $SourceInf).Hash
+    }
     $Candidates = @(Get-ChildItem -LiteralPath "$WindowsRoot\Windows\INF" -Filter 'oem*.inf' -File)
     if ($Driver.InfPath -notmatch '^oem[0-9]+\.inf$') {
         $Candidates = @(Get-Item -LiteralPath "$WindowsRoot\Windows\INF\$($Driver.InfPath)" -ErrorAction SilentlyContinue)
@@ -280,6 +284,10 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId, [boo
     if ($MatchingInfs.Count -eq 0) {
         # Windows builds ship one in-box driver under different INF names.
         $Equivalent = @(Find-EquivalentNicInf "$WindowsRoot\Windows\INF" $Driver $Adapter.Service)
+        if ($Equivalent.Count -eq 0 -and $SavedInfHash) {
+            # The card may come from an image with another Windows build.
+            $Equivalent = @(Find-EquivalentNicInf "$WindowsRoot\Windows\INF" $Driver $Adapter.Service -AnyVersion)
+        }
         if ($Equivalent.Count -eq 1) {
             $MatchingInfs = @($Equivalent[0].File)
             $InfSection = $Equivalent[0].Section
@@ -296,6 +304,14 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId, [boo
         $TargetClass = "Control\Class\$ClassGuid"
         $TargetService = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\Services\$($Adapter.Service)" -ErrorAction SilentlyContinue
         if (-not $TargetService -or $TargetService.Type -ne 1 -or $TargetService.Start -ne 0) { return 'The WinPE NIC driver service is missing or is not a boot-start driver in the offline image' }
+        if ($SavedInfHash) {
+            $Existing = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Device" -Name Driver -ErrorAction SilentlyContinue
+            if ($Existing.Driver -match ('^' + [regex]::Escape($ClassGuid) + '\\[0-9]{4}$') -and
+                (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\Control\Class\$($Existing.Driver)")) {
+                $script:NicIdentityNote = 'already in the image'
+                return $null
+            }
+        }
         # The adapter the image was installed with owns the TCP/IP bindings the
         # image boots with, so this machine's adapter takes over that interface
         # GUID instead of WinPE's own identity: the address, routes, DNS and
@@ -365,6 +381,7 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId, [boo
         # adapter takes WinPE's own interface state instead: the firmware iBFT
         # boot needs that registered identity to reach the disk.
         $CopyInterface = $Inherited.Count -eq 0
+        if ($CopyInterface -and $SavedInfHash) { return 'The image has no network interface for the saved card' }
         if ($CopyInterface) {
             $NicGuid = $Guid.ToString('B').ToUpperInvariant()
             $Interface = "Control\NetworkSetup2\Interfaces\$NicGuid"
@@ -449,6 +466,51 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId, [boo
         [GC]::WaitForPendingFinalizers()
         Run 'reg.exe' @('unload', "HKLM\$Hive") 'Unload offline NIC SYSTEM hive' | Out-Null
     }
+}
+function Receive-DriverBundle($Bundle) {
+    Remove-Item 'X:\drivers' -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path 'X:\drivers' -Force | Out-Null
+    if (-not $Bundle.driver_bundle_url) { return }
+    Receive-WinPeFile $Bundle.driver_bundle_url 'X:\drivers.zip' 'the driver bundle'
+    if ((Get-Item 'X:\drivers.zip').Length -ne [Int64]$Bundle.driver_bundle_bytes) { throw 'Driver bundle size does not match the manifest' }
+    $Stream = [IO.File]::OpenRead('X:\drivers.zip')
+    try { $Actual = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($Stream))).Replace('-','').ToLower() } finally { $Stream.Dispose() }
+    if ($Actual -ne $Bundle.driver_bundle_sha256) { throw 'Driver bundle checksum does not match the manifest' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory('X:\drivers.zip', 'X:\drivers')
+    Remove-Item 'X:\drivers.zip' -Force
+}
+function Invoke-OfflineAdaptation($BootArm, $Reporter, [bool]$PreferInstalledDrivers) {
+    $AdaptRequest = @{
+        image_path = $WindowsRoot
+        driver_root = 'X:\drivers'
+        commit = $true
+        boot_arm = $BootArm
+        reporter = $Reporter
+        prefer_installed_boot_drivers = $PreferInstalledDrivers
+    } | ConvertTo-Json -Depth 8 -Compress
+    $AdaptRequest | & $Servicer adapt-volume | Set-Content -Path 'X:\adapt-result.json' -Encoding ASCII
+    if ($LASTEXITCODE -ne 0) {
+        $AdaptDetail = (Get-Content -Raw 'X:\adapt-result.json' -ErrorAction SilentlyContinue)
+        if (-not $AdaptDetail) { $AdaptDetail = "servicer exit $LASTEXITCODE" }
+        throw "Shared Windows adaptation failed: $AdaptDetail"
+    }
+    $AdaptResult = Get-Content -Raw 'X:\adapt-result.json' | ConvertFrom-Json
+    if ($AdaptResult.ok -ne $true) { throw "Shared Windows adaptation did not commit: $($AdaptResult.error)" }
+    $AdaptResult
+}
+# Adds a card kept on the server: its driver, then the registry entries it had
+# in the image it was saved from. The administrator asked for it, so a card that
+# cannot be added fails the session.
+function Add-SavedNetworkCard($Card) {
+    Receive-DriverBundle $Card
+    Invoke-OfflineAdaptation $Card.boot_arm $null $true | Out-Null
+    Remove-Item "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\DisklessSavedNic" -Recurse -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText('X:\saved-nic.reg', ($Card.registry -replace "`r?`n", "`r`n"), [Text.Encoding]::Unicode)
+    Run 'reg.exe' @('import', 'X:\saved-nic.reg') 'Read the saved network card' | Out-Null
+    $Reason = Install-BootNicIdentity ($WindowsRoot.TrimEnd('\')) $Card.instance_id $false 'SOFTWARE\DisklessSavedNic' $Card.inf_sha256
+    if ($Reason) { throw $Reason }
+    Report 'adapting' 82 "Added the saved network card $($Card.name) ($script:NicIdentityNote)"
 }
 function Get-TargetDisks($Session) {
     $Disks = @($Session | Get-Disk -ErrorAction SilentlyContinue)
@@ -1112,33 +1174,8 @@ try {
     } elseif (-not (Test-Path $Servicer -PathType Leaf)) {
         throw 'WinPE shared Windows servicer is missing and the server did not advertise one'
     }
-    if ($Manifest.driver_bundle_url) {
-        Receive-WinPeFile $Manifest.driver_bundle_url 'X:\drivers.zip' 'the driver bundle'
-        if ((Get-Item 'X:\drivers.zip').Length -ne [Int64]$Manifest.driver_bundle_bytes) { throw 'Driver bundle size does not match the manifest' }
-        $Stream = [IO.File]::OpenRead('X:\drivers.zip')
-        try { $Actual = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($Stream))).Replace('-','').ToLower() } finally { $Stream.Dispose() }
-        if ($Actual -ne $Manifest.driver_bundle_sha256) { throw 'Driver bundle checksum does not match the manifest' }
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        Remove-Item 'X:\drivers' -Recurse -Force
-        [IO.Compression.ZipFile]::ExtractToDirectory('X:\drivers.zip', 'X:\drivers')
-        Remove-Item 'X:\drivers.zip' -Force
-    }
-    $AdaptRequest = @{
-        image_path = $WindowsRoot
-        driver_root = 'X:\drivers'
-        commit = $true
-        boot_arm = $Manifest.boot_arm
-        reporter = $Manifest.reporter
-        prefer_installed_boot_drivers = ($OperatorGui -or $CaptureWindows -or $RawCapture)
-    } | ConvertTo-Json -Depth 8 -Compress
-    $AdaptRequest | & $Servicer adapt-volume | Set-Content -Path 'X:\adapt-result.json' -Encoding ASCII
-    if ($LASTEXITCODE -ne 0) {
-        $AdaptDetail = (Get-Content -Raw 'X:\adapt-result.json' -ErrorAction SilentlyContinue)
-        if (-not $AdaptDetail) { $AdaptDetail = "servicer exit $LASTEXITCODE" }
-        throw "Shared Windows adaptation failed: $AdaptDetail"
-    }
-    $AdaptResult = Get-Content -Raw 'X:\adapt-result.json' | ConvertFrom-Json
-    if ($AdaptResult.ok -ne $true) { throw "Shared Windows adaptation did not commit: $($AdaptResult.error)" }
+    Receive-DriverBundle $Manifest
+    $AdaptResult = Invoke-OfflineAdaptation $Manifest.boot_arm $Manifest.reporter ($OperatorGui -or $CaptureWindows -or $RawCapture)
     if ($Manifest.servicer_gui_url) {
         # Installed Windows gets the desktop window beside the reporter.
         $DesktopGui = Join-Path $WindowsRoot 'Program Files\Diskless Manager\diskless-windows-servicer-gui.exe'
@@ -1162,6 +1199,10 @@ try {
         Report 'adapting' 80 "Installed the boot NIC network identity into the draft ($script:NicIdentityNote)"
     } else {
         Report 'adapting' 80 "Using hardware-ID boot binding. $NicIdentityFallback"
+    }
+    foreach ($Card in @($Manifest.saved_cards | Where-Object { $_ })) {
+        try { Add-SavedNetworkCard $Card }
+        catch { throw "The saved network card '$($Card.name)' was not added: $($_.Exception.Message)" }
     }
     Remove-Item 'X:\drivers' -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($Mount in $TemporaryMounts) { Remove-PartitionAccessPath @Mount }

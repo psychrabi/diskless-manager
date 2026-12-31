@@ -88,6 +88,10 @@ pub fn enroll_router(state: AppState) -> Router {
             get(crate::api::handlers::installation::adaptation_bundle),
         )
         .route(
+            "/api/installer/{id}/{token}/adaptation/cards/{card}/drivers.zip",
+            get(crate::api::handlers::installation::saved_card_bundle),
+        )
+        .route(
             "/api/installer/{id}/{token}/servicer.exe",
             get(crate::api::handlers::installation::servicer_binary),
         )

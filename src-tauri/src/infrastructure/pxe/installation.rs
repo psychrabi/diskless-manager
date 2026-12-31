@@ -391,7 +391,9 @@ impl RenderContext<'_> {
     }
 
     pub(crate) fn windows_startnet(&self) -> String {
-        if self.session.raw_capture_source().is_some() {
+        if self.session.raw_capture_source().is_some()
+            || (self.adapts_existing_windows() && self.session.unattended())
+        {
             "@echo off\r\nwpeinit\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File X:\\Windows\\System32\\service-image.ps1\r\n".to_owned()
         } else if self.adapts_existing_windows() {
             "@echo off\r\nwpeinit\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File X:\\Windows\\System32\\service-image.ps1 -OfferGui\r\n".to_owned()
@@ -845,6 +847,16 @@ mod tests {
                 adapt_existing
             );
             assert_eq!(startup.contains("-OfferGui"), adapt_existing);
+            let mut unattended = context.session.clone();
+            unattended.config_json =
+                serde_json::json!({"adapt_existing": adapt_existing, "unattended": true})
+                    .to_string();
+            let unattended = RenderContext {
+                session: &unattended,
+                ..context
+            }
+            .windows_startnet();
+            assert_eq!(unattended, startup.replace(" -OfferGui", ""));
             assert_eq!(
                 startup.contains("-File X:\\Windows\\System32\\service-image.ps1"),
                 adapt_existing
@@ -993,12 +1005,44 @@ mod tests {
         assert!(!identity.contains("@=hex(ffff0009):$LuidBytes"));
         assert!(!identity.contains("DhcpIPAddress"));
         let call = script
-            .find("Install-BootNicIdentity ($WindowsRoot")
+            .find("$NicIdentityFallback = Install-BootNicIdentity ($WindowsRoot")
             .unwrap();
-        assert!(script[..call].ends_with("\n    $NicIdentityFallback = "));
+        assert!(script[..call].ends_with("\n    "));
         assert!(script.contains("Using hardware-ID boot binding. $NicIdentityFallback"));
-        assert!(script.find("$AdaptResult.ok -ne $true").unwrap() < call);
-        assert!(call < script.find("Report 'installed'").unwrap());
+        assert!(script.contains("if ($AdaptResult.ok -ne $true) { throw"));
+        let adapt = "$AdaptResult = Invoke-OfflineAdaptation $Manifest.boot_arm";
+        assert!(script.find(adapt).unwrap() < call);
+        // Saved cards take over the interface this adapter was given.
+        let saved = script.find("try { Add-SavedNetworkCard $Card }").unwrap();
+        assert!(call < saved && saved < script.find("Report 'installed'").unwrap());
+    }
+
+    #[test]
+    fn a_saved_card_is_copied_from_the_server_and_never_replaces_one_in_the_image() {
+        let script = include_str!("installer/install.ps1");
+        let add = script
+            .split_once("function Add-SavedNetworkCard")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        let steps = [
+            "Receive-DriverBundle $Card",
+            "Invoke-OfflineAdaptation $Card.boot_arm $null $true",
+            "@('import', 'X:\\saved-nic.reg')",
+            "$Card.instance_id $false 'SOFTWARE\\DisklessSavedNic' $Card.inf_sha256",
+            "if ($Reason) { throw $Reason }",
+        ]
+        .map(|step| add.find(step).unwrap_or_else(|| panic!("missing: {step}")));
+        assert!(steps.is_sorted());
+        let identity = script
+            .split_once("function Install-BootNicIdentity")
+            .unwrap()
+            .1;
+        let kept = identity.find("'already in the image'").unwrap();
+        assert!(kept < identity.find("Copy boot NIC registry subtree").unwrap());
+        assert!(identity.contains("if ($CopyInterface -and $SavedInfHash) { return"));
     }
 
     #[test]
@@ -1050,7 +1094,7 @@ mod tests {
     fn winpe_stages_the_windows_image_on_the_target_volume_not_the_ram_disk() {
         let script = include_str!("installer/install.ps1");
         let (_, fresh) = script
-            .split_once("    } else {\n")
+            .split_once("\n    } else {\n    if ($CaptureWindows) {\n")
             .expect("fresh install branch");
         let fresh = fresh.split_once("    Report 'adapting'").unwrap().0;
         // WinPE's X: RAM disk is sized from boot.wim and held only ~0.5 GB free on a
@@ -1092,7 +1136,7 @@ mod tests {
         assert!(script.contains("$Manifest.servicer_bytes"));
         assert!(script.contains("$Manifest.servicer_sha256"));
         assert!(script.contains("Receive-WinPeFile $Manifest.servicer_url $Servicer"));
-        assert!(script.contains("Receive-WinPeFile $Manifest.driver_bundle_url"));
+        assert!(script.contains("Receive-WinPeFile $Bundle.driver_bundle_url"));
         assert!(script.contains("Receive-WinPeFile $Manifest.servicer_gui_url $DesktopGui"));
         assert!(script.contains("$Attempt -le 3"));
         assert!(script.contains("-TimeoutSec 120"));
@@ -1178,11 +1222,15 @@ mod tests {
         assert!(
             windows.contains("$Base/adaptation")
                 && windows.contains("driver_bundle_sha256")
-                && windows.contains("boot_arm = $Manifest.boot_arm"),
+                && windows
+                    .contains("Invoke-OfflineAdaptation $Manifest.boot_arm $Manifest.reporter"),
             "WinPE must fetch the server-selected adaptation manifest"
         );
         assert!(
-            windows.find("driver_bundle_sha256").unwrap() < windows.find("adapt-volume").unwrap(),
+            windows.find("Receive-DriverBundle $Manifest").unwrap()
+                < windows
+                    .find("Invoke-OfflineAdaptation $Manifest.boot_arm")
+                    .unwrap(),
             "the driver bundle is verified before adaptation"
         );
         let linux = include_str!("installer/disk-gate.sh");

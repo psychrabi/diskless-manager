@@ -14,6 +14,7 @@ import {
   removeHardwareIdentity, requestHardwareInventory, getServerBuild, startServerBuild,
 } from "@/api/modules/clientProvisioning";
 import { getStorageOrderedSnapshots, listMasters } from "@/api/modules/images";
+import { listNetworkCards } from "@/api/modules/networkCards";
 import { listInstallerMedia, listWindowsEditions } from "@/api/modules/installerMedia";
 import { ArrowRight, CheckCircle2, Circle, Disc3, HardDrive, MonitorCheck } from "lucide-react";
 import WinPeConsole from "./WinPeConsole";
@@ -32,6 +33,9 @@ const recipes = [
 ];
 // Stands for a temporary virtual machine on the server; it has no client yet.
 const SERVER_BUILD = "server-build";
+const serverRecipes = ["windows", "windows_adapt"];
+const windowsRecipes = ["windows", "windows_adapt", "windows_capture", "windows_raw_capture", "windows_super"];
+const MAX_SAVED_CARDS = 16;
 const factoryPhases = ["Prepare", "Install", "Adapt", "Save", "Verify", "Publish"];
 const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2, saving: 3, verifying: 4, published: 5 };
 const activeIdentityStates = new Set(["preparing", "applying", "deleting"]);
@@ -77,6 +81,8 @@ export default function ClientProvisioning() {
   const loadGeneration = useRef(0);
   const buildImage = useRef(null);
   const [serverBuild, setServerBuild] = useState(null);
+  const [savedCards, setSavedCards] = useState([]);
+  const [chosenCards, setChosenCards] = useState([]);
   const onServer = clientId === SERVER_BUILD;
   const buildClientId = serverBuild?.client_id;
   const watchingBuild = Boolean(buildClientId) && clientId === buildClientId;
@@ -115,6 +121,8 @@ export default function ClientProvisioning() {
     return () => { cancelled = true; };
   }, [editionMediaId]);
   const editionPayload = currentEditions?.items.length ? { windows_image_index: Number(edition) } : {};
+  const offerCards = windowsRecipes.includes(recipe);
+  const cardsPayload = offerCards && chosenCards.length ? { saved_network_cards: chosenCards } : {};
   const linux = ["ubuntu", "rhel", "fedora", "debian"].includes(recipe);
   const updateProfile = (field, value) => setProfile((current) => ({ ...current, [field]: value }));
   const profilePayload = () => {
@@ -139,6 +147,7 @@ export default function ClientProvisioning() {
       recipe: superMaintenance || adapting || capturing || rawCapturing ? "windows" : recipe,
       ...(capturing ? { capture_windows: true } : { media_id: directVerification ? "" : mediaId }),
       ...editionPayload,
+      ...cardsPayload,
       ...(rawCapturing ? { raw_capture_source: rawSource.trim(), ...(sparseCapture ? { raw_capture_sparse: true } : {}) } : {}),
       ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}),
       // An adaptation names the snapshot it adds; a fresh install names an image.
@@ -156,6 +165,7 @@ export default function ClientProvisioning() {
   useEffect(() => {
     void fetchClients();
     void listMasters().then((items) => setImages(items.filter((item) => item.os_type === "windows" && item.status === "ready"))).catch(() => { setImages([]); toastError("Source images", "Could not load ready Windows images."); });
+    void listNetworkCards().then(setSavedCards).catch(() => { setSavedCards([]); toastError("Saved network cards", "Could not load the saved network cards."); });
     void listInstallerMedia().then((items) => setMedia(items.filter((item) => item.validation_state === "valid"))).catch(() => setMedia([]));
   }, [fetchClients, toastError]);
   useEffect(() => { selectedClient.current = clientId; }, [clientId]);
@@ -205,7 +215,7 @@ export default function ClientProvisioning() {
   const chooseClient = useCallback((id) => {
     loadGeneration.current += 1;
     selectedClient.current = id;
-    setClientId(id); setRegressionClients([]); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setAssignOnReady(false); setLoading(!!id && id !== SERVER_BUILD);
+    setClientId(id); setRegressionClients([]); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setChosenCards([]); setAssignOnReady(false); setLoading(!!id && id !== SERVER_BUILD);
     if (id === SERVER_BUILD) { setRecipe("windows"); setMediaId(""); }
   }, []);
   // The machine and its client disappear once the build has closed.
@@ -218,9 +228,12 @@ export default function ClientProvisioning() {
       try {
         const current = await getServerBuild();
         if (current.client_id === buildClientId || selectedClient.current !== buildClientId) return;
+        // A new image is named alone, an added snapshot as image@snapshot.
         const name = buildImage.current;
+        const [imageName, snapshotName] = (name ?? "").split("@");
         const masters = name ? await listMasters() : [];
-        if (masters.some((image) => image.status === "ready" && image.name.split("/").at(-1) === name)) {
+        const built = masters.find((image) => image.status === "ready" && [image.name, image.name.split("/").at(-1)].includes(imageName));
+        if (built && (!snapshotName || (await getStorageOrderedSnapshots(built.id)).some((item) => item.name === snapshotName))) {
           success("Build on this server", `Windows image ${name} was verified and published.`);
         }
         setServerBuild(current);
@@ -243,17 +256,23 @@ export default function ClientProvisioning() {
   const startOnServer = async () => {
     if (!await confirm({
       title: "Build on this server",
-      description: "The server starts a temporary virtual machine, installs Windows on a new private image, and boots it once to verify it. The virtual machine is removed when the build closes. It uses 4 GB of memory while it runs.",
+      description: `The server starts a temporary virtual machine, ${adapting ? "adds the chosen network cards to a private copy of the image" : "installs Windows on a new private image"}, and boots it once to verify it. The virtual machine is removed when the build closes. It uses 4 GB of memory while it runs.`,
       confirmText: "Continue",
       confirmVariant: "default",
     })) return;
     setBusy(true);
     try {
-      const { client_id } = await startServerBuild({ media_id: mediaId, image_name: imageName, size_gb: Number(sizeGb), ...editionPayload });
+      const { client_id } = await startServerBuild({
+        media_id: mediaId,
+        ...(adapting
+          ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot, publish_snapshot: imageName }
+          : { image_name: imageName, size_gb: Number(sizeGb), ...editionPayload }),
+        ...cardsPayload,
+      });
       setServerBuild({ unavailable: null, client_id });
       chooseClient(client_id);
       void fetchClients();
-      success("Build on this server", "The virtual machine is installing Windows.");
+      success("Build on this server", adapting ? "The virtual machine is adding the network cards." : "The virtual machine is installing Windows.");
     } catch (err) {
       toastError("Build on this server", err.message || "The build could not start.");
       await loadServerBuild();
@@ -278,7 +297,7 @@ export default function ClientProvisioning() {
   const validMedia = directVerification || (rawCapturing
     ? rawSource.trim() && media.some((item) => item.id === mediaId && item.media_type === "linux_iso")
     : capturing || mediaId);
-  const canStart = !busy && !loading && validMedia && (!editionMediaId || currentEditions) && !(onServer && (serverBuild?.unavailable || buildClientId))
+  const canStart = !busy && !loading && validMedia && (!editionMediaId || currentEditions) && !(onServer && (serverBuild?.unavailable || buildClientId || (adapting && !chosenCards.length)))
     && (superMaintenance ? superClientId : (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : validDraftSize))
     && (!linux || (username && passwordHash));
 
@@ -403,7 +422,7 @@ export default function ClientProvisioning() {
                 <div className="grid gap-1.5">
                   <label htmlFor="factory-method" className="text-xs font-medium text-muted-foreground">Installation method</label>
                   <NativeSelect id="factory-method" value={recipe} onChange={(event) => { setRecipe(event.target.value); setSourceSnapshot(""); setSourceSnapshots([]); }} disabled={busy}>
-                    {recipes.filter(([value]) => !onServer || value === "windows").map(([value, label]) => <NativeSelectOption key={value} value={value}>{label}</NativeSelectOption>)}
+                    {recipes.filter(([value]) => !onServer || serverRecipes.includes(value)).map(([value, label]) => <NativeSelectOption key={value} value={value}>{label}</NativeSelectOption>)}
                   </NativeSelect>
                 </div>
               </div>
@@ -472,7 +491,26 @@ export default function ClientProvisioning() {
                 </div>
               )}
 
-              {(adapting || superMaintenance) && clients.some((item) => item.id !== clientId && item.enabled !== false) && (
+              {offerCards && (savedCards.length > 0 || (onServer && adapting)) && (
+                <fieldset className="grid gap-1.5">
+                  <legend className="text-xs font-medium text-muted-foreground">Add saved network cards</legend>
+                  {savedCards.length > 0
+                    ? <p className="text-xs text-muted-foreground">The image also gets these cards, without their PCs. The verification does not boot them, so start one PC with each card before you roll the image out.</p>
+                    : <p className="text-xs text-muted-foreground">No cards are saved yet. Save them from a working image on the Network Drivers page.</p>}
+                  {savedCards.map((card) => (
+                    <label key={card.id} className="flex items-start gap-2 text-sm">
+                      <input type="checkbox" className="mt-1" checked={chosenCards.includes(card.id)}
+                        disabled={busy || (chosenCards.length >= MAX_SAVED_CARDS && !chosenCards.includes(card.id))}
+                        onChange={(event) => setChosenCards(event.target.checked
+                          ? [...chosenCards, card.id]
+                          : chosenCards.filter((id) => id !== card.id))} />
+                      <span>{card.name}<span className="block break-all font-mono-data text-xs text-muted-foreground">{card.instance_id}</span></span>
+                    </label>
+                  ))}
+                </fieldset>
+              )}
+
+              {(superMaintenance || (adapting && !onServer)) && clients.some((item) => item.id !== clientId && item.enabled !== false) && (
                 <fieldset className="grid gap-1.5">
                   <legend className="text-xs font-medium text-muted-foreground">Recheck existing boot NICs</legend>
                   <p className="text-xs text-muted-foreground">Select up to eight powered-off clients. Boot each when the session names it, then shut it down. Groups following the latest snapshot can pick up the release on reboot.</p>

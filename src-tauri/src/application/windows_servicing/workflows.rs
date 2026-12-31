@@ -455,6 +455,8 @@ pub(crate) async fn assignment_workflow(
                     super_client_tools: false,
                     super_verify_only: false,
                     regression_clients: Vec::new(),
+                    saved_network_cards: Vec::new(),
+                    unattended: false,
                     size_gb: None,
                     source_image_id: Some(source.id.clone()),
                     source_snapshot: Some(snapshot_name.to_string()),

@@ -24,6 +24,7 @@ pub mod windows_linux_registry;
 pub mod windows_nexboot_adaptation;
 pub mod windows_personalization;
 pub mod windows_remote_servicing;
+pub mod windows_saved_nic;
 pub mod windows_super_candidate;
 
 pub use driver_injection::{

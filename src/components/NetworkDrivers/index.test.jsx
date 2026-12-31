@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   error: vi.fn(),
 }));
 
+vi.mock("./SavedNetworkCards", () => ({ default: () => null }));
 vi.mock("@/api/client", () => ({ apiRequest: vi.fn() }));
 vi.mock("@/contexts/auth", () => ({ useAuth: () => ({ user: { role: "admin" } }) }));
 vi.mock("@/contexts/confirmDialog", () => ({ useConfirm: () => mocks.confirm }));

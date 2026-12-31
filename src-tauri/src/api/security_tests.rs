@@ -511,6 +511,10 @@ async fn audit_sensitive_mutations_require_admin() {
             json!({"media_id":"missing","image_name":"windows-test","size_gb":64}),
         ),
         (
+            "/api/network-cards",
+            json!({"image_id":"missing","snapshot":"installed"}),
+        ),
+        (
             "/api/clients/missing/chap/rotate",
             json!({"service":"iftop"}),
         ),
@@ -589,6 +593,15 @@ async fn installer_media_and_super_mutations_are_authenticated_and_admin_only() 
         request(&app, "GET", editions, &user, json!(null)).await,
         StatusCode::FORBIDDEN
     );
+    for (method, path) in [
+        ("GET", "/api/network-cards"),
+        ("DELETE", "/api/network-cards/1"),
+    ] {
+        assert_eq!(
+            request(&app, method, path, &user, json!(null)).await,
+            StatusCode::FORBIDDEN
+        );
+    }
     // A well-formed preparation request must still be refused before any storage work.
     assert_eq!(
         request(

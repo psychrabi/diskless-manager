@@ -578,11 +578,19 @@ endlocal
         {
             bail!("invalid installation session identifier for a driver bundle");
         }
-        for path in [
-            self.bundle_dir().join(format!("{session_id}.zip")),
-            self.bundle_dir().join(format!("{session_id}.json")),
-        ] {
-            if path.is_file() {
+        let entries = match fs::read_dir(self.bundle_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("failed to list driver bundles"),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let stem = path.file_stem().and_then(|stem| stem.to_str());
+            // Saved network cards have bundles of their own: `<session>-card7`.
+            let owned = stem
+                .and_then(|stem| stem.strip_prefix(session_id))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("-card"));
+            if owned && path.is_file() {
                 fs::remove_file(&path)
                     .with_context(|| format!("failed to remove {}", path.display()))?;
             }
@@ -1084,6 +1092,30 @@ fn require_package_catalog(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn removing_a_session_bundle_includes_its_cards_but_no_other_session() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in [
+            "s-1.zip",
+            "s-1.json",
+            "s-1-card7.zip",
+            "s-10.zip",
+            "s-2.json",
+        ] {
+            std::fs::write(directory.path().join(name), "x").unwrap();
+        }
+        NetworkDriverInjectionPlugin::new(directory.path())
+            .with_bundle_directory(directory.path())
+            .remove_session_bundle("s-1")
+            .unwrap();
+        let mut left = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, ["s-10.zip", "s-2.json"]);
+    }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let staging = tempfile::tempdir().unwrap();

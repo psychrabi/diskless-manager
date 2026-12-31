@@ -83,6 +83,12 @@ impl LinuxRegistryHive {
     }
 
     pub fn read(&self, hive: &Path) -> Result<RegistryHiveSnapshot> {
+        Ok(self.read_with_export(hive)?.1)
+    }
+
+    /// The parsed hive with the export it came from, which keeps the case of
+    /// keys and the raw form of values. Sections are `[\Key\Subkey]`.
+    pub(crate) fn read_with_export(&self, hive: &Path) -> Result<(String, RegistryHiveSnapshot)> {
         checked_hive(hive)?;
         let hive = if hive.is_absolute() {
             hive.to_owned()
@@ -120,7 +126,9 @@ impl LinuxRegistryHive {
         {
             bail!("registry export failed (tool output withheld)");
         }
-        parse_export(std::str::from_utf8(&bytes).context("registry export is not UTF-8")?)
+        let export = String::from_utf8(bytes).context("registry export is not UTF-8")?;
+        let snapshot = parse_export(&export)?;
+        Ok((export, snapshot))
     }
 
     /// Merge only requested values into a private copy, verify, then atomically replace.
@@ -389,7 +397,7 @@ fn decode_text(kind: u32, bytes: &[u8]) -> Option<RegistryArmValue> {
     })
 }
 
-fn parse_export(input: &str) -> Result<RegistryHiveSnapshot> {
+pub(super) fn parse_export(input: &str) -> Result<RegistryHiveSnapshot> {
     if input.len() as u64 > MAX_EXPORT {
         bail!("registry export exceeds size limit");
     }

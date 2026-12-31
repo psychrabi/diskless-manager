@@ -20,6 +20,7 @@ const { api, store, toast, confirm } = vi.hoisted(() => ({
     serverBuild: vi.fn(),
     startServerBuild: vi.fn(),
     editions: vi.fn(),
+    cards: vi.fn(),
   },
   store: { clients: [] },
   toast: { success: vi.fn(), error: vi.fn() },
@@ -42,6 +43,7 @@ vi.mock("@/api/modules/clientProvisioning", () => ({
   getServerBuild: api.serverBuild,
   startServerBuild: api.startServerBuild,
 }));
+vi.mock("@/api/modules/networkCards", () => ({ listNetworkCards: api.cards }));
 vi.mock("@/api/modules/images", () => ({ getStorageOrderedSnapshots: vi.fn().mockResolvedValue([{ name: "previous" }, { name: "gold" }]), listMasters: vi.fn().mockResolvedValue([
   { id: "source-other", name: "pool/other-windows", os_type: "windows", status: "ready", snapshots: [{ name: "gold" }, { name: "wrong-db-order" }] },
   { id: "not-ready", name: "pool/draft", os_type: "windows", status: "draft", snapshots: [] },
@@ -112,6 +114,7 @@ beforeEach(() => {
   api.list.mockResolvedValue([]);
   api.serverBuild.mockResolvedValue({ unavailable: null, client_id: null });
   api.editions.mockResolvedValue([{ index: 1, name: "Windows 11 Home" }, { index: 6, name: "Windows 11 Pro" }]);
+  api.cards.mockResolvedValue([]);
   api.identity.mockResolvedValue({ profile: null, cache: null });
     api.start.mockResolvedValue({ id: "session-ready", state: "waiting", progress: 0 });
   api.preview.mockResolvedValue({ files: { "user-data": "hostname: preview-pc\n", "meta-data": "instance-id: preview\n" } });
@@ -131,7 +134,7 @@ describe("Building on this server", () => {
     api.list.mockResolvedValue([installation("installing", 35, { recipe: "windows", kind: "factory", image_name: "win11-lab" })]);
     renderPage();
     await user.selectOptions(screen.getByLabelText("Client"), screen.getByRole("option", { name: option }));
-    expect(within(screen.getByLabelText("Installation method")).getAllByRole("option")).toHaveLength(1);
+    expect(within(screen.getByLabelText("Installation method")).getAllByRole("option")).toHaveLength(2);
     expect(screen.queryByRole("option", { name: /Ubuntu ISO/ })).not.toBeInTheDocument();
     expect(screen.queryByText("Hardware identity")).not.toBeInTheDocument();
     const create = screen.getByRole("button", { name: "Create verified image" });
@@ -148,6 +151,27 @@ describe("Building on this server", () => {
     expect(await screen.findByText(/Windows installation: installing · 35%/)).toBeInTheDocument();
     expect(api.list).toHaveBeenCalledWith("vm-1");
     expect(screen.queryByLabelText("Published image name")).not.toBeInTheDocument();
+  });
+
+  it("adds saved network cards to an existing image without a client", async () => {
+    const user = userEvent.setup();
+    api.cards.mockResolvedValue([{ id: 7, name: "Realtek 2.5GbE", instance_id: "PCI\\VEN_10EC&DEV_8125\\01" }]);
+    api.startServerBuild.mockResolvedValue({ client_id: "vm-1" });
+    renderPage();
+    await user.selectOptions(screen.getByLabelText("Client"), screen.getByRole("option", { name: option }));
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows_adapt");
+    await user.selectOptions(screen.getByLabelText("Installer media"), await screen.findByRole("option", { name: /Windows ISO/ }));
+    await user.selectOptions(screen.getByLabelText("Source Windows image"), "source-other");
+    await waitFor(() => expect(screen.getByLabelText("Source snapshot")).toHaveValue("gold"));
+    await user.type(screen.getByLabelText("New snapshot name"), "more-cards");
+    const create = screen.getByRole("button", { name: "Create verified image" });
+    expect(create).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: /Realtek 2.5GbE/ }));
+    await user.click(create);
+    expect(api.startServerBuild).toHaveBeenCalledWith({
+      media_id: "media-win", source_image_id: "source-other", source_snapshot: "gold",
+      publish_snapshot: "more-cards", saved_network_cards: [7],
+    });
   });
 
   it("installs the first edition when the ISO cannot be read", async () => {
@@ -201,6 +225,23 @@ describe("Client provisioning page", () => {
       recipe: "windows", media_id: "media-1", raw_capture_source: "nvme-eui.0025380000000000",
       image_name: "whole-windows", size_gb: 256, assign_on_ready: false, confirm_erase: true,
     });
+  });
+
+  it("offers saved network cards for Windows only and sends the chosen ones", async () => {
+    const user = userEvent.setup();
+    api.cards.mockResolvedValue([{ id: 7, name: "Realtek 2.5GbE", instance_id: "PCI\\A\\1" }, { id: 8, name: "Intel I225", instance_id: "PCI\\B\\1" }]);
+    renderPage();
+    await selectClient(user);
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows");
+    await user.click(await screen.findByRole("checkbox", { name: /Intel I225/ }));
+    await user.selectOptions(screen.getByLabelText("Installation method"), "ubuntu");
+    expect(screen.queryByText("Add saved network cards")).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows");
+    await user.selectOptions(screen.getByLabelText("Installer media"), await screen.findByRole("option", { name: /Windows ISO/ }));
+    await user.type(screen.getByLabelText("Published image name"), "win11");
+    await screen.findByRole("option", { name: "Windows 11 Pro" });
+    await user.click(screen.getByRole("button", { name: "Create verified image" }));
+    expect(api.start).toHaveBeenCalledWith(client.id, expect.objectContaining({ recipe: "windows", saved_network_cards: [8] }));
   });
 
   it("requests a sparse NTFS copy only when the administrator opts in", async () => {

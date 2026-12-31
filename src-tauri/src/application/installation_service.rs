@@ -1,6 +1,6 @@
 //! Client-bound installation sessions. Partitioning is performed only by scoped, identity-gated boot payloads.
 use crate::{
-    application::image_service::Publication,
+    application::{image_service::Publication, saved_network_cards},
     core::image::CreateImageRequest,
     domain::{Client, InstallerProfile},
     infrastructure::iscsi::{ChapCredentials, IscsiLunSpec, IscsiTargetSpec},
@@ -50,6 +50,9 @@ pub struct CreateInstallation {
     pub publish_snapshot: Option<String>,
     #[serde(default)]
     pub regression_clients: Vec<String>,
+    /// Windows only: saved network cards the image is also prepared for.
+    #[serde(default)]
+    pub saved_network_cards: Vec<i64>,
     #[serde(default)]
     pub assign_on_ready: bool,
     pub confirm_erase: bool,
@@ -57,6 +60,9 @@ pub struct CreateInstallation {
     pub password_hash: Option<String>,
     #[serde(default)]
     pub profile: Option<InstallerProfile>,
+    /// Nobody sits at the client, so WinPE starts without its operator window.
+    #[serde(skip)]
+    pub unattended: bool,
     #[serde(skip)]
     pub shared_boot_nic_groups: Option<Vec<Vec<String>>>,
     #[serde(skip)]
@@ -185,6 +191,53 @@ pub(crate) struct IntoSource {
     pub(crate) source_id: String,
     pub(crate) origin: String,
     pub(crate) release: String,
+}
+
+fn card_bundle_id(session_id: &str, card: i64) -> String {
+    format!("{session_id}-card{card}")
+}
+
+/// How WinPE adds one saved card: its driver, boot arming and registry entries.
+/// A card without a catalog driver uses the one Windows brings along.
+fn saved_card_manifest(
+    plugin: &crate::infrastructure::pxe::NetworkDriverInjectionPlugin,
+    catalog: &[crate::infrastructure::pxe::NetworkDriverPackage],
+    session_id: &str,
+    card: saved_network_cards::CardIdentity,
+) -> Result<(i64, serde_json::Value)> {
+    let target = crate::infrastructure::pxe::ImageDriverTarget {
+        architecture: Some("amd64".to_owned()),
+        boot_nic_ids: card.nic.hardware_ids.clone(),
+        ..Default::default()
+    };
+    let packages = crate::infrastructure::pxe::select_compatible_for_image(catalog, &target)
+        .into_iter()
+        .map(|selected| selected.driver_id)
+        .collect::<Vec<_>>();
+    let boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
+        catalog,
+        &packages,
+        &[card.nic.hardware_ids],
+        std::slice::from_ref(&card.nic.instance_id),
+        crate::infrastructure::pxe::BootNicIdentitySource::LiveWinPe,
+    )?;
+    let bundle = if packages.is_empty() {
+        None
+    } else {
+        Some(plugin.build_session_bundle(&card_bundle_id(session_id, card.id), &packages)?)
+    };
+    Ok((
+        card.id,
+        json!({
+            "name": card.nic.name,
+            "instance_id": card.nic.instance_id,
+            "inf_sha256": card.nic.inf_sha256,
+            "registry": card.nic.registry,
+            "boot_arm": boot_arm,
+            "driver_bundle_sha256": bundle.as_ref().map(|bundle| &bundle.sha256),
+            "driver_bundle_bytes": bundle.as_ref().map(|bundle| bundle.bytes),
+        }),
+    ))
 }
 
 /// `None` for sessions that publish their draft as an image of its own.
@@ -377,6 +430,7 @@ impl InstallationService {
             self.remove_adaptation_bundle(&session.id).await;
             return self.repository.finish_published_cleanup(&session).await;
         }
+        self.save_network_cards(&session).await;
         self.publish_into_source(&mut session).await?;
         if let Some(revision_id) = shared_driver_revision_id(&session.config_json)? {
             let image_id = session
@@ -421,6 +475,27 @@ impl InstallationService {
             .await
             .context("failed to record the published image assignment")
     }
+    /// Keep the cards this session prepared the image for, so that other images
+    /// can get them without the PC. Missing one never blocks a publication.
+    async fn save_network_cards(&self, session: &InstallationSession) {
+        // A server build only adds its own virtual card, which every build has.
+        if session.recipe != "windows" || session.unattended() {
+            return;
+        }
+        let Some(draft_id) = session.draft_image_id.as_deref() else {
+            return;
+        };
+        let saved = async {
+            let draft = self.state.application.images.get(draft_id).await?;
+            let source = session.image_name.as_deref().unwrap_or(&draft.name);
+            saved_network_cards::save_from_draft(&self.state, &draft.name, source).await
+        }
+        .await;
+        if let Err(error) = saved {
+            tracing::warn!(session_id = %session.id, error = %format_args!("{error:#}"), "could not save the network cards of the image");
+        }
+    }
+
     /// Add a verified adaptation to its source image and drop the draft. When
     /// the source can no longer take it, the draft is published as an image
     /// instead, so verified work is never lost. Safe to retry.
@@ -622,6 +697,7 @@ impl InstallationService {
 
     async fn prepare(&self, id: &str, request: CreateInstallation) -> Result<InstallationSession> {
         validate_request(&request)?;
+        saved_network_cards::identities(&self.state.db_pool, &request.saved_network_cards).await?;
         ensure!(
             request.regression_clients.is_empty()
                 || (request.recipe == "windows"
@@ -883,6 +959,8 @@ impl InstallationService {
                 "source_image_name":source.as_ref().map(|image| &image.name), "source_snapshot":request.source_snapshot,
                 "publish_snapshot":release,
                 "regression_clients":request.regression_clients,
+                "saved_network_cards":request.saved_network_cards,
+                "unattended":request.unattended,
                 "shared_boot_nic_groups":request.shared_boot_nic_groups,
                 "expected_boot_nic_instance":request.expected_boot_nic_instance,
                 "shared_boot_driver_ids":request.shared_boot_driver_ids,
@@ -2110,12 +2188,18 @@ impl InstallationService {
             &boot_nic_ids,
             request.boot_nic_instance_id.as_deref(),
         )?;
+        let own_instance = request.boot_nic_instance_id.unwrap_or_default();
+        let mut saved_cards =
+            saved_network_cards::identities(&self.state.db_pool, &session.saved_network_cards()?)
+                .await?;
+        // The adapter WinPE runs on is prepared from its live state.
+        saved_cards.retain(|card| !card.nic.instance_id.eq_ignore_ascii_case(&own_instance));
         let preserve_boot_nic_identities =
             session.super_owner()?.is_some() || session.verification_clients()?.1.is_some();
         let root = self.state.settings.read().await.http.root_dir.clone();
         let bundle_root = self.driver_bundle_root();
         let session_id = session.id.clone();
-        let (packages, bundle, boot_arm) = tokio::task::spawn_blocking(move || {
+        let (packages, bundle, boot_arm, cards) = tokio::task::spawn_blocking(move || {
             let plugin = crate::infrastructure::pxe::NetworkDriverInjectionPlugin::new(root)
                 .with_bundle_directory(bundle_root);
             let catalog = plugin.list()?;
@@ -2163,7 +2247,11 @@ impl InstallationService {
             } else {
                 Some(plugin.build_session_bundle(&session_id, &package_ids)?)
             };
-            Ok::<_, anyhow::Error>((package_ids, bundle, boot_arm))
+            let cards = saved_cards
+                .into_iter()
+                .map(|card| saved_card_manifest(&plugin, &catalog, &session_id, card))
+                .collect::<Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((package_ids, bundle, boot_arm, cards))
         })
         .await??;
         if packages.is_empty() {
@@ -2177,6 +2265,17 @@ impl InstallationService {
         }
         let settings = self.state.settings.read().await.clone();
         let base = Self::installer_api_base(&settings);
+        let cards = cards
+            .into_iter()
+            .map(|(card, mut entry)| {
+                if entry["driver_bundle_sha256"].is_string() {
+                    entry["driver_bundle_url"] = json!(format!(
+                        "{base}/api/installer/{id}/{token}/adaptation/cards/{card}/drivers.zip"
+                    ));
+                }
+                entry
+            })
+            .collect::<Vec<_>>();
         let servicer_root = settings.http.root_dir.clone();
         let (servicer, gui) = tokio::task::spawn_blocking(move || {
             let root = std::path::Path::new(&servicer_root);
@@ -2199,6 +2298,7 @@ impl InstallationService {
             "servicer_gui_sha256": gui.as_ref().map(|(_, sha256)| sha256.clone()),
             "boot_arm": boot_arm,
             "preserve_boot_nic_identities": preserve_boot_nic_identities,
+            "saved_cards": cards,
             "reporter": {
                 "server_url": base,
                 "export_package": false,
@@ -2207,12 +2307,14 @@ impl InstallationService {
         }))
     }
 
-    /// Serve the exact bundle the manifest advertised for this session.
+    /// Serve the exact bundle the manifest advertised for this session, or for
+    /// one of its saved network cards.
     pub async fn adaptation_bundle(
         &self,
         id: &str,
         token: &str,
         ip: IpAddr,
+        card: Option<i64>,
     ) -> Result<axum::body::Body> {
         let session = self.authorize(id, token, ip).await?;
         ensure!(
@@ -2225,11 +2327,14 @@ impl InstallationService {
         );
         let root = self.state.settings.read().await.http.root_dir.clone();
         let bundle_root = self.driver_bundle_root();
-        let session_id = session.id.clone();
+        let bundle_id = match card {
+            Some(card) => card_bundle_id(&session.id, card),
+            None => session.id.clone(),
+        };
         let bundle = tokio::task::spawn_blocking(move || {
             crate::infrastructure::pxe::NetworkDriverInjectionPlugin::new(root)
                 .with_bundle_directory(bundle_root)
-                .existing_session_bundle(&session_id)
+                .existing_session_bundle(&bundle_id)
         })
         .await??
         .context("no driver bundle was selected for this installation")?;
@@ -2492,6 +2597,19 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
     ensure!(
         r.publish_snapshot.is_none() || r.source_image_id.is_some(),
         "only an adaptation adds a snapshot to an existing image"
+    );
+    ensure!(
+        r.saved_network_cards.is_empty()
+            || (r.recipe == "windows"
+                && !r.super_verify_only
+                && r.saved_network_cards.len() <= saved_network_cards::MAX_CARDS
+                && r.saved_network_cards
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == r.saved_network_cards.len()),
+        "choose up to {} different saved network cards, for a Windows installation or adaptation",
+        saved_network_cards::MAX_CARDS
     );
     ensure!(
         r.confirm_erase,
@@ -2779,6 +2897,8 @@ mod tests {
             super_client_tools: false,
             super_verify_only: false,
             regression_clients: Vec::new(),
+            saved_network_cards: Vec::new(),
+            unattended: false,
             source_snapshot: None,
             assign_on_ready: false,
             confirm_erase: true,

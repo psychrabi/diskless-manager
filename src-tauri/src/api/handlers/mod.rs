@@ -36,6 +36,7 @@ pub mod nvmeof;
 pub mod pxe;
 pub mod reconciliation;
 pub mod remote_console;
+pub mod saved_network_cards;
 pub mod server_image_build;
 pub mod services;
 pub mod setup;

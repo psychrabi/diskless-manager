@@ -1738,6 +1738,7 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
     assert_eq!(manifest["boot_arm"]["require_boot_nic_identity"], false);
     assert_eq!(manifest["boot_arm"]["require_boot_nic_binding"], true);
     assert_eq!(manifest["driver_packages"], json!([package_id]));
+    assert_eq!(manifest["saved_cards"], json!([]));
     assert_eq!(manifest["reporter"]["installation_verification"], true);
     assert!(manifest["reporter"].get("client_id").is_none());
     let checksum = manifest["driver_bundle_sha256"]
@@ -1833,6 +1834,57 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
             .0,
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn winpe_adaptation_lists_the_saved_cards_except_its_own() {
+    use crate::application::saved_network_cards::tests::store_card;
+    let fixture = fixture().await;
+    let token = "e".repeat(64);
+    fixture
+        .insert_session("saved-cards", "media-a", "windows", &token)
+        .await;
+    let pool = &fixture.state.db_pool;
+    let own = r"PCI\VEN_8086&DEV_15F3\4&1234&0&10";
+    let own_card = store_card(pool, own, "Intel").await;
+    let other = store_card(pool, r"PCI\VEN_10EC&DEV_8125\01000000684CE00000", "Realtek").await;
+    sqlx::query("UPDATE installation_sessions SET config_json = json_set(config_json, '$.saved_network_cards', json(?)) WHERE id = 'saved-cards'")
+        .bind(json!([own_card, other]).to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let base = format!("/api/installer/saved-cards/{token}");
+    let (status, body) = fixture
+        .scoped(
+            &format!("{base}/adaptation"),
+            CLIENT_IP,
+            Some(json!({
+                "boot_nic_ids": [r"PCI\VEN_8086&DEV_15F3"],
+                "boot_nic_instance_id": own,
+                "boot_nic_mac": "02:00:00:00:00:01"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let manifest: Value = serde_json::from_str(&body).unwrap();
+    let cards = manifest["saved_cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["name"], "Realtek");
+    assert_eq!(cards[0]["inf_sha256"], "ab");
+    assert_eq!(
+        cards[0]["boot_arm"]["expected_boot_nic_groups"],
+        json!([[r"PCI\VEN_10EC&DEV_8125"]])
+    );
+    // Without a catalog driver, Windows' own driver is used.
+    assert!(cards[0].get("driver_bundle_url").is_none());
+    let (status, _) = fixture
+        .scoped_get_bytes(
+            &format!("{base}/adaptation/cards/{other}/drivers.zip"),
+            CLIENT_IP,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 /// A session that stopped without cleaning up (deadline expiry, installer
