@@ -199,7 +199,10 @@ fn stored_range(start: Option<&str>, end: Option<&str>) -> Option<(Ipv4Addr, Ipv
     Some((start?.parse().ok()?, end?.parse().ok()?))
 }
 
-fn next_free_ip(range: (Ipv4Addr, Ipv4Addr), used: &HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
+pub(crate) fn next_free_ip(
+    range: (Ipv4Addr, Ipv4Addr),
+    used: &HashSet<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
     (u32::from(range.0)..=u32::from(range.1))
         .map(Ipv4Addr::from)
         .find(|candidate| !used.contains(candidate))

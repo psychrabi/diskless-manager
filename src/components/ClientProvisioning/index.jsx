@@ -11,7 +11,7 @@ import { useToastStore } from "@/store/useToastStore";
 import {
   listInstallations, startInstallation, previewInstallation, clearInstallations, cancelInstallation, closeInstallationRecovery, retryInstallation,
   getHardwareIdentity, captureHardwareIdentity, applyHardwareIdentity,
-  removeHardwareIdentity, requestHardwareInventory,
+  removeHardwareIdentity, requestHardwareInventory, getServerBuild, startServerBuild,
 } from "@/api/modules/clientProvisioning";
 import { getStorageOrderedSnapshots, listMasters } from "@/api/modules/images";
 import { listInstallerMedia } from "@/api/modules/installerMedia";
@@ -30,6 +30,8 @@ const recipes = [
   ["fedora", "Fedora unattended installation"],
   ["debian", "Debian unattended installation"],
 ];
+// Stands for a temporary virtual machine on the server; it has no client yet.
+const SERVER_BUILD = "server-build";
 const factoryPhases = ["Prepare", "Install", "Adapt", "Save", "Verify", "Publish"];
 const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2, saving: 3, verifying: 4, published: 5 };
 const activeIdentityStates = new Set(["preparing", "applying", "deleting"]);
@@ -71,7 +73,15 @@ export default function ClientProvisioning() {
   const [loading, setLoading] = useState(false);
   const selectedClient = useRef(clientId);
   const loadGeneration = useRef(0);
-  const client = clients.find((item) => item.id === clientId);
+  const buildImage = useRef(null);
+  const [serverBuild, setServerBuild] = useState(null);
+  const onServer = clientId === SERVER_BUILD;
+  const buildClientId = serverBuild?.client_id;
+  const watchingBuild = Boolean(buildClientId) && clientId === buildClientId;
+  const client = onServer
+    ? { name: "This server" }
+    : clients.find((item) => item.id === clientId)
+      ?? (watchingBuild ? { id: buildClientId, name: "Build machine on this server" } : undefined);
   const directVerification = recipe === "windows_super_verify";
   const superMaintenance = directVerification || recipe === "windows_super";
   const adapting = recipe === "windows_adapt";
@@ -105,7 +115,7 @@ export default function ClientProvisioning() {
     if (commands.length) value.post_install_commands = commands;
     return Object.keys(value).length ? value : undefined;
   };
-  const assignedImage = client?.master && client.master !== "pending";
+  const assignedImage = Boolean(client?.master) && client.master !== "pending";
   const showDraftFields = recipe !== "interactive" || !assignedImage;
   const draftSize = showDraftFields && !adapting && !superMaintenance ? sizeGb : "";
   const buildRequest = () => {
@@ -133,8 +143,13 @@ export default function ClientProvisioning() {
     void listInstallerMedia().then((items) => setMedia(items.filter((item) => item.validation_state === "valid"))).catch(() => setMedia([]));
   }, [fetchClients, toastError]);
   useEffect(() => { selectedClient.current = clientId; }, [clientId]);
+  const loadServerBuild = useCallback(() => getServerBuild().then(setServerBuild).catch(() => {
+    setServerBuild({ unavailable: "Could not check whether this server can run a virtual machine.", client_id: null });
+  }), []);
+  useEffect(() => { void loadServerBuild(); }, [loadServerBuild]);
+  useEffect(() => { if (watchingBuild && sessions[0]?.session) buildImage.current = sessions[0].session.image_name; }, [watchingBuild, sessions]);
   const load = useCallback(async (notify = true) => {
-    if (!clientId || selectedClient.current !== clientId) return;
+    if (!clientId || clientId === SERVER_BUILD || selectedClient.current !== clientId) return;
     const requestedClient = clientId;
     const generation = ++loadGeneration.current;
     const isCurrent = () => generation === loadGeneration.current && selectedClient.current === requestedClient;
@@ -158,7 +173,7 @@ export default function ClientProvisioning() {
     [consoleId, sessions, identity]
   );
   useEffect(() => {
-    if (!clientId) return;
+    if (!clientId || clientId === SERVER_BUILD) return;
     const initial = setTimeout(() => { void load(); }, 0);
     if (!hasActiveWork) return () => clearTimeout(initial);
     let polling = false;
@@ -171,6 +186,36 @@ export default function ClientProvisioning() {
     return () => { clearTimeout(initial); clearInterval(timer); };
   }, [clientId, load, hasActiveWork]);
 
+  const chooseClient = useCallback((id) => {
+    loadGeneration.current += 1;
+    selectedClient.current = id;
+    setClientId(id); setRegressionClients([]); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setAssignOnReady(false); setLoading(!!id && id !== SERVER_BUILD);
+    if (id === SERVER_BUILD) { setRecipe("windows"); setMediaId(""); }
+  }, []);
+  // The machine and its client disappear once the build has closed.
+  useEffect(() => {
+    if (!watchingBuild) return;
+    let checking = false;
+    const timer = setInterval(async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const current = await getServerBuild();
+        if (current.client_id === buildClientId || selectedClient.current !== buildClientId) return;
+        const name = buildImage.current;
+        const masters = name ? await listMasters() : [];
+        if (masters.some((image) => image.status === "ready" && image.name.split("/").at(-1) === name)) {
+          success("Build on this server", `Windows image ${name} was verified and published.`);
+        }
+        setServerBuild(current);
+        chooseClient("");
+        void fetchClients();
+      } catch { /* The next check retries. */ }
+      finally { checking = false; }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [watchingBuild, buildClientId, chooseClient, fetchClients, success]);
+
   const run = async (action, message, question) => {
     if (question && !await confirm({ title: question.title, description: question.description, confirmText: "Continue", confirmVariant: question.destructive ? "destructive" : "default" })) return;
     setBusy(true);
@@ -179,12 +224,26 @@ export default function ClientProvisioning() {
     // A failed or timed-out request can still have changed the session.
     finally { await load(); setBusy(false); }
   };
-  const chooseClient = (id) => {
-    loadGeneration.current += 1;
-    selectedClient.current = id;
-    setClientId(id); setRegressionClients([]); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setAssignOnReady(false); setLoading(!!id);
+  const startOnServer = async () => {
+    if (!await confirm({
+      title: "Build on this server",
+      description: "The server starts a temporary virtual machine, installs Windows on a new private image, and boots it once to verify it. The virtual machine is removed when the build closes. It uses 4 GB of memory while it runs.",
+      confirmText: "Continue",
+      confirmVariant: "default",
+    })) return;
+    setBusy(true);
+    try {
+      const { client_id } = await startServerBuild({ media_id: mediaId, image_name: imageName, size_gb: Number(sizeGb) });
+      setServerBuild({ unavailable: null, client_id });
+      chooseClient(client_id);
+      void fetchClients();
+      success("Build on this server", "The virtual machine is installing Windows.");
+    } catch (err) {
+      toastError("Build on this server", err.message || "The build could not start.");
+      await loadServerBuild();
+    } finally { setBusy(false); }
   };
-  const start = () => run(async () => {
+  const start = () => onServer ? startOnServer() : run(async () => {
     await startInstallation(clientId, buildRequest());
     setPasswordHash("");
   }, "Installation prepared. Boot the selected client to continue.", {
@@ -203,7 +262,7 @@ export default function ClientProvisioning() {
   const validMedia = directVerification || (rawCapturing
     ? rawSource.trim() && media.some((item) => item.id === mediaId && item.media_type === "linux_iso")
     : capturing || mediaId);
-  const canStart = !busy && !loading && validMedia
+  const canStart = !busy && !loading && validMedia && !(onServer && (serverBuild?.unavailable || buildClientId))
     && (superMaintenance ? superClientId : (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : validDraftSize))
     && (!linux || (username && passwordHash));
 
@@ -218,9 +277,9 @@ export default function ClientProvisioning() {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <p className="text-xs font-medium text-muted-foreground">Pipeline</p>
-            <p className="mt-1.5 text-[13px] text-muted-foreground">Nothing reaches the fleet until a real client boots the result.</p>
+            <p className="mt-1.5 text-[13px] text-muted-foreground">Nothing reaches the fleet until the result has booted once.</p>
           </div>
-          <Badge variant="outline">Offline client required</Badge>
+          <Badge variant="outline">Offline client or this server</Badge>
         </div>
         <ol className="mt-4 grid grid-cols-3 gap-2 xl:grid-cols-6">
           {factoryPhases.map((phase, index) => (
@@ -237,17 +296,25 @@ export default function ClientProvisioning() {
         <Card>
           <CardHeader>
             <CardTitle>Target client</CardTitle>
-            <CardDescription>Choose a client, then power it off before starting the build. It will boot again to verify the image.</CardDescription>
+            <CardDescription>Choose a client, then power it off before starting the build. It will boot again to verify the image. A Windows image can also be built on this server, without a client.</CardDescription>
           </CardHeader>
           <CardContent className="grid gap-3">
             <label htmlFor="factory-client" className="text-xs font-medium text-muted-foreground">Client</label>
             <div className="max-w-md">
               <NativeSelect id="factory-client" value={clientId} onChange={(event) => chooseClient(event.target.value)} disabled={busy}>
                 <NativeSelectOption value="">Select a client</NativeSelectOption>
-                {clients.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.name} · {item.status || "Status unknown"} ({item.ip || item.mac})</NativeSelectOption>)}
+                <NativeSelectOption value={buildClientId || SERVER_BUILD}>This server (temporary virtual machine){buildClientId ? " · Building" : ""}</NativeSelectOption>
+                {clients.filter((item) => item.id !== buildClientId).map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.name} · {item.status || "Status unknown"} ({item.ip || item.mac})</NativeSelectOption>)}
               </NativeSelect>
             </div>
-            {client && (
+            {(onServer || watchingBuild) && (
+              <div className="rounded-xl border border-border/70 bg-muted/20 p-3 text-xs text-muted-foreground">
+                {onServer && serverBuild?.unavailable
+                  ? <p role="alert" className="text-destructive">Not available: {serverBuild.unavailable}</p>
+                  : <p>A temporary virtual machine takes the place of the client and is removed when the build closes. The check proves that the image boots on its virtual network card; real PCs with other cards may still need a driver adaptation.</p>}
+              </div>
+            )}
+            {client && !onServer && !watchingBuild && (
               <div className="rounded-xl border border-border/70 bg-muted/20 p-3">
                 <p className="break-all text-[12px] text-muted-foreground">Assigned image: {client.master || "None"} · Firmware: {client.pxe_mode} · Status: {client.status}</p>
               </div>
@@ -289,7 +356,7 @@ export default function ClientProvisioning() {
 
       {client && (
         <>
-          <div className="grid gap-3 sm:grid-cols-3">
+          {!onServer && !watchingBuild && <div className="grid gap-3 sm:grid-cols-3">
             {[
               ["Assigned image", client.master || "None"],
               ["Firmware", client.pxe_mode || "Unknown"],
@@ -300,26 +367,27 @@ export default function ClientProvisioning() {
                 <p className="mt-1.5 truncate font-mono-data text-[12px] font-medium text-foreground">{value}</p>
               </div>
             ))}
-          </div>
+          </div>}
 
           <Card>
             <CardHeader>
-              <CardTitle>New image</CardTitle>
-              <CardDescription>{rawCapturing ? "Copy an internal GPT disk over PXE, then prepare and verify Windows before publishing." : capturing ? "Capture one accessible local Windows installation over PXE, then verify it before publishing." : "The client’s assigned disk, writeback, and game storage are not used. Unattended recipes require compatible full installation media and UEFI."}</CardDescription>
+              <CardTitle>{watchingBuild ? "Image build" : "New image"}</CardTitle>
+              <CardDescription>{watchingBuild ? "The server switches the virtual machine on and off by itself. You can leave this page." : onServer ? "Windows is installed from the selected ISO without questions. Choose a size of at least 64 GiB for Windows 11." : rawCapturing ? "Copy an internal GPT disk over PXE, then prepare and verify Windows before publishing." : capturing ? "Capture one accessible local Windows installation over PXE, then verify it before publishing." : "The client’s assigned disk, writeback, and game storage are not used. Unattended recipes require compatible full installation media and UEFI."}</CardDescription>
             </CardHeader>
             <CardContent className="grid gap-4">
+              {!watchingBuild && <>
               <div className="grid gap-3 sm:grid-cols-2">
                 {!capturing && !directVerification && <div className="grid gap-1.5">
                   <label htmlFor="factory-media" className="text-xs font-medium text-muted-foreground">{rawCapturing ? "Ubuntu Server 24.04 live ISO" : "Installer media"}</label>
                   <NativeSelect id="factory-media" value={mediaId} onChange={(event) => setMediaId(event.target.value)} disabled={busy}>
                     <NativeSelectOption value="">Select validated media</NativeSelectOption>
-                    {media.filter((item) => !rawCapturing || item.media_type === "linux_iso").map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.display_name} ({item.media_type})</NativeSelectOption>)}
+                    {media.filter((item) => onServer ? item.media_type === "windows_iso" : !rawCapturing || item.media_type === "linux_iso").map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.display_name} ({item.media_type})</NativeSelectOption>)}
                   </NativeSelect>
                 </div>}
                 <div className="grid gap-1.5">
                   <label htmlFor="factory-method" className="text-xs font-medium text-muted-foreground">Installation method</label>
                   <NativeSelect id="factory-method" value={recipe} onChange={(event) => { setRecipe(event.target.value); setSourceSnapshot(""); setSourceSnapshots([]); }} disabled={busy}>
-                    {recipes.map(([value, label]) => <NativeSelectOption key={value} value={value}>{label}</NativeSelectOption>)}
+                    {recipes.filter(([value]) => !onServer || value === "windows").map(([value, label]) => <NativeSelectOption key={value} value={value}>{label}</NativeSelectOption>)}
                   </NativeSelect>
                 </div>
               </div>
@@ -472,7 +540,7 @@ export default function ClientProvisioning() {
                 </details>
               )}
 
-              {recipe !== "interactive" && !superMaintenance && (
+              {recipe !== "interactive" && !superMaintenance && !onServer && (
                 <label className="flex items-center gap-2 text-[12px] text-muted-foreground">
                   <input type="checkbox" checked={assignOnReady && (!adapting || !regressionClients.length)} disabled={adapting && regressionClients.length > 0} onChange={(event) => setAssignOnReady(event.target.checked)} />
                   Assign to this client after verification
@@ -481,12 +549,14 @@ export default function ClientProvisioning() {
 
               <div className="flex flex-col gap-3 border-t border-border/60 pt-4 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-xs leading-5 text-muted-foreground">
-                  {superMaintenance ? "The maintenance client’s working disk is used for this update." : adapting ? "Only a private clone is changed. The source snapshot remains untouched." : "A private draft is created first. The current assignment is not replaced."}
+                  {superMaintenance ? "The maintenance client’s working disk is used for this update." : adapting ? "Only a private clone is changed. The source snapshot remains untouched." : onServer ? "A private draft is created first. It is published only after it has booted." : "A private draft is created first. The current assignment is not replaced."}
                 </p>
                 <Button variant="primary" className="w-full sm:w-auto" disabled={!canStart} onClick={start}>
                   {directVerification ? "Start verification" : superMaintenance ? "Prepare Super update" : recipe === "interactive" ? "Start manual boot" : capturing || rawCapturing ? "Prepare PXE capture" : "Create verified image"}
                 </Button>
               </div>
+              </>}
+              {watchingBuild && !sessions.length && <p role="status" className="text-xs text-muted-foreground">Closing the build…</p>}
 
               {sessions.length > 0 && (
                 <div className="grid gap-3 border-t border-border/60 pt-4">
@@ -527,9 +597,9 @@ export default function ClientProvisioning() {
                         )}
                         {session.kind === "factory" && <p className="break-all font-mono-data text-xs text-muted-foreground">Image: {session.image_name || "preparing"} · Verification attempt: {session.attempt} · Cleanup: {session.cleanup_state}</p>}
                         {session.state === "verifying" && <p className="text-xs">{events?.find((event) => event.state === "verifying")?.message}</p>}
-                        {session.state === "saving" && <p className="text-xs">{previousCheck?.message || `Preparing the verification disk. Do not power on ${verificationClient.name} yet.`}</p>}
+                        {session.state === "saving" && <p className="text-xs">{previousCheck?.message || (watchingBuild ? "Preparing the verification disk." : `Preparing the verification disk. Do not power on ${verificationClient.name} yet.`)}</p>}
                         {session.phase_deadline && !session.closed_at && <p className="text-xs text-muted-foreground">Phase deadline: {new Date(session.phase_deadline).toLocaleString()}</p>}
-                        {session.state === "verifying" && !isOnlineStatus(verificationClient?.status) && <p role="status" className="rounded-lg border border-info/20 bg-info/5 p-2.5 text-xs text-info">Power on {verificationClient.name} so it can PXE boot and report the verification result.</p>}
+                        {session.state === "verifying" && !watchingBuild && !isOnlineStatus(verificationClient?.status) && <p role="status" className="rounded-lg border border-info/20 bg-info/5 p-2.5 text-xs text-info">Power on {verificationClient.name} so it can PXE boot and report the verification result.</p>}
                         {super_client_id && session.state === "published" && <p className="text-xs">{session.closed_at ? "Verification passed. Publish from the maintenance client with Super Save." : "Verification passed. Shut down the verification client to finish cleanup."}</p>}
                         {!super_client_id && session.published_image_id && <p className="break-all text-[12px] text-foreground">Published image: {session.image_name || session.published_image_id} · Assignment: {session.assignment_state}{session.assignment_error ? ` — ${session.assignment_error}` : ""}</p>}
                         {session.error && <p className="text-[12px] text-destructive">{session.error}</p>}
@@ -537,7 +607,7 @@ export default function ClientProvisioning() {
                           {console_available && consoleId !== session.id && <Button variant="outline" size="sm" onClick={() => setConsoleId(session.id)}>Open WinPE console</Button>}
                           {actions.includes("retry") && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => retryInstallation(session.id), "Installation retry started.", { title: "Retry installation", description: "The server checks that the client is off and has no active session before starting the retry." })}>Retry</Button>}
                           {actions.includes("cancel") && session.state === "verifying" && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => cancelInstallation(session.id), "Verification stopped. Shut down the client, then retry or clear recovery.", { title: "Stop verification", description: "The image will not be published. You can verify it again or discard it once the client is shut down.", destructive: true })}>Stop verification</Button>}
-                          {actions.includes("cancel") && session.state !== "verifying" && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => cancelInstallation(session.id), "New installer requests stopped. Shut down the client before clearing recovery.", { title: "Cancel installation session", description: "An installer already running can continue writing. Shut down the client and clear recovery only after it has stopped.", destructive: true })}>Cancel session</Button>}
+                          {actions.includes("cancel") && session.state !== "verifying" && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => cancelInstallation(session.id), watchingBuild ? "The build is being cancelled." : "New installer requests stopped. Shut down the client before clearing recovery.", { title: "Cancel installation session", description: watchingBuild ? "The virtual machine is switched off, and the unfinished image is deleted." : "An installer already running can continue writing. Shut down the client and clear recovery only after it has stopped.", destructive: true })}>Cancel session</Button>}
                           {actions.includes("close") && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => closeInstallationRecovery(session.id), "Installation recovery closed.", { title: "Close installation recovery", description: "Confirm the client is shut down and its installer has stopped. The server checks for active storage sessions before releasing this operation." })}>Clear recovery</Button>}
                           {actions.includes("retry_cleanup") && <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => closeInstallationRecovery(session.id), "Cleanup retry started.", { title: "Retry cleanup", description: "The server will retry cleanup only when the client and session targets are offline." })}>Retry cleanup</Button>}
                         </div>
@@ -551,7 +621,7 @@ export default function ClientProvisioning() {
             </CardContent>
           </Card>
 
-          <Card>
+          {!onServer && !watchingBuild && <Card>
             <CardHeader>
               <CardTitle>Hardware identity</CardTitle>
               <CardDescription>Capture a working Windows client after a clean shutdown. Apply its saved identity only to the same client, hardware profile, and source revision.</CardDescription>
@@ -566,7 +636,7 @@ export default function ClientProvisioning() {
               </div>
               {identity?.cache && <div className="rounded-xl border border-border/70 bg-muted/15 p-3 text-xs"><p>Cache: {identity.cache.state}</p><p className="break-all font-mono-data text-muted-foreground">Source: {identity.cache.source_revision}</p>{identity.cache.last_error && <p className="text-destructive">{identity.cache.last_error}</p>}</div>}
             </CardContent>
-          </Card>
+          </Card>}
         </>
       )}
     </div>

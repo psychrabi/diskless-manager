@@ -1,3 +1,4 @@
+pub mod build_machine;
 pub mod command;
 pub mod image;
 pub mod iscsi;

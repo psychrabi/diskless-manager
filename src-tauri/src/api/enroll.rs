@@ -583,7 +583,9 @@ async fn enroll_client(
             } else if let Some(run_id) = take_network_diagnostics(&state, &client, remote).await {
                 crate::infrastructure::pxe::render_network_diagnostics_boot(&run_id)
             } else {
-                let provisioning = !client.master.trim().is_empty() && client.master != "pending";
+                // An installation session boots a client that has no image yet.
+                let provisioning = (!client.master.trim().is_empty() && client.master != "pending")
+                    || has_installation_session(&state, client.id.as_str()).await;
                 let script = if provisioning
                     && client.chap_enabled
                     && !peer_is_client(&client, remote.ip()).await
@@ -730,6 +732,22 @@ async fn enroll_client(
         "PXE enrollment script served"
     );
     ipxe_response(script)
+}
+
+async fn has_installation_session(state: &AppState, client_id: &str) -> bool {
+    crate::application::installation_service::InstallationService::new(state.clone())
+        .repository
+        .active(client_id)
+        .await
+        .map(|session| session.is_some())
+        .unwrap_or_else(|error| {
+            // Readiness reports the same failure and lets the client retry.
+            warn!(
+                client_id,
+                "could not look up installation sessions: {error:#}"
+            );
+            true
+        })
 }
 
 async fn take_network_diagnostics(
@@ -1509,6 +1527,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(requested, 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_without_an_image_boots_its_installation_session() {
+        let state = test_state().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('vm', 'build-vm', '52:54:00:00:00:01', '192.0.2.50', 'pending', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&state.db_pool).await.unwrap();
+        let (_, waiting) = get_enroll(&state, "52:54:00:00:00:01").await;
+        assert!(!waiting.contains("Image save is in progress"));
+
+        sqlx::query("INSERT INTO installation_sessions (id, client_id, kind, recipe, target_iqn, source_ip, firmware, state, token, config_json, created_at, updated_at) VALUES ('s', 'vm', 'factory', 'windows', 'iqn.test:install', '192.0.2.50', 'uefi', 'saving', 't', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&state.db_pool).await.unwrap();
+        let (_, script) = get_enroll(&state, "52:54:00:00:00:01").await;
+        assert!(script.contains("Image save is in progress"), "{script}");
     }
 
     /// State with fake storage and no host side effects: DHCP is off and

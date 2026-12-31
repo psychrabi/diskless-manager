@@ -301,6 +301,11 @@ pub fn create_app(state: AppState) -> Router {
                 .delete(crate::api::handlers::installation::clear),
         )
         .route(
+            "/api/server-image-build",
+            get(crate::api::handlers::server_image_build::status)
+                .post(crate::api::handlers::server_image_build::start),
+        )
+        .route(
             "/api/clients/{id}/installation-preview",
             post(crate::api::handlers::installation::preview),
         )

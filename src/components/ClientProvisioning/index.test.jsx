@@ -17,6 +17,8 @@ const { api, store, toast, confirm } = vi.hoisted(() => ({
     apply: vi.fn(),
     remove: vi.fn(),
     inventory: vi.fn(),
+    serverBuild: vi.fn(),
+    startServerBuild: vi.fn(),
   },
   store: { clients: [] },
   toast: { success: vi.fn(), error: vi.fn() },
@@ -36,13 +38,15 @@ vi.mock("@/api/modules/clientProvisioning", () => ({
   applyHardwareIdentity: api.apply,
   removeHardwareIdentity: api.remove,
   requestHardwareInventory: api.inventory,
+  getServerBuild: api.serverBuild,
+  startServerBuild: api.startServerBuild,
 }));
 vi.mock("@/api/modules/images", () => ({ getStorageOrderedSnapshots: vi.fn().mockResolvedValue([{ name: "previous" }, { name: "gold" }]), listMasters: vi.fn().mockResolvedValue([
   { id: "source-other", name: "pool/other-windows", os_type: "windows", status: "ready", snapshots: [{ name: "gold" }, { name: "wrong-db-order" }] },
   { id: "not-ready", name: "pool/draft", os_type: "windows", status: "draft", snapshots: [] },
   { id: "linux", name: "pool/linux", os_type: "linux", status: "ready", snapshots: [] },
 ]) }));
-vi.mock("@/api/modules/installerMedia", () => ({ listInstallerMedia: vi.fn().mockResolvedValue([{ id: "media-1", display_name: "Ubuntu ISO", media_type: "linux_iso", validation_state: "valid" }]) }));
+vi.mock("@/api/modules/installerMedia", () => ({ listInstallerMedia: vi.fn().mockResolvedValue([{ id: "media-1", display_name: "Ubuntu ISO", media_type: "linux_iso", validation_state: "valid" }, { id: "media-win", display_name: "Windows ISO", media_type: "windows_iso", validation_state: "valid" }]) }));
 // A stable fetchClients identity keeps the mount effect from re-running each render.
 vi.mock("@/store/useAppStore", () => {
   const fetchClients = vi.fn().mockResolvedValue([]);
@@ -105,6 +109,7 @@ beforeEach(() => {
   store.clients = [client];
   confirm.mockResolvedValue(true);
   api.list.mockResolvedValue([]);
+  api.serverBuild.mockResolvedValue({ unavailable: null, client_id: null });
   api.identity.mockResolvedValue({ profile: null, cache: null });
     api.start.mockResolvedValue({ id: "session-ready", state: "waiting", progress: 0 });
   api.preview.mockResolvedValue({ files: { "user-data": "hostname: preview-pc\n", "meta-data": "instance-id: preview\n" } });
@@ -114,6 +119,51 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.restoreAllMocks());
+
+describe("Building on this server", () => {
+  const option = /This server \(temporary virtual machine\)/;
+
+  it("installs Windows without choosing a client, then follows the build", async () => {
+    const user = userEvent.setup();
+    api.startServerBuild.mockResolvedValue({ client_id: "vm-1" });
+    api.list.mockResolvedValue([installation("installing", 35, { recipe: "windows", kind: "factory", image_name: "win11-lab" })]);
+    renderPage();
+    await user.selectOptions(screen.getByLabelText("Client"), screen.getByRole("option", { name: option }));
+    expect(within(screen.getByLabelText("Installation method")).getAllByRole("option")).toHaveLength(1);
+    expect(screen.queryByRole("option", { name: /Ubuntu ISO/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("Hardware identity")).not.toBeInTheDocument();
+    const create = screen.getByRole("button", { name: "Create verified image" });
+    await user.selectOptions(screen.getByLabelText("Installer media"), await screen.findByRole("option", { name: /Windows ISO/ }));
+    await user.type(screen.getByLabelText("Published image name"), "win11-lab");
+    expect(create).toBeDisabled();
+    await user.type(screen.getByLabelText("Size in GiB"), "64");
+    await user.click(create);
+    expect(api.startServerBuild).toHaveBeenCalledWith({ media_id: "media-win", image_name: "win11-lab", size_gb: 64 });
+    expect(api.start).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Windows installation: installing · 35%/)).toBeInTheDocument();
+    expect(api.list).toHaveBeenCalledWith("vm-1");
+    expect(screen.queryByLabelText("Published image name")).not.toBeInTheDocument();
+  });
+
+  it("explains why this server cannot build", async () => {
+    const user = userEvent.setup();
+    api.serverBuild.mockResolvedValue({ unavailable: "eno1 is not a network bridge", client_id: null });
+    renderPage();
+    await user.selectOptions(screen.getByLabelText("Client"), screen.getByRole("option", { name: option }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("eno1 is not a network bridge");
+    expect(screen.getByRole("button", { name: "Create verified image" })).toBeDisabled();
+  });
+
+  it("reopens a build that is already running", async () => {
+    const user = userEvent.setup();
+    api.serverBuild.mockResolvedValue({ unavailable: null, client_id: "vm-1" });
+    api.list.mockResolvedValue([installation("verifying", 90, { recipe: "windows", kind: "factory" })]);
+    renderPage();
+    await user.selectOptions(screen.getByLabelText("Client"), await screen.findByRole("option", { name: /Building/ }));
+    expect(await screen.findByText(/Windows installation: verifying/)).toBeInTheDocument();
+    expect(screen.queryByText(/Power on/)).not.toBeInTheDocument();
+  });
+});
 
 describe("Client provisioning page", () => {
   it("starts a raw capture for a specific whole disk using Ubuntu live media", async () => {

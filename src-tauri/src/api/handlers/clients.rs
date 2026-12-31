@@ -987,6 +987,7 @@ mod error_contract_tests {
                 .unwrap();
         }
         super::AppState {
+            server_builds: Default::default(),
             config: crate::config::RuntimeConfig::default(),
             client_mutations: crate::state::ClientMutationLocks::default(),
             settings: std::sync::Arc::new(tokio::sync::RwLock::new(

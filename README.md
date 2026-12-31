@@ -55,6 +55,7 @@ enabled. Wake-on-LAN and `iftop` are optional for setup readiness.
 | HTTP boot files | `apache2` | `httpd` | `apache` |
 | Samba | `samba` | `samba` | `samba` |
 | NFS | `nfs-kernel-server` | `nfs-utils` | `nfs-utils` |
+| Building Windows images on the server (optional) | `qemu-system-x86 libvirt-daemon-system ovmf` | `qemu-kvm libvirt edk2-ovmf` | `qemu-base libvirt edk2-ovmf` |
 
 ZFS also needs a working kernel module for the running kernel. The Fedora/RHEL
 installation path attempts to enable the OpenZFS repository and install matching

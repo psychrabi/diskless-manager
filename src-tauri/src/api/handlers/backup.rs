@@ -803,6 +803,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pool = fixture(dir.path()).await;
         let state = AppState {
+            server_builds: Default::default(),
             config: Default::default(),
             client_mutations: crate::state::ClientMutationLocks::default(),
             settings: Arc::new(RwLock::new(crate::core::config::Settings::default())),

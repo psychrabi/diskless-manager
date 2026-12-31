@@ -1,4 +1,5 @@
 use super::ClientMutationLocks;
+use crate::application::server_image_build::{ServerBuildService, ServerBuilds};
 use crate::application::ApplicationServices;
 use crate::core::config::Settings;
 use crate::metrics::MetricsCollector;
@@ -24,6 +25,8 @@ pub struct AppState {
     pub metrics_collector: Arc<MetricsCollector>,
     pub ssh_executor: Arc<SshExecutor>,
     pub application: Arc<ApplicationServices>,
+    /// Image builds in a virtual machine on this server.
+    pub server_builds: ServerBuilds,
 }
 
 impl AppState {
@@ -43,6 +46,7 @@ impl AppState {
             metrics_collector: Arc::new(MetricsCollector::default()),
             ssh_executor: Arc::new(SshExecutor::new()),
             application: Arc::new(ApplicationServices::new(pool)),
+            server_builds: ServerBuilds::default(),
         }
     }
 
@@ -168,6 +172,7 @@ impl AppState {
             metrics_collector: Arc::new(MetricsCollector::default()),
             ssh_executor: Arc::new(SshExecutor::new()),
             application,
+            server_builds: ServerBuilds::default(),
         };
         if let Err(error) = state.application.images.recover_image_storage().await {
             warn!("Image storage recovery could not be checked: {error:#}");
@@ -215,6 +220,7 @@ impl AppState {
                 }
             }
         });
+        ServerBuildService::new(state.clone()).watch();
         state.hardware_identity_service().recover_pending().await?;
         let interrupted =
             crate::application::windows_servicing::recover_interrupted_revisions(&state.db_pool)

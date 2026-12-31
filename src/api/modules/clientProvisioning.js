@@ -14,3 +14,5 @@ export const applyHardwareIdentity = (id) => post(`${clientPath(id)}/identity/ap
 export const removeHardwareIdentity = (id) => apiRequest(`${clientPath(id)}/identity`, { method: "DELETE" });
 export const requestInventoryBoot = (id) => apiRequest(`${clientPath(id)}/inventory-boot`, { method: "POST" });
 export const requestHardwareInventory = requestInventoryBoot;
+export const getServerBuild = () => apiRequest("/api/server-image-build");
+export const startServerBuild = (request) => post("/api/server-image-build", request);

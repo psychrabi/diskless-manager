@@ -507,6 +507,10 @@ async fn audit_sensitive_mutations_require_admin() {
     for (path, body) in [
         ("/api/services/install", json!({"service":"iftop"})),
         (
+            "/api/server-image-build",
+            json!({"media_id":"missing","image_name":"windows-test","size_gb":64}),
+        ),
+        (
             "/api/clients/missing/chap/rotate",
             json!({"service":"iftop"}),
         ),

@@ -25,6 +25,7 @@ pub mod nvmeof_boot_service;
 pub mod provisioning_service;
 pub mod remote_console;
 pub mod retention_service;
+pub mod server_image_build;
 pub mod services;
 pub mod storage_service;
 pub mod super_client_service;

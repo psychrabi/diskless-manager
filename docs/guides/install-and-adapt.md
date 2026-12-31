@@ -14,6 +14,19 @@ The administrator-only **Image factory** page builds a new image without writing
 
 Publishing leaves the client's existing assignment in place by default. If **Assign to this client after verification** was selected, the server waits for the client to power off, cleans up the verification resources, then takes an `installed` snapshot of the published image if it has none, assigns that snapshot through the normal storage reconciliation path and records the result in the session. If assignment fails, the image stays published and the failure is shown for administrator action; it is not rolled back.
 
+## Build a Windows image without a client
+
+In **Image factory**, choose **This server (temporary virtual machine)** instead of a client, select a Windows ISO, and enter the image name and size. The server registers a temporary client, installs Windows on a private draft in a virtual machine, and boots the result once before publishing it. It switches the virtual machine on and off by itself, and removes it and the temporary client when the build closes. One build can run at a time.
+
+The server needs:
+
+- hardware virtualization (`/dev/kvm`), QEMU, libvirt and the OVMF UEFI firmware;
+- its client address on a network bridge, such as `br0`, so that the virtual machine reaches the boot services like any client;
+- the managed DHCP service, with a free address in its range;
+- 5 GiB of available memory.
+
+The check proves that the image boots on the virtual network card (Intel e1000e). PCs with other network cards may still need an adaptation on such a PC, as with any image. If the server restarts during the installation, clear the recovery and start again. Capturing or adapting a real PC still needs that PC.
+
 ## Maintain a shared Windows image
 
 Assign the same ready snapshot to each client that should boot the shared image. Each client boots its own writable clone and iSCSI target. Keep direct access to the writable master exclusive to the maintenance client. Clients with different boot NICs still need matching drivers in the shared snapshot.
