@@ -37,7 +37,7 @@ vi.mock("@/api/modules/clientProvisioning", () => ({
   removeHardwareIdentity: api.remove,
   requestHardwareInventory: api.inventory,
 }));
-vi.mock("@/api/modules/images", () => ({ getLatestImageSnapshot: vi.fn().mockResolvedValue("gold"), listMasters: vi.fn().mockResolvedValue([
+vi.mock("@/api/modules/images", () => ({ getStorageOrderedSnapshots: vi.fn().mockResolvedValue([{ name: "previous" }, { name: "gold" }]), listMasters: vi.fn().mockResolvedValue([
   { id: "source-other", name: "pool/other-windows", os_type: "windows", status: "ready", snapshots: [{ name: "gold" }, { name: "wrong-db-order" }] },
   { id: "not-ready", name: "pool/draft", os_type: "windows", status: "draft", snapshots: [] },
   { id: "linux", name: "pool/linux", os_type: "linux", status: "ready", snapshots: [] },
@@ -199,6 +199,7 @@ describe("Client provisioning page", () => {
 
   it("adapts an explicitly selected source snapshot without using the assignment or size", async () => {
     const user = userEvent.setup();
+    store.clients = [client, { ...client, id: "client-regression", name: "Existing NIC PC" }];
     renderPage();
     await selectClient(user);
     await user.selectOptions(screen.getByLabelText("Installer media"), "media-1");
@@ -213,7 +214,8 @@ describe("Client provisioning page", () => {
     expect(within(source).queryByText("pool/draft")).not.toBeInTheDocument();
     expect(within(source).queryByText("pool/linux")).not.toBeInTheDocument();
     await user.selectOptions(source, "source-other");
-    expect(screen.getByLabelText("Latest source snapshot")).toHaveValue("gold");
+    expect(screen.getByLabelText("Source snapshot")).toHaveValue("gold");
+    await user.selectOptions(screen.getByLabelText("Source snapshot"), "previous");
     expect(prepare).toBeDisabled();
     await user.type(screen.getByLabelText("New snapshot name"), "windows-adapted");
     expect(prepare).toBeEnabled();
@@ -222,16 +224,55 @@ describe("Client provisioning page", () => {
     expect(api.start).not.toHaveBeenCalled();
     await user.click(prepare);
     await waitFor(() => expect(api.start).toHaveBeenCalledWith("client-1", {
-      recipe: "windows", media_id: "media-1", source_image_id: "source-other", source_snapshot: "gold",
+      recipe: "windows", media_id: "media-1", source_image_id: "source-other", source_snapshot: "previous",
       publish_snapshot: "windows-adapted", assign_on_ready: false, confirm_erase: true,
     }));
-    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringMatching(/private copy.*After a verified boot.*added to the source image.*explicitly opt in/) }));
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringMatching(/private copy.*After all selected clients verify a normal boot.*added to the source image.*explicitly opt in/) }));
     await user.click(screen.getByLabelText("Assign to this client after verification"));
     await user.click(prepare);
     await waitFor(() => expect(api.start).toHaveBeenLastCalledWith("client-1", expect.objectContaining({ assign_on_ready: true })));
+    await user.click(screen.getByLabelText("Existing NIC PC"));
+    expect(screen.getByLabelText("Assign to this client after verification")).toBeDisabled();
+    await user.click(prepare);
+    await waitFor(() => expect(api.start).toHaveBeenLastCalledWith("client-1", expect.objectContaining({
+      regression_clients: ["client-regression"],
+      assign_on_ready: false,
+    })));
     await user.selectOptions(source, "");
-    expect(screen.getByLabelText("Latest source snapshot")).toHaveValue("");
+    expect(screen.getByLabelText("Source snapshot")).toHaveValue("");
     expect(prepare).toBeDisabled();
+  });
+
+  it("hands the existing Super working disk to WinPE with a regression client", async () => {
+    const user = userEvent.setup();
+    store.clients = [client, { ...client, id: "super-owner", name: "Maintenance PC", mode: "super" }];
+    renderPage();
+    await selectClient(user);
+    await user.selectOptions(screen.getByLabelText("Installer media"), "media-1");
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows_super");
+    await user.selectOptions(screen.getByLabelText("Maintenance client"), "super-owner");
+    await user.click(screen.getByRole("checkbox", { name: "Maintenance PC" }));
+    await user.click(screen.getByRole("checkbox", { name: "Install Diskless Client tools on the working disk" }));
+    await user.click(screen.getByRole("button", { name: "Prepare Super update" }));
+    expect(api.start).toHaveBeenCalledWith(client.id, {
+      recipe: "windows", media_id: "media-1", super_client_id: "super-owner",
+      regression_clients: ["super-owner"], super_client_tools: true, assign_on_ready: false, confirm_erase: true,
+    });
+  });
+
+  it("starts direct Super verification without selecting installer media", async () => {
+    const user = userEvent.setup();
+    store.clients = [client, { ...client, id: "super-owner", name: "Maintenance PC", mode: "super" }];
+    renderPage();
+    await selectClient(user);
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows_super_verify");
+    expect(screen.queryByLabelText("Installer media")).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Maintenance client"), "super-owner");
+    await user.click(screen.getByRole("button", { name: "Start verification" }));
+    expect(api.start).toHaveBeenCalledWith(client.id, {
+      recipe: "windows", media_id: "", super_client_id: "super-owner",
+      super_verify_only: true, assign_on_ready: false, confirm_erase: true,
+    });
   });
 
   it("prepares an unattended installation only after confirmed credentials", async () => {

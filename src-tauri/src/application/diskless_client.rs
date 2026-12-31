@@ -1,4 +1,4 @@
-//! Diskless Client: the service inside a running Linux client.
+//! Diskless Client: the service inside a running client.
 //!
 //! The client asks the server for work every few seconds, so nothing on the
 //! client has to accept connections for this. SSH and screen sharing are
@@ -190,6 +190,9 @@ pub async fn check_in(
     .fetch_one(&mut *transaction)
     .await?;
     transaction.commit().await?;
+    // The system is up, so its boot no longer needs protecting. An iSCSI
+    // session cannot say this: iPXE opens one too.
+    crate::application::boot_handoff_service::clear(pool, client_id).await?;
     // An action left over from a server restart no longer reflects a wish.
     let fresh = requested_at.is_some_and(|at| now() - at <= ONLINE_FOR);
     Ok(Instructions {
@@ -213,6 +216,19 @@ async fn clear_power(connection: &mut sqlx::SqliteConnection, client_id: &str) -
     .execute(connection)
     .await?;
     Ok(cleared.rows_affected() > 0)
+}
+
+/// Addresses of the clients whose system is up and checking in.
+pub async fn booted_addresses(pool: &SqlitePool) -> Result<std::collections::HashSet<String>> {
+    let addresses = sqlx::query_scalar(
+        "SELECT c.ip FROM client_agents a JOIN clients c ON c.id = a.client_id \
+         WHERE a.seen_at >= ?",
+    )
+    .bind(now() - ONLINE_FOR)
+    .fetch_all(pool)
+    .await
+    .context("failed to load the booted clients")?;
+    Ok(addresses.into_iter().collect())
 }
 
 /// The latest report, or `None` when the client never ran Diskless Client.
@@ -342,6 +358,26 @@ mod tests {
 
     async fn poll(pool: &SqlitePool) -> Instructions {
         check_in(pool, "client", ADDRESS, report()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_check_in_ends_the_boot_handoff_and_marks_the_client_booted() {
+        use crate::application::boot_handoff_service as handoff;
+        let pool = pool().await;
+        handoff::arm(&pool, "client", "revision", 100, now())
+            .await
+            .unwrap();
+        assert!(booted_addresses(&pool).await.unwrap().is_empty());
+
+        poll(&pool).await;
+
+        assert_eq!(handoff::load(&pool, "client").await.unwrap(), None);
+        assert!(booted_addresses(&pool).await.unwrap().contains(ADDRESS));
+        sqlx::query("UPDATE client_agents SET seen_at = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(booted_addresses(&pool).await.unwrap().is_empty());
     }
 
     #[tokio::test]

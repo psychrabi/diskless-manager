@@ -5,6 +5,7 @@
 //! as it does when a user signs out. The password stays the same throughout, so
 //! a viewer only has to connect again.
 
+use crate::windows_check_in::{self as server, Instructions, DEFAULT_INTERVAL};
 use crate::windows_client_report::{ClientLog, ReporterConfig};
 use crate::windows_remote_console::{self as console, Registered, SERVICE_NAME};
 use anyhow::{anyhow, Context, Result};
@@ -13,8 +14,9 @@ use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     GetLastError, SetHandleInformation, ERROR_SERVICE_SPECIFIC_ERROR, HANDLE, HANDLE_FLAG_INHERIT,
     NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -50,6 +52,14 @@ struct Settings {
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 /// A manual-reset event, so a stop request is never missed.
 static STOP: AtomicUsize = AtomicUsize::new(0);
+/// Whether the server wants the screen shared.
+static SHARE: AtomicBool = AtomicBool::new(true);
+/// Set when the server lost the password, so that a new one is registered.
+static REGISTER_AGAIN: AtomicBool = AtomicBool::new(false);
+/// How many passwords were registered since the service started.
+static REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
+/// How long to wait before repeating a change that failed.
+const RETRY: Duration = Duration::from_secs(60);
 
 pub fn run(config: PathBuf, target_iqn: String) -> Result<()> {
     SETTINGS
@@ -129,8 +139,37 @@ fn stopping_within(milliseconds: u32) -> bool {
 }
 
 fn share_screen(settings: &Settings) -> Result<()> {
-    let log = ClientLog::for_config(&settings.config);
     let config = ReporterConfig::load(&settings.config)?;
+    let (server_url, config_path, target_iqn) = (
+        config.server_url.clone(),
+        settings.config.clone(),
+        settings.target_iqn.clone(),
+    );
+    // Separate from the screen, so that power actions work while it cannot be shared.
+    std::thread::spawn(move || keep_checking_in(&server_url, &config_path, &target_iqn));
+    loop {
+        if !SHARE.load(SeqCst) {
+            if stopping_within(SESSION_CHECK_MS) {
+                return Ok(());
+            }
+            continue;
+        }
+        REGISTER_AGAIN.store(false, SeqCst);
+        if share_until_withdrawn(settings, &config)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether the screen must stop being shared with the current password.
+fn withdrawn() -> bool {
+    !SHARE.load(SeqCst) || REGISTER_AGAIN.load(SeqCst)
+}
+
+/// Register a password and share the screen with it. `true` when Windows asked
+/// the service to stop, `false` when the server withdrew the sharing.
+fn share_until_withdrawn(settings: &Settings, config: &ReporterConfig) -> Result<bool> {
+    let log = ClientLog::for_config(&settings.config);
     let password = console::generate_password()?;
     let mut attempt = 0;
     let registered = loop {
@@ -149,38 +188,137 @@ fn share_screen(settings: &Settings) -> Result<()> {
                 let delay = REGISTER_RETRY_MS[attempt.min(REGISTER_RETRY_MS.len() - 1)];
                 attempt += 1;
                 if stopping_within(delay) {
-                    return Ok(());
+                    return Ok(true);
+                }
+                if withdrawn() {
+                    return Ok(false);
                 }
             }
         }
     };
+    REGISTRATIONS.fetch_add(1, SeqCst);
     let executable = std::env::current_exe()?;
     console::configure_firewall(&executable, &registered)?;
     log.write(&format!(
         "the screen is shared with {} only",
         registered.allowed_host
     ));
-    loop {
+    while !withdrawn() {
         // SAFETY: plain query.
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         if session == NO_SESSION {
             if stopping_within(SESSION_CHECK_MS) {
-                return Ok(());
+                return Ok(true);
             }
             continue;
         }
         match Helper::start(session, &registered, &password, &settings.config) {
             Ok(helper) => {
                 if helper.watch()? {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             Err(error) => {
                 log.write(&format!("could not share session {session}: {error:#}"));
                 if stopping_within(RESTART_MS) {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
+        }
+    }
+    Ok(false)
+}
+
+#[derive(serde::Serialize)]
+struct CheckIn<'a> {
+    target_iqn: &'a str,
+    version: &'static str,
+    details: server::Details,
+    problems: Vec<String>,
+}
+
+fn post(
+    http: &reqwest::blocking::Client,
+    server_url: &str,
+    report: &CheckIn<'_>,
+) -> Result<Instructions> {
+    let base = server_url.trim().trim_end_matches('/');
+    let body = http
+        .post(format!("{base}/api/pxe/diskless-client/check-in"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(report)?)
+        .send()
+        .context("could not reach the server")?
+        .error_for_status()
+        .context("the server refused the check-in")?
+        .text()
+        .context("could not read the server's answer")?;
+    serde_json::from_str(&body).context("invalid answer to the check-in")
+}
+
+fn keep_checking_in(server_url: &str, config_path: &std::path::Path, target_iqn: &str) {
+    let log = ClientLog::for_config(config_path);
+    let http = match reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(http) => http,
+        Err(error) => return log.write(&format!("cannot check in: {error}")),
+    };
+    let mut ssh_problem: Option<(String, Instant)> = None;
+    let mut reached = true;
+    loop {
+        // Read first: an answer about an older password must not replace a newer one.
+        let registrations = REGISTRATIONS.load(SeqCst);
+        let report = CheckIn {
+            target_iqn,
+            version: env!("CARGO_PKG_VERSION"),
+            details: server::collect(),
+            problems: ssh_problem.iter().map(|(text, _)| text.clone()).collect(),
+        };
+        let mut interval = DEFAULT_INTERVAL;
+        match post(&http, server_url, &report) {
+            Ok(instructions) => {
+                reached = true;
+                interval = instructions
+                    .interval_seconds
+                    .unwrap_or(interval)
+                    .clamp(1, 60);
+                SHARE.store(instructions.remote_access, SeqCst);
+                if instructions.remote_access
+                    && !instructions.screen_registered
+                    && registrations > 0
+                    && registrations == REGISTRATIONS.load(SeqCst)
+                {
+                    REGISTER_AGAIN.store(true, SeqCst);
+                }
+                let waiting = ssh_problem
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() < RETRY);
+                if let Some(enabled) = instructions.ssh.filter(|_| !waiting) {
+                    ssh_problem = server::apply_ssh(enabled)
+                        .err()
+                        .map(|error| (format!("SSH: {error:#}"), Instant::now()));
+                } else if instructions.ssh.is_none() {
+                    ssh_problem = None;
+                }
+                if let Some(request) = instructions.power {
+                    log.write(&format!("the server asked for a {:?}", request.action));
+                    if let Err(error) = server::power(request) {
+                        log.write(&format!("the power action failed: {error:#}"));
+                    }
+                }
+            }
+            Err(error) => {
+                // One line per outage, not one every few seconds.
+                if std::mem::take(&mut reached) {
+                    log.write(&format!("check-in failed: {error:#}"));
+                }
+            }
+        }
+        if stopping_within(interval as u32 * 1000) {
+            return;
         }
     }
 }
@@ -280,7 +418,7 @@ impl Helper {
                 WAIT_OBJECT_0 => return Ok(true),
                 WAIT_TIMEOUT => {
                     // SAFETY: plain query.
-                    if unsafe { WTSGetActiveConsoleSessionId() } != self.session {
+                    if withdrawn() || unsafe { WTSGetActiveConsoleSessionId() } != self.session {
                         return Ok(false);
                     }
                 }

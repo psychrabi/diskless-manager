@@ -67,7 +67,9 @@ pub async fn list(
             .events(&session.id)
             .await
             .map_err(service_error)?;
-        result.push(json!({"console_available":winpe_console_active(&session),"capture_windows":session.captures_windows(),"raw_capture":session.raw_capture_source().is_some(),"session":session,"events":events,"actions":actions}));
+        let verification_client_id = session.verification_clients().map_err(service_error)?.0;
+        let super_client_id = session.super_owner().map_err(service_error)?;
+        result.push(json!({"super_client_id":super_client_id,"verification_client_id":verification_client_id,"console_available":winpe_console_active(&session),"capture_windows":session.captures_windows(),"raw_capture":session.raw_capture_source().is_some(),"session":session,"events":events,"actions":actions}));
     }
     Ok(Json(json!(result)))
 }
@@ -291,6 +293,8 @@ pub async fn verify_normal_boot(
     if session.state == "published" && session.published_image_id.is_some() {
         return Ok((StatusCode::OK, Json(json!({"status":"verified"}))));
     }
+    let (verification_client, next_client) =
+        session.verification_clients().map_err(service_error)?;
     let expected_family = if session.recipe == "windows" {
         "windows"
     } else {
@@ -299,7 +303,33 @@ pub async fn verify_normal_boot(
     if session.state != "verifying"
         || report.os_family != expected_family
         || !matches!(report.architecture.as_str(), "amd64" | "x86_64" | "x64")
-        || session.source_ip.parse::<std::net::IpAddr>().ok() != Some(peer.ip())
+    {
+        return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
+    }
+    let client = state
+        .application
+        .clients
+        .get_by_string(&verification_client)
+        .await
+        .map_err(service_error)?;
+    let Some(client) = client else {
+        return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
+    };
+    let expected_ip = if verification_client == session.client_id {
+        session.source_ip.parse::<std::net::IpAddr>().ok()
+    } else {
+        Some(client.ip)
+    };
+    if expected_ip != Some(peer.ip()) {
+        return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
+    }
+    let multi_client = session.super_owner().map_err(service_error)?.is_some()
+        || next_client.is_some()
+        || verification_client != session.client_id;
+    if multi_client
+        && !report.boot_nic_mac.as_deref().is_some_and(|mac| {
+            crate::domain::MacAddress::parse(mac).is_ok_and(|mac| mac == client.mac)
+        })
     {
         return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
     }
@@ -327,15 +357,6 @@ pub async fn verify_normal_boot(
             "Verification attempt expired; retry or close the session",
         ));
     }
-    let client = state
-        .application
-        .clients
-        .get_by_string(&session.client_id)
-        .await
-        .map_err(service_error)?;
-    let Some(client) = client else {
-        return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
-    };
     let target = report.target_iqn.clone();
     let name = client.name.clone();
     let peer_ip = peer.ip();
@@ -351,20 +372,40 @@ pub async fn verify_normal_boot(
     if !live {
         return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
     }
+    let result = json!({"client_id":verification_client,"boot_nic_ids":report.boot_nic_ids,"boot_nic_mac":report.boot_nic_mac});
+    if next_client.is_some() {
+        let message = format!(
+            "{} verified Windows boot ({}). Power it off before starting the next check.",
+            client.name, report.boot_nic_ids[0]
+        );
+        repository
+            .advance_verification(&session, &result, &message)
+            .await
+            .map_err(service_error)?;
+        InstallationService::new(state).resume_saving(session.id);
+        return Ok((StatusCode::OK, Json(json!({"status":"verified"}))));
+    }
     let Some(draft) = session.draft_image_id.as_deref() else {
         return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
     };
     let into = publication_target(&session.config_json).map_err(service_error)?;
-    let published = into.as_ref().map_or(draft, |into| into.source_id.as_str());
+    let config: Value =
+        serde_json::from_str(&session.config_json).map_err(|error| service_error(error.into()))?;
+    let published = config["super_image_id"]
+        .as_str()
+        .unwrap_or_else(|| into.as_ref().map_or(draft, |into| into.source_id.as_str()));
     state
         .application
         .images
         .publish_verified_draft(
-            &session.id,
+            &session,
             draft,
             published,
-            &report.target_iqn,
-            report.attempt,
+            &result,
+            &format!(
+                "{} verified normal boot ({})",
+                client.name, report.boot_nic_ids[0]
+            ),
         )
         .await
         .map_err(service_error)?;

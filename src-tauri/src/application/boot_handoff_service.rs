@@ -11,7 +11,8 @@
 //! the lifecycle suspends the offline deadline instead of arming it. LIO
 //! reports the same initiator IQN for the iPXE and the OS session, so the
 //! phases stop at [`HandoffPhase::SessionObserved`]: an OS-level confirmation
-//! needs the optional client agent and is never inferred from a session.
+//! is a check-in from Diskless Client, which clears the handoff, and is never
+//! inferred from a session.
 //!
 //! Unknown session state is not offline. Only a positive "no session" answer
 //! can expire a handoff; probe errors leave the attempt untouched.

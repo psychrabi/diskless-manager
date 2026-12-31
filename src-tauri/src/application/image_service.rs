@@ -338,14 +338,14 @@ impl ImageService {
 
     pub async fn publish_verified_draft(
         &self,
-        session_id: &str,
+        session: &crate::persistence::repositories::installation::InstallationSession,
         draft_id: &str,
         published_id: &str,
-        target_iqn: &str,
-        attempt: i64,
+        result: &serde_json::Value,
+        message: &str,
     ) -> Result<()> {
         self.repository
-            .publish_verified_draft(session_id, draft_id, published_id, target_iqn, attempt)
+            .publish_verified_draft(session, draft_id, published_id, result, message)
             .await
     }
 
@@ -901,16 +901,32 @@ impl ImageService {
 
         let destination = format!("{}/{}", parent, new_name);
 
-        if self.backend.exists(&destination)? {
-            bail!("image '{}' already exists", destination);
+        let exists = self.backend.exists(&destination)?;
+        if exists {
+            anyhow::ensure!(
+                allow_draft_source
+                    && status == "verifying"
+                    && source.status == "draft"
+                    && self.backend.clone_origin(&destination)?.as_deref()
+                        == Some(snapshot_source.as_str()),
+                "image '{}' already exists",
+                destination
+            );
+            if let Some(image) = self.get_optional(&destination).await? {
+                anyhow::ensure!(
+                    image.status == "verifying"
+                        && image.kind == ImageKind::Clone
+                        && image.parent_id.as_deref() == Some(source.id.as_str())
+                        && image.source_snapshot.as_deref() == Some(snapshot_name),
+                    "existing verification candidate has different ownership"
+                );
+                return Ok(image);
+            }
+        } else {
+            self.backend
+                .clone_image(&snapshot_source, &destination)
+                .context("failed to clone ZFS snapshot")?;
         }
-
-        /*
-         * ZFS clone MUST use a snapshot as its source.
-         */
-        self.backend
-            .clone_image(&snapshot_source, &destination)
-            .context("failed to clone ZFS snapshot")?;
 
         let now = Utc::now();
         let is_clone = kind == ImageKind::Clone;
@@ -959,10 +975,12 @@ impl ImageService {
         };
 
         if let Err(error) = self.repository.insert(&image).await {
-            return Err(self.cleanup_volume(
-                &destination,
-                error.context("failed to persist image from snapshot"),
-            ));
+            let error = error.context("failed to persist image from snapshot");
+            return Err(if exists {
+                error
+            } else {
+                self.cleanup_volume(&destination, error)
+            });
         }
 
         Ok(image)
@@ -1752,17 +1770,27 @@ impl ImageService {
             self.snapshots(&source.id).await?
         };
 
-        if existing_snapshots
-            .iter()
-            .any(|snapshot| snapshot.name == snapshot_name)
+        let snapshot_ref = format!("{}@{snapshot_name}", source.name);
+        if let Some(snapshot) = existing_snapshots
+            .into_iter()
+            .find(|snapshot| snapshot.name == snapshot_name)
         {
-            bail!(
+            anyhow::ensure!(
+                allow_draft
+                    && source.status == "draft"
+                    && snapshot.status == "verifying"
+                    && self.backend.exists(&snapshot_ref)?,
                 "snapshot '{}' already exists for '{}'",
                 snapshot_name,
                 source.name
             );
+            return Ok(snapshot);
         }
 
+        if allow_draft && source.status == "draft" && self.backend.exists(&snapshot_ref)? {
+            // The save can restart between creating the private snapshot and recording it.
+            return self.record_snapshot(&source, snapshot_name, true).await;
+        }
         self.backend
             .create_new_snapshot(&source.name, snapshot_name)?;
 
@@ -1905,6 +1933,9 @@ impl ImageService {
     ) -> Result<()> {
         let origin = format!("{}@{base}", image.name);
         let release = format!("{}@{name}", image.name);
+        let staged = format!("{working}@{name}");
+        self.backend
+            .finish_interrupted_release(&origin, &staged, &release)?;
         if !self.backend.exists(&release)? {
             self.backend.validate_unmounted(&image.name)?;
             self.verify_super_working_volume(working, &origin)?;
@@ -1913,7 +1944,7 @@ impl ImageService {
                 self.backend.create_snapshot(working, name)?;
             }
             self.backend
-                .receive_clone_release(&origin, &format!("{working}@{name}"), &release)?;
+                .adopt_clone_release(&origin, &staged, &release)?;
             self.backend.settle_device_changes()?;
             anyhow::ensure!(
                 self.backend.exists(&release)?,
@@ -2018,10 +2049,14 @@ impl ImageService {
         let base = format!("{}@{origin}", image.name);
         let target = format!("{}@{release}", image.name);
         let staged = format!("{clone}@{release}");
+        self.backend
+            .finish_interrupted_release(&base, &staged, &target)?;
         if self.backend.exists(&target)? {
             // Ours from an earlier attempt, or a name taken in the meantime.
-            if !(self.backend.exists(&staged)?
-                && self.backend.is_same_snapshot(&staged, &target)?)
+            // Publishing consumes the working copy, so without one it is ours.
+            if self.backend.exists(clone)?
+                && !(self.backend.exists(&staged)?
+                    && self.backend.is_same_snapshot(&staged, &target)?)
             {
                 self.remove_super_checkpoint(clone, release)?;
                 return Ok(Publication::Refused(format!("{target} already exists")));
@@ -2048,7 +2083,7 @@ impl ImageService {
                 self.backend.create_snapshot(clone, release)?;
             }
             // A refused receive leaves the image as it was.
-            if let Err(error) = self.backend.receive_clone_release(&base, &staged, &target) {
+            if let Err(error) = self.backend.adopt_clone_release(&base, &staged, &target) {
                 self.remove_super_checkpoint(clone, release)?;
                 return Ok(Publication::Refused(format!("{error:#}")));
             }

@@ -450,6 +450,10 @@ pub(crate) async fn assignment_workflow(
                     // revision's own snapshot name.
                     image_name: None,
                     publish_snapshot: None,
+                    super_client_id: None,
+                    super_client_tools: false,
+                    super_verify_only: false,
+                    regression_clients: Vec::new(),
                     size_gb: None,
                     source_image_id: Some(source.id.clone()),
                     source_snapshot: Some(snapshot_name.to_string()),

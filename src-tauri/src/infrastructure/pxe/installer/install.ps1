@@ -253,7 +253,7 @@ function Find-EquivalentNicInf([string]$InfFolder, $Driver, [string]$Service) {
         [pscustomobject]@{ File = $File; Section = $Sections[0] }
     }
 }
-function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
+function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId, [bool]$PreserveOtherAdapters) {
     if ($InstanceId -notmatch '^PCI\\[A-Z0-9_&.-]+\\[A-Z0-9_&.-]+$') { return 'The WinPE adapter has no usable PCI instance ID' }
     $ClassGuid = '{4d36e972-e325-11ce-bfc1-08002be10318}'
     $Source = 'SYSTEM\CurrentControlSet'
@@ -322,6 +322,14 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
         # machine's own NIC, so several bindings do not make the boot network
         # unknowable: take the one the image ran with.
         $Choice = 'the only bound adapter'
+        if ($PreserveOtherAdapters) {
+            # Reuse an existing interface only for the same PCI instance.
+            $ExistingBinding = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Device" -Name Driver -ErrorAction SilentlyContinue
+            $Inherited = @($Candidates | Where-Object {
+                $ExistingBinding.Driver -ieq ('{0}\{1:d4}' -f $ClassGuid, $_.Slot)
+            } | ForEach-Object { $_.Guid })
+            $Choice = 'the existing PCI instance'
+        }
         if ($Inherited.Count -gt 1) {
             $ExistingBinding = Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\$Target\$Device" -Name Driver -ErrorAction SilentlyContinue
             $ExactSlot = @($Candidates | Where-Object {
@@ -360,6 +368,10 @@ function Install-BootNicIdentity([string]$WindowsRoot, [string]$InstanceId) {
             $NicGuid = $Guid.ToString('B').ToUpperInvariant()
             $Interface = "Control\NetworkSetup2\Interfaces\$NicGuid"
             $Connection = "Control\Network\$ClassGuid\$NicGuid"
+            if ($PreserveOtherAdapters -and ((Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\$Interface") -or
+                (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Target\$Connection") -or (Test-Path "$Interfaces\$NicGuid"))) {
+                return 'The WinPE interface GUID already belongs to another offline adapter'
+            }
             if (-not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Kernel") -or
                 -not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Interface\Properties") -or
                 -not (Test-Path "Registry::HKEY_LOCAL_MACHINE\$Source\$Connection\Connection")) { return 'The WinPE network interface registry state is incomplete' }
@@ -1144,7 +1156,7 @@ try {
             Report 'adapting' 79 'Configured existing NIC drivers in the image for iSCSI boot'
         }
     }
-    $NicIdentityFallback = Install-BootNicIdentity ($WindowsRoot.TrimEnd('\')) $BootDevices[0].PNPDeviceID
+    $NicIdentityFallback = Install-BootNicIdentity ($WindowsRoot.TrimEnd('\')) $BootDevices[0].PNPDeviceID ([bool]$Manifest.preserve_boot_nic_identities)
     if (-not $NicIdentityFallback) {
         Report 'adapting' 80 "Installed the boot NIC network identity into the draft ($script:NicIdentityNote)"
     } else {

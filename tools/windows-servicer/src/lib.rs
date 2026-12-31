@@ -57,6 +57,9 @@ mod winpe_inventory;
 #[cfg(windows)]
 mod screen;
 mod windows_agent_service;
+// Checking in is done by the screen service, which exists only on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_check_in;
 #[cfg(windows)]
 mod windows_event_log;
 #[cfg(windows)]

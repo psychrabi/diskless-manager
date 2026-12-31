@@ -386,17 +386,17 @@ pub fn run_report_client(config_path: &Path) -> Result<()> {
 pub(crate) fn start_boot_console(config_path: &Path) {
     let log = ClientLog::for_config(config_path);
     log_early_boot_status(&log);
-    let config = match ReporterConfig::load(config_path) {
-        Ok(config) => config,
-        Err(error) => return log.write(&format!("early console skipped: {error:#}")),
-    };
     let target = match crate::winpe_boot_nic::read_ibft_boot_target() {
         Ok(Some(target)) => target,
         Ok(None) => return log.write("early console skipped: firmware names no iSCSI target"),
         Err(error) => return log.write(&format!("early console skipped: {error:#}")),
     };
     // A verification boot ends in a shutdown and needs no console.
-    if verification_attempt(&config, &target).is_some() {
+    if verification_attempt(&target).is_some() {
+        return;
+    }
+    if let Err(error) = ReporterConfig::load(config_path) {
+        log.write(&format!("early console skipped: {error:#}"));
         return;
     }
     let started =
@@ -668,20 +668,24 @@ fn report_flow(
     };
     report.validate()?;
 
-    if let Some(attempt) = verification_attempt(&config, &report.target_iqn) {
+    if let Some(attempt) = (!boot_nic_check)
+        .then(|| verification_attempt(&report.target_iqn))
+        .flatten()
+    {
         log.write("installation verification requested");
         if post_verification(&config, &report, attempt, &boot.mac_address)? {
-            log.write("installation verified; shutting down");
-            run_bounded("shutdown.exe", &["/s", "/t", "0", "/f"])
-                .context("verified installation could not be shut down")?;
+            if config.installation_verification {
+                log.write("installation verified; shutting down");
+                run_bounded("shutdown.exe", &["/s", "/t", "0", "/f"])
+                    .context("verified installation could not be shut down")?;
+            } else {
+                log.write("boot verification passed; shut down the client to continue");
+            }
             return Ok(());
         }
         log.write(
             "installation verification was not published; continuing with the standard report",
         );
-        let mut config = config;
-        config.installation_verification = false;
-        return report_flow(config_path, config, log, false);
     }
 
     // The console is optional: a failure is logged and never blocks the report.
@@ -712,18 +716,15 @@ fn report_flow(
 }
 
 /// The attempt number when this boot runs from a session's verification target
-/// (`<prefix>:verify.<session>.<attempt>`). A published image keeps the
-/// verification setting, so its normal boots are told apart by the target.
-fn verification_attempt(config: &ReporterConfig, target_iqn: &str) -> Option<i64> {
-    if !config.installation_verification {
-        return None;
-    }
+/// (`<prefix>:verify.<session>.<attempt>`). This also works on images whose
+/// reporter was installed outside WinPE.
+fn verification_attempt(target_iqn: &str) -> Option<i64> {
     let (_, name) = target_iqn.rsplit_once(':')?;
     let (session, attempt) = name.strip_prefix("verify.")?.split_once('.')?;
-    if session.is_empty() {
+    if session.len() != 12 || !session.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    attempt.parse().ok()
+    attempt.parse::<i64>().ok().filter(|attempt| *attempt > 0)
 }
 
 fn post_verification(

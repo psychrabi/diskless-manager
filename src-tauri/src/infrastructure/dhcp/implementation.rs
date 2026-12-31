@@ -122,13 +122,21 @@ pub(crate) fn reservations_unchanged(rendered: &str, installed: Option<&str>) ->
 }
 
 fn lock_dhcp_config() -> Result<std::fs::File, String> {
-    let lock_path = std::env::temp_dir().join("diskless-manager-dhcp.lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&lock_path)
+    let open = |directory: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(directory.join("diskless-manager-dhcp.lock"))
+    };
+    // Only root can write to /run. In the shared temp directory, a file that
+    // another user made first locks the root service out.
+    let lock_file = open(std::path::Path::new("/run"))
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::PermissionDenied => open(&std::env::temp_dir()),
+            _ => Err(error),
+        })
         .map_err(|error| format!("Failed to open lock file: {error}"))?;
 
     use fs2::FileExt;

@@ -36,9 +36,16 @@ pub struct CreateInstallation {
     pub size_gb: Option<u64>,
     pub source_image_id: Option<String>,
     pub source_snapshot: Option<String>,
+    pub super_client_id: Option<String>,
+    #[serde(default)]
+    pub super_client_tools: bool,
+    #[serde(default)]
+    pub super_verify_only: bool,
     /// Adaptation only: the snapshot the result adds to the source image.
     #[serde(default)]
     pub publish_snapshot: Option<String>,
+    #[serde(default)]
+    pub regression_clients: Vec<String>,
     #[serde(default)]
     pub assign_on_ready: bool,
     pub confirm_erase: bool,
@@ -312,7 +319,7 @@ impl InstallationService {
                 })
                 .await??;
             }
-            let client = self.client(&session.client_id).await?;
+            let client = self.client(&session.verification_clients()?.0).await?;
             if !active && !client.is_online() {
                 break;
             }
@@ -361,6 +368,10 @@ impl InstallationService {
                 .with_context(|| {
                     format!("failed to delete verification snapshot {snapshot} for draft {draft}")
                 })?;
+        }
+        if session.super_owner()?.is_some() {
+            self.remove_adaptation_bundle(&session.id).await;
+            return self.repository.finish_published_cleanup(&session).await;
         }
         self.publish_into_source(&mut session).await?;
         if let Some(revision_id) = shared_driver_revision_id(&session.config_json)? {
@@ -607,13 +618,66 @@ impl InstallationService {
 
     async fn prepare(&self, id: &str, request: CreateInstallation) -> Result<InstallationSession> {
         validate_request(&request)?;
+        ensure!(
+            request.regression_clients.is_empty()
+                || (request.recipe == "windows"
+                    && (request.source_image_id.is_some() || request.super_client_id.is_some())
+                    && !request.assign_on_ready
+                    && request.regression_clients.len() <= 8
+                    && request.regression_clients.iter().collect::<std::collections::HashSet<_>>().len()
+                        == request.regression_clients.len()),
+            "select up to eight distinct regression clients for a Windows adaptation without automatic assignment"
+        );
         let _guard = self
             .state
             .client_mutations
-            .lock_client_and_resource(id, "verified-image-factory")
+            .lock_clients_and_resource(
+                std::iter::once(id)
+                    .chain(request.regression_clients.iter().map(String::as_str))
+                    .chain(request.super_client_id.as_deref()),
+                "verified-image-factory",
+            )
             .await;
         let client = self.client(id).await?;
-        self.validate_client(&client).await?;
+        self.validate_client(&client, request.super_client_id.as_deref())
+            .await?;
+        let super_session = if let Some(owner) = request.super_client_id.as_deref() {
+            ensure!(
+                self.repository.active(owner).await?.is_none(),
+                "Super working disk is already reserved"
+            );
+            let session = self
+                .state
+                .application
+                .super_sessions
+                .get_for_client(owner)
+                .await?
+                .context("maintenance client has no Super session")?;
+            ensure!(
+                session.state == crate::persistence::SuperSessionState::Active
+                    && !session.verification_only
+                    && session.isolated_base().is_some(),
+                "maintenance requires an active writable Super working clone"
+            );
+            Some(session)
+        } else {
+            None
+        };
+        let super_image = if let Some(session) = &super_session {
+            let image = self
+                .state
+                .application
+                .images
+                .get(&session.prior_image_id)
+                .await?;
+            ensure!(
+                image.os_type == crate::core::image::OsType::Windows,
+                "Super maintenance requires a Windows image"
+            );
+            Some(image)
+        } else {
+            None
+        };
         ensure!(
             self.repository.active(id).await?.is_none(),
             "client has an unfinished installation session; close recovery before retrying"
@@ -623,7 +687,22 @@ impl InstallationService {
         if request.recipe == "interactive" {
             self.ensure_assigned_volume_unmounted(&client).await?;
         }
-        let media = if request.capture_windows {
+        for regression_id in &request.regression_clients {
+            ensure!(regression_id != id, "select a different regression client");
+            let regression = self.client(regression_id).await?;
+            self.validate_client(&regression, request.super_client_id.as_deref())
+                .await?;
+            ensure!(
+                regression.pxe_mode.as_str() == "uefi",
+                "Windows regression verification requires a UEFI client"
+            );
+            ensure!(
+                self.repository.active(regression_id).await?.is_none(),
+                "regression client already has an installation session"
+            );
+            self.ensure_offline(&regression).await?;
+        }
+        let media = if request.capture_windows || request.super_verify_only {
             None
         } else {
             let media_id = if request.media_id.is_empty() {
@@ -652,13 +731,23 @@ impl InstallationService {
             ),
             _ => None,
         };
-        if request.raw_capture_source.is_some() {
+        if request.super_verify_only {
+            ensure!(
+                client.pxe_mode.as_str() == "uefi",
+                "Windows verification requires a UEFI client"
+            );
+        } else if request.raw_capture_source.is_some() {
             self.prerequisites("ubuntu", &client, media.as_ref(), false)
                 .await?;
             self.prerequisites("windows", &client, None, false).await?;
         } else {
-            self.prerequisites(&request.recipe, &client, media.as_ref(), source.is_some())
-                .await?;
+            self.prerequisites(
+                &request.recipe,
+                &client,
+                media.as_ref(),
+                source.is_some() || super_session.is_some(),
+            )
+            .await?;
         }
         let assigned = self
             .state
@@ -668,7 +757,12 @@ impl InstallationService {
             .await?;
         let size_gb = request
             .size_gb
-            .or_else(|| source.as_ref().map(|image| image.size_gb))
+            .or_else(|| {
+                source
+                    .as_ref()
+                    .or(super_image.as_ref())
+                    .map(|image| image.size_gb)
+            })
             .or_else(|| assigned.as_ref().map(|image| image.size_gb))
             .context("size_gb is required when the client has no assigned image")?;
         ensure!(size_gb >= 8, "draft image must be at least 8 GiB");
@@ -772,9 +866,10 @@ impl InstallationService {
             token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             config_json: json!({"username":request.username,"password_hash":request.password_hash,
                 "profile":request.profile.as_ref(),
-                "capture_windows":request.capture_windows, "raw_capture_source":request.raw_capture_source, "raw_capture_sparse":request.raw_capture_sparse, "adapt_existing":source.is_some(), "source_image_id":source.as_ref().map(|image| &image.id),
+                "capture_windows":request.capture_windows, "raw_capture_source":request.raw_capture_source, "raw_capture_sparse":request.raw_capture_sparse, "adapt_existing":source.is_some() || super_session.is_some(), "super_client_id":request.super_client_id, "super_verify_only":request.super_verify_only, "super_session_id":super_session.as_ref().map(|s| &s.id), "super_image_id":super_image.as_ref().map(|image| &image.id), "source_image_id":source.as_ref().map(|image| &image.id),
                 "source_image_name":source.as_ref().map(|image| &image.name), "source_snapshot":request.source_snapshot,
                 "publish_snapshot":release,
+                "regression_clients":request.regression_clients,
                 "shared_boot_nic_groups":request.shared_boot_nic_groups,
                 "expected_boot_nic_instance":request.expected_boot_nic_instance,
                 "shared_boot_driver_ids":request.shared_boot_driver_ids,
@@ -803,7 +898,58 @@ impl InstallationService {
             ..Default::default()
         };
         self.repository.insert(&session).await?;
-        let draft_result = if let Some(source) = source.as_ref() {
+        let draft_result = if let (Some(session), Some(mut image)) = (&super_session, super_image) {
+            let service = self.state.super_client_service().await;
+            let working_clone = session.working_clone.clone();
+            let session = session.clone();
+            let backend = self.state.application.image_backend.clone();
+            let settings = self.state.settings.read().await.clone();
+            let install_tools = request.super_client_tools;
+            let operation = tokio::runtime::Handle::current();
+            let frozen = tokio::task::spawn_blocking(move || {
+                let tools = install_tools
+                    .then(|| {
+                        windows_client_tools::ClientToolsSource::locate(std::path::Path::new(
+                            &settings.http.root_dir,
+                        ))
+                    })
+                    .transpose()?;
+                operation.block_on(service.detach_for_winpe(&session))?;
+                if let Some(tools) = tools {
+                    windows_client_tools::install(
+                        backend.as_ref(),
+                        &session.working_clone,
+                        &tools,
+                        &Self::installer_api_base(&settings),
+                        windows_client_tools::ClientToolsOptions {
+                            set_computer_name: false,
+                            static_address_gateway: None,
+                        },
+                    )?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+            match frozen {
+                Err(error) => Err(error),
+                Ok(()) => {
+                    // The installation record owns a catalog reference only. Super owns the volume.
+                    image.id = id_value.clone();
+                    image.name = working_clone;
+                    image.path = PathBuf::from(format!("/dev/zvol/{}", image.name));
+                    image.status = "draft".into();
+                    image.kind = crate::core::image::ImageKind::Clone;
+                    image.parent_id = None;
+                    image.source_snapshot = None;
+                    image.checksum = None;
+                    image.is_default = false;
+                    let repository = crate::persistence::repositories::image::ImageRepository::new(
+                        self.state.db_pool.clone(),
+                    );
+                    repository.insert(&image).await.map(|()| image)
+                }
+            }
+        } else if let Some(source) = source.as_ref() {
             self.state
                 .application
                 .images
@@ -833,7 +979,7 @@ impl InstallationService {
             Ok(draft) => draft,
             Err(error) => {
                 self.repository
-                    .fail_preparation(&id_value, &error.to_string(), true)
+                    .fail_preparation(&id_value, &error.to_string(), super_session.is_none())
                     .await?;
                 return Err(error).context("failed to create the session draft image");
             }
@@ -871,6 +1017,27 @@ impl InstallationService {
                 )
                 .await?;
             return Err(error).context("failed to record session draft size");
+        }
+        if request.super_verify_only {
+            let session = self
+                .repository
+                .get(&id_value)
+                .await?
+                .context("prepared installation session disappeared")?;
+            self.repository
+                .transition(
+                    &session,
+                    "saving",
+                    88,
+                    "Super working disk is offline and ready to freeze for verification",
+                )
+                .await?;
+            self.resume_saving(id_value.clone());
+            return self
+                .repository
+                .get(&id_value)
+                .await?
+                .context("verification session disappeared");
         }
         let mut luns = vec![IscsiLunSpec::new(
             0,
@@ -910,7 +1077,8 @@ impl InstallationService {
                 })
                 .await?
             };
-            let cleanup = target_cleanup.is_ok()
+            let cleanup = super_session.is_none()
+                && target_cleanup.is_ok()
                 && self
                     .state
                     .application
@@ -958,7 +1126,7 @@ impl InstallationService {
             .await?
             .context("client does not exist")
     }
-    async fn validate_client(&self, c: &Client) -> Result<()> {
+    async fn validate_client(&self, c: &Client, super_owner: Option<&str>) -> Result<()> {
         ensure!(c.enabled, "client must be enabled");
         ensure!(
             c.chap_user.as_ref().map_or(true, |v| safe_word(v))
@@ -990,7 +1158,10 @@ impl InstallationService {
             .await?
         {
             ensure!(
-                s.state == crate::persistence::SuperSessionState::Completed,
+                s.state == crate::persistence::SuperSessionState::Completed
+                    || (super_owner == Some(c.id.as_str())
+                        && s.state == crate::persistence::SuperSessionState::Active
+                        && !s.verification_only),
                 "client has an unfinished Super session"
             );
         }
@@ -1156,6 +1327,12 @@ impl InstallationService {
             return Ok(Some("#!ipxe\necho Image save is in progress. The server will retry this boot shortly.\nsleep 10\nreboot\n".to_owned()));
         }
         if s.state == "verifying" {
+            if s.verification_clients()?.0 != id {
+                return Ok(Some(
+                    "#!ipxe\necho Another client is scheduled for verification.\nshell\n"
+                        .to_owned(),
+                ));
+            }
             let client = self.client(id).await?;
             let settings = self.state.settings.read().await;
             let server = settings.dhcp.next_server_ip.parse::<IpAddr>()?;
@@ -1186,6 +1363,12 @@ impl InstallationService {
         ) {
             return Ok(Some("#!ipxe\necho This installation session is stopped. An administrator must retry or close recovery.\nshell\n".to_owned()));
         }
+        if s.client_id != id {
+            return Ok(Some(
+                "#!ipxe\necho This client is reserved for a later verification boot.\nshell\n"
+                    .to_owned(),
+            ));
+        }
         self.validate_session(&s, None).await?;
         let c = self.client(id).await?;
         let script = self.text(&s, &c, "boot").await?;
@@ -1215,7 +1398,8 @@ impl InstallationService {
             );
         }
         let c = self.client(&s.client_id).await?;
-        self.validate_client(&c).await?;
+        self.validate_client(&c, s.super_owner()?.as_deref())
+            .await?;
         ensure!(
             c.ip.to_string() == s.source_ip && c.pxe_mode.as_str() == s.firmware,
             "installation client boot identity changed; recovery required"
@@ -1436,6 +1620,55 @@ impl InstallationService {
             }
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
+        let config: serde_json::Value = serde_json::from_str(&session.config_json)?;
+        if config["verification_cleanup"].as_i64() == Some(1) {
+            if let Some(target) = session.verification_target_iqn.clone() {
+                loop {
+                    let target = target.clone();
+                    if !tokio::task::spawn_blocking(move || {
+                        crate::infrastructure::iscsi::target_has_active_sessions(&target)
+                    })
+                    .await??
+                    {
+                        break;
+                    }
+                    ensure!(
+                        Utc::now() < deadline,
+                        "power off the verified client before continuing"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                let storage = self.state.application.storage.clone();
+                tokio::task::spawn_blocking(move || storage.remove_owned_session_target(&target))
+                    .await??;
+            }
+            if let Some(candidate) = session.verification_image_id.as_deref() {
+                self.state
+                    .application
+                    .images
+                    .delete_session_image(candidate, "verifying")
+                    .await?;
+            }
+            self.repository
+                .finish_verification_cleanup(&session)
+                .await?;
+            session = self
+                .repository
+                .get(id)
+                .await?
+                .context("installation session disappeared during save")?;
+        }
+        if session.super_owner()?.is_some()
+            || config["regression_clients"]
+                .as_array()
+                .is_some_and(|clients| !clients.is_empty())
+        {
+            // After WinPE is done, retire its writable export before freezing the candidate.
+            let target = session.target_iqn.clone();
+            let storage = self.state.application.storage.clone();
+            tokio::task::spawn_blocking(move || storage.remove_owned_session_target(&target))
+                .await??;
+        }
         let short = session.id.replace('-', "");
         let snapshot_name = if let Some(snapshot) = session.verification_snapshot.clone() {
             snapshot
@@ -1476,6 +1709,10 @@ impl InstallationService {
                 .context("installation session disappeared during save")?;
             candidate
         };
+        let client = self.client(&session.verification_clients()?.0).await?;
+        if client.id.as_str() != session.client_id && session.verification_target_iqn.is_none() {
+            self.ensure_offline(&client).await?;
+        }
         let target_iqn = if let Some(target) = session.verification_target_iqn.clone() {
             target
         } else {
@@ -1502,7 +1739,6 @@ impl InstallationService {
                 .context("installation session disappeared during save")?;
             target
         };
-        let client = self.client(&session.client_id).await?;
         let chap = if client.chap_enabled {
             Some(ChapCredentials {
                 username: client
@@ -1553,7 +1789,10 @@ impl InstallationService {
                 &session,
                 "verifying",
                 90,
-                "Normal boot verification target is ready",
+                &format!(
+                    "Normal boot verification target is ready for {}",
+                    client.name
+                ),
             )
             .await
     }
@@ -1606,7 +1845,7 @@ impl InstallationService {
             .get(id)
             .await?
             .context("installation session does not exist")?;
-        let client = self.client(&s.client_id).await?;
+        let client = self.client(&s.verification_clients()?.0).await?;
         self.ensure_offline(&client).await?;
         if s.legacy || s.kind != "factory" {
             self.ensure_assigned_volume_unmounted(&client).await?;
@@ -1645,7 +1884,8 @@ impl InstallationService {
                 service.resume_published_cleanup(id);
                 return Ok(());
             }
-            let _guard = service.state.client_mutations.lock_client_and_resource(&s.client_id, "verified-image-factory").await;
+            let owner = s.super_owner()?;
+            let _guard = service.state.client_mutations.lock_clients_and_resource(std::iter::once(s.client_id.as_str()).chain(owner.as_deref()), "verified-image-factory").await;
             let s = service.repository.get(&id).await?.context("installation session does not exist")?;
             ensure!(matches!(s.state.as_str(), "manual" | "failed" | "cancelled" | "verification_failed" | "recovery_required"), "installation must be stopped before cleanup");
             let c = service.client(&s.client_id).await?;
@@ -1682,7 +1922,14 @@ impl InstallationService {
                     return Err(error).context("draft snapshot cleanup failed");
                 }
             }
-            if let Some(draft) = s.draft_image_id.as_deref() {
+            if let Some(owner) = s.super_owner()? {
+                let super_service = service.state.super_client_service().await;
+                let config: serde_json::Value = serde_json::from_str(&s.config_json)?;
+                let super_id = config["super_session_id"].as_str().context("Super session identity is missing")?.to_owned();
+                let runtime = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || runtime.block_on(super_service.resume_after_winpe(&owner, &super_id))).await??;
+                service.repository.remove_super_draft_reference(&s).await?;
+            } else if let Some(draft) = s.draft_image_id.as_deref() {
                 let image = service.state.application.images.get(draft).await?;
                 if image.status == "draft" {
                     if let Err(error) = service.state.application.images.delete_session_image(draft, "draft").await {
@@ -1850,6 +2097,8 @@ impl InstallationService {
             &boot_nic_ids,
             request.boot_nic_instance_id.as_deref(),
         )?;
+        let preserve_boot_nic_identities =
+            session.super_owner()?.is_some() || session.verification_clients()?.1.is_some();
         let root = self.state.settings.read().await.http.root_dir.clone();
         let bundle_root = self.driver_bundle_root();
         let session_id = session.id.clone();
@@ -1936,6 +2185,7 @@ impl InstallationService {
             "servicer_gui_url": gui.as_ref().map(|_| format!("{base}/api/installer/{id}/{token}/servicer-gui.exe")),
             "servicer_gui_sha256": gui.as_ref().map(|(_, sha256)| sha256.clone()),
             "boot_arm": boot_arm,
+            "preserve_boot_nic_identities": preserve_boot_nic_identities,
             "reporter": {
                 "server_url": base,
                 "export_package": false,
@@ -2197,6 +2447,27 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
         _ => anyhow::bail!("adaptation requires both source_image_id and source_snapshot"),
     }
     ensure!(
+        !r.super_client_tools || r.super_client_id.is_some(),
+        "Super client tools require a Super working disk"
+    );
+    ensure!(
+        !r.super_verify_only || (r.super_client_id.is_some() && !r.super_client_tools && r.media_id.is_empty()),
+        "Direct verification requires an existing Super working disk without installer media or tool changes"
+    );
+    if let Some(owner) = &r.super_client_id {
+        ensure!(
+            !owner.is_empty()
+                && r.recipe == "windows"
+                && r.source_image_id.is_none()
+                && r.size_gb.is_none()
+                && r.image_name.is_none()
+                && !r.assign_on_ready
+                && !r.capture_windows
+                && r.raw_capture_source.is_none(),
+            "Super maintenance requires a Windows adaptation on the existing working disk"
+        );
+    }
+    ensure!(
         r.publish_snapshot.is_none() || r.source_image_id.is_some(),
         "only an adaptation adds a snapshot to an existing image"
     );
@@ -2245,6 +2516,7 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
     }
     ensure!(
         r.source_image_id.is_some()
+            || r.super_client_id.is_some()
             || r.image_name
                 .as_deref()
                 .is_some_and(|name| !name.trim().is_empty()),
@@ -2340,6 +2612,23 @@ mod tests {
             .execute(&state.db_pool)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn direct_super_verification_accepts_no_media_or_release_name() {
+        let clean = json!({"recipe":"windows", "super_client_id":"owner",
+            "super_verify_only":true, "confirm_erase":true});
+        let request = serde_json::from_value(clean.clone()).unwrap();
+        validate_request(&request).unwrap();
+        for (key, value) in [
+            ("super_client_id", serde_json::Value::Null),
+            ("media_id", json!("windows-iso")),
+            ("super_client_tools", json!(true)),
+        ] {
+            let mut invalid = clean.clone();
+            invalid[key] = value;
+            assert!(validate_request(&serde_json::from_value(invalid).unwrap()).is_err());
+        }
     }
 
     #[tokio::test]
@@ -2441,6 +2730,10 @@ mod tests {
             size_gb: Some(20),
             source_image_id: None,
             publish_snapshot: None,
+            super_client_id: None,
+            super_client_tools: false,
+            super_verify_only: false,
+            regression_clients: Vec::new(),
             source_snapshot: None,
             assign_on_ready: false,
             confirm_erase: true,

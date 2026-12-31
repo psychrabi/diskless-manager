@@ -180,6 +180,12 @@ async fn fetch_metrics_uncached(state: &AppState) -> Result<MetricsUpdate, Strin
         lio_sources.push((ip.clone(), target_iqn.clone()));
         target_by_ip.insert(ip, target_iqn);
     }
+    let booted = crate::application::diskless_client::booted_addresses(&state.db_pool)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!("could not read the booted clients: {error:#}");
+            Default::default()
+        });
     let collector = Arc::clone(&state.metrics_collector);
     let (snapshot, lio_rates, peers) = tokio::task::spawn_blocking(move || {
         let output = std::process::Command::new("ss")
@@ -223,7 +229,13 @@ async fn fetch_metrics_uncached(state: &AppState) -> Result<MetricsUpdate, Strin
                         })
                 })
                 .unwrap_or(false);
-        let status = if connected { "Online" } else { "Offline" }.to_string();
+        // "Booted" means the system itself answers, not only that its disk is connected.
+        let status = match (connected, booted.contains(&ip)) {
+            (true, true) => "Booted",
+            (true, false) => "Online",
+            (false, _) => "Offline",
+        }
+        .to_string();
         let uptime_seconds = session_uptime(&mut session_starts, &ip, connected, now);
 
         clients.push(ClientMetric {

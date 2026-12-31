@@ -22,6 +22,69 @@ A writable Super session snapshots the master and exports a private ZFS clone to
 
 If the usual writeback dataset still contains an older clone when you save, the server creates a separate writeback for the new release and retains the old disk.
 
+## Verify a Super Client update without WinPE
+
+After shutting down the maintenance PC, open **Image Factory** and select the
+first test PC. Choose **Verify Super Client update**, select the maintenance
+client, and add any other PCs under **Recheck existing boot NICs**. Start
+verification and cold-boot each test PC when the session names it. The first
+PC and each additional PC boot Windows directly from separate clones of the
+same frozen snapshot. The working disk stays private until **Super Save**.
+
+Test PCs need a Windows boot reporter that recognizes verification targets.
+Update the reporter once on older images that do not report these boots.
+Use **Prepare and verify Super Client update** if you need WinPE to add or
+repair a boot NIC driver.
+
+If a release fails after publishing, assign the affected group or client the
+previous known-good snapshot. Pin groups that follow the latest snapshot so
+they stop selecting the failing release. A persistent writeback disk stays
+on its existing snapshot until it is reset. Preserve any needed local data
+before resetting it.
+
+## Prepare and verify a Super Client update
+
+1. Start a writable Super session, make the Windows or application updates, and
+   shut down the maintenance PC.
+2. In **Image Factory**, select the PC that will run WinPE. Choose **Prepare
+   and verify Super Client update**, select Windows installer media and the
+   maintenance client, and select any additional UEFI PCs to check. Select
+   **Install Diskless Client tools on the working disk** to include the tools
+   in the same release.
+3. Boot the selected PC into WinPE. It prepares the boot NIC and Windows
+   reporter on the existing Super working disk. Cold-boot each test PC when
+   the session names it, then shut it down. Each check uses a disposable clone
+   of the same verification snapshot.
+4. After all checks and cleanup finish, use **Super Save** on the maintenance
+   client and name the release. Groups following the latest snapshot can take
+   the update at their next boot.
+
+If a boot fails, retry the current check. To return to editing, stop the
+verification, shut down the test PC and clear recovery. This returns the
+working disk to the maintenance PC with its changes intact. Use **Super
+Discard** if you want to abandon those changes.
+
+## Add a boot NIC to a shared Windows snapshot
+
+In **Image Factory**, select **Adapt existing Windows image**, the exact source snapshot,
+and a powered-off client with the new NIC. Name the release snapshot and select
+up to eight powered-off clients under **Recheck existing boot NICs**. Choose
+clients that already boot the source snapshot and represent the NICs you need
+to keep working.
+
+Boot the adaptation client into WinPE, then boot it again when the session
+displays its normal verification target. After Windows verifies, shut the
+client down. Boot each regression client when the session names it. Each
+client boots a fresh writable clone of the same frozen draft snapshot. If a
+verification fails, shut down that client and retry the current check. Expand
+**Installation events** to see which clients and NICs passed.
+
+The verified result is published after all selected checks pass. Use existing
+group assignments to roll out the release. Groups that follow the latest
+snapshot can pick it up on their next boot. If the source cannot accept the
+release, for example because a newer snapshot exists, Image Factory keeps the
+verified result as a separate image.
+
 ## Rename and import recovery
 
 Rename is available for images without client assignments or managed descendants. Move client assignments to another image before renaming. Renaming a dataset changes the paths clients and snapshots use to find it.

@@ -91,14 +91,20 @@ pub trait ImageBackend: Send + Sync {
         self.create_snapshot(dataset, snapshot)
     }
 
-    /// Apply a clone's snapshot as an incremental release without forcing a rollback.
-    fn receive_clone_release(
+    /// Add a clone's snapshot to its origin image as a release. The clone may
+    /// no longer exist afterwards.
+    fn adopt_clone_release(&self, _origin: &str, _source: &str, _destination: &str) -> Result<()> {
+        anyhow::bail!("incremental clone publication is unavailable")
+    }
+
+    /// Complete an [`Self::adopt_clone_release`] that stopped part of the way.
+    fn finish_interrupted_release(
         &self,
         _origin: &str,
         _source: &str,
         _destination: &str,
     ) -> Result<()> {
-        anyhow::bail!("incremental clone publication is unavailable")
+        Ok(())
     }
 
     fn destroy_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()>;

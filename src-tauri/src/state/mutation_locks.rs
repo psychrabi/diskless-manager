@@ -46,11 +46,18 @@ impl ClientMutationLocks {
         client_id: &str,
         resource: &str,
     ) -> ClientMutationGuard {
-        self.lock_keys(vec![
-            format!("client:{client_id}"),
-            format!("resource:{resource}"),
-        ])
-        .await
+        self.lock_clients_and_resource([client_id], resource).await
+    }
+
+    /// Reserve multiple clients in the same stable lock order as single-client operations.
+    pub async fn lock_clients_and_resource<'a>(
+        &self,
+        clients: impl IntoIterator<Item = &'a str>,
+        resource: &str,
+    ) -> ClientMutationGuard {
+        let mut keys = vec![format!("resource:{resource}")];
+        keys.extend(clients.into_iter().map(|id| format!("client:{id}")));
+        self.lock_keys(keys).await
     }
 
     pub async fn try_lock_client(&self, client_id: &str) -> Option<ClientMutationGuard> {

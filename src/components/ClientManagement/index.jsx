@@ -6,7 +6,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
-import { PageHeader, StatCard } from "@/components/ui";
+import { Modal, PageHeader, StatCard } from "@/components/ui";
 import ClientActionsMenu from "./ClientActionsMenu";
 import { HardDrive, PlusCircle, Users, Wifi, WifiOff, History, Clock, ChevronDown } from "lucide-react";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
@@ -15,6 +15,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../store/useAppStore";
 import { isOnlineStatus } from "@/lib/clientStatus";
 import ClientFormModal from "./ClientFormModal";
+import SystemSection from "./SystemSection";
 import { getNextClientIdentity } from "./clientDefaults";
 import ClientTable from "./ClientTable";
 import ClientHero from "./ClientHero";
@@ -49,6 +50,7 @@ const ClientManagement = () => {
   const [isAuditLogViewerOpen, setIsAuditLogViewerOpen] = useState(false);
   const [isScheduledOperationsOpen, setIsScheduledOperationsOpen] = useState(false);
   const [legacySuperClient, setLegacySuperClient] = useState(null);
+  const [systemClient, setSystemClient] = useState(null);
   const [client, setClient] = useState({
     name: "",
     mac: "",
@@ -104,7 +106,8 @@ const ClientManagement = () => {
     setClient(client);
     setPowerAction(operation);
   }, []);
-  const contextActions = useClientActions({ refresh: refreshData, openEdit, openPower });
+  const clientActions = useClientActions({ refresh: refreshData, openEdit, openPower });
+  const contextActions = useMemo(() => ({ ...clientActions, system: setSystemClient }), [clientActions]);
 
   const handleClientFormModalOpen = useCallback(() => {
     const { name: newName, ip: newIp } = getNextClientIdentity(clients);
@@ -280,6 +283,11 @@ const ClientManagement = () => {
         onClose={() => setIsModalOpen(false)}
         refresh={refreshData}
       />
+      {systemClient && (
+        <Modal isOpen onClose={() => setSystemClient(null)} title={`System — ${systemClient.name}`} size="xl">
+          <SystemSection clientId={systemClient.id} />
+        </Modal>
+      )}
       <PowerActionModal
         client={client}
         type={powerAction}

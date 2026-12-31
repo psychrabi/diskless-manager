@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isOnlineStatus } from "@/lib/clientStatus";
 import { Button, Input, PageHeader } from "@/components/ui";
 import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,7 +13,7 @@ import {
   getHardwareIdentity, captureHardwareIdentity, applyHardwareIdentity,
   removeHardwareIdentity, requestHardwareInventory,
 } from "@/api/modules/clientProvisioning";
-import { getLatestImageSnapshot, listMasters } from "@/api/modules/images";
+import { getStorageOrderedSnapshots, listMasters } from "@/api/modules/images";
 import { listInstallerMedia } from "@/api/modules/installerMedia";
 import { ArrowRight, CheckCircle2, Circle, Disc3, HardDrive, MonitorCheck } from "lucide-react";
 import WinPeConsole from "./WinPeConsole";
@@ -23,6 +24,8 @@ const recipes = [
   ["windows_raw_capture", "Capture whole Windows disk"],
   ["windows_capture", "Capture local Windows volume"],
   ["windows_adapt", "Adapt existing Windows image"],
+  ["windows_super_verify", "Verify Super Client update"],
+  ["windows_super", "Prepare and verify Super Client update"],
   ["ubuntu", "Ubuntu unattended installation"], ["rhel", "RHEL / compatible unattended installation"],
   ["fedora", "Fedora unattended installation"],
   ["debian", "Debian unattended installation"],
@@ -52,6 +55,10 @@ export default function ClientProvisioning() {
   const [preview, setPreview] = useState(null);
   const [images, setImages] = useState([]);
   const [sourceImageId, setSourceImageId] = useState("");
+  const [sourceSnapshots, setSourceSnapshots] = useState([]);
+  const [regressionClients, setRegressionClients] = useState([]);
+  const [installSuperTools, setInstallSuperTools] = useState(false);
+  const [superClientId, setSuperClientId] = useState("");
   const [sourceSnapshot, setSourceSnapshot] = useState("");
   const [media, setMedia] = useState([]);
   const [mediaId, setMediaId] = useState("");
@@ -68,6 +75,8 @@ export default function ClientProvisioning() {
   const selectedClient = useRef(clientId);
   const loadGeneration = useRef(0);
   const client = clients.find((item) => item.id === clientId);
+  const directVerification = recipe === "windows_super_verify";
+  const superMaintenance = directVerification || recipe === "windows_super";
   const adapting = recipe === "windows_adapt";
   const capturing = recipe === "windows_capture";
   const rawCapturing = recipe === "windows_raw_capture";
@@ -75,8 +84,10 @@ export default function ClientProvisioning() {
   useEffect(() => {
     if (!adapting || !sourceImageId) return;
     let cancelled = false;
-    getLatestImageSnapshot(sourceImageId).then((snapshot) => {
-      if (!cancelled) setSourceSnapshot(snapshot);
+    getStorageOrderedSnapshots(sourceImageId).then((snapshots) => {
+      if (cancelled) return;
+      setSourceSnapshots(snapshots);
+      setSourceSnapshot(snapshots.at(-1)?.name ?? "");
     }).catch((error) => {
       if (!cancelled) toastError("Source snapshot", error.message);
     });
@@ -99,18 +110,20 @@ export default function ClientProvisioning() {
   };
   const assignedImage = client?.master && client.master !== "pending";
   const showDraftFields = recipe !== "interactive" || !assignedImage;
-  const draftSize = showDraftFields && !adapting ? sizeGb : "";
+  const draftSize = showDraftFields && !adapting && !superMaintenance ? sizeGb : "";
   const buildRequest = () => {
     const installerProfile = linux ? profilePayload() : undefined;
     return {
-      recipe: adapting || capturing || rawCapturing ? "windows" : recipe,
-      ...(capturing ? { capture_windows: true } : { media_id: mediaId }),
+      recipe: superMaintenance || adapting || capturing || rawCapturing ? "windows" : recipe,
+      ...(capturing ? { capture_windows: true } : { media_id: directVerification ? "" : mediaId }),
       ...(rawCapturing ? { raw_capture_source: rawSource.trim(), ...(sparseCapture ? { raw_capture_sparse: true } : {}) } : {}),
       ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}),
       // An adaptation names the snapshot it adds; a fresh install names an image.
-      ...(recipe !== "interactive" ? { [adapting ? "publish_snapshot" : "image_name"]: imageName } : {}),
+      ...(superMaintenance ? { super_client_id: superClientId, ...(directVerification ? { super_verify_only: true } : installSuperTools ? { super_client_tools: true } : {}) } : {}),
+      ...(recipe !== "interactive" && !superMaintenance ? { [adapting ? "publish_snapshot" : "image_name"]: imageName } : {}),
       ...(draftSize ? { size_gb: Number(draftSize) } : {}),
-      assign_on_ready: recipe !== "interactive" && assignOnReady,
+      ...((adapting || superMaintenance) && regressionClients.length ? { regression_clients: regressionClients } : {}),
+      assign_on_ready: !superMaintenance && recipe !== "interactive" && assignOnReady && (!adapting || !regressionClients.length),
       confirm_erase: true,
       ...(linux ? { username, password_hash: passwordHash, ...(installerProfile ? { profile: installerProfile } : {}) } : {}),
     };
@@ -142,7 +155,8 @@ export default function ClientProvisioning() {
   const hasActiveWork = useMemo(
     () =>
       consoleId !== null ||
-      sessions.some(({ session }) => activeInstallStates.has(session?.state)) ||
+      sessions.some(({ session, super_client_id }) => activeInstallStates.has(session?.state) ||
+        (super_client_id && session?.state === "published" && !session.closed_at && !session.error)) ||
       activeIdentityStates.has(identity?.cache?.state),
     [consoleId, sessions, identity]
   );
@@ -170,14 +184,14 @@ export default function ClientProvisioning() {
   const chooseClient = (id) => {
     loadGeneration.current += 1;
     selectedClient.current = id;
-    setClientId(id); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setAssignOnReady(false); setLoading(!!id);
+    setClientId(id); setRegressionClients([]); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setAssignOnReady(false); setLoading(!!id);
   };
   const start = () => run(async () => {
     await startInstallation(clientId, buildRequest());
     setPasswordHash("");
   }, "Installation prepared. Boot the selected client to continue.", {
     title: capturing || rawCapturing ? "Capture Windows from this PC" : "Prepare client installation", destructive: !capturing && !rawCapturing,
-    description: rawCapturing ? "The Linux capture stage reads the selected physical disk and copies every partition into a private draft. Use a fully shut-down reference installation. The draft preserves the partition layout and data on the selected disk." : capturing ? "WinPE will copy the local Windows volume, including its files and installed applications, into a private draft. Use a dedicated reference PC that has shut down fully. The image is published only after a normal network boot succeeds." : adapting ? `${client?.name} will adapt a private copy of the selected snapshot. After a verified boot, the result is added to the source image as a new snapshot; earlier snapshots stay unchanged. It is assigned only if you explicitly opt in.` : `${client?.name} will install to a new private draft image. Its current assignment and storage remain untouched. The draft is published only after a successful normal boot verification.`,
+    description: directVerification ? "The selected clients will boot Windows from disposable copies of the Super working disk. After verification, publish from the maintenance client with Super Save." : superMaintenance ? "WinPE will prepare the existing Super working disk and verify its Windows boot. After verification, publish from the maintenance client with Super Save." : rawCapturing ? "The Linux capture stage reads the selected physical disk and copies every partition into a private draft. Use a fully shut-down reference installation. The draft preserves the partition layout and data on the selected disk." : capturing ? "WinPE will copy the local Windows volume, including its files and installed applications, into a private draft. Use a dedicated reference PC that has shut down fully. The image is published only after a normal network boot succeeds." : adapting ? `${client?.name} will adapt a private copy of the selected snapshot. After all selected clients verify a normal boot, the result is added to the source image as a new snapshot; earlier snapshots stay unchanged. It is assigned only if you explicitly opt in.` : `${client?.name} will install to a new private draft image. Its current assignment and storage remain untouched. The draft is published only after a successful normal boot verification.`,
   });
 
   const loadPreview = async () => {
@@ -188,12 +202,11 @@ export default function ClientProvisioning() {
   };
   const validSize = Number.isSafeInteger(Number(draftSize)) && Number(draftSize) >= 8;
   const validDraftSize = draftSize ? validSize : assignedImage && !capturing && !rawCapturing;
-  const validMedia = rawCapturing
+  const validMedia = directVerification || (rawCapturing
     ? rawSource.trim() && media.some((item) => item.id === mediaId && item.media_type === "linux_iso")
-    : capturing || mediaId;
+    : capturing || mediaId);
   const canStart = !busy && !loading && validMedia
-    && (recipe === "interactive" || imageName)
-    && (adapting ? sourceImage && sourceSnapshot : validDraftSize)
+    && (superMaintenance ? superClientId : (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : validDraftSize))
     && (!linux || (username && passwordHash));
 
   return (
@@ -298,7 +311,7 @@ export default function ClientProvisioning() {
             </CardHeader>
             <CardContent className="grid gap-4">
               <div className="grid gap-3 sm:grid-cols-2">
-                {!capturing && <div className="grid gap-1.5">
+                {!capturing && !directVerification && <div className="grid gap-1.5">
                   <label htmlFor="factory-media" className="text-xs font-medium text-muted-foreground">{rawCapturing ? "Ubuntu Server 24.04 live ISO" : "Installer media"}</label>
                   <NativeSelect id="factory-media" value={mediaId} onChange={(event) => setMediaId(event.target.value)} disabled={busy}>
                     <NativeSelectOption value="">Select validated media</NativeSelectOption>
@@ -307,7 +320,7 @@ export default function ClientProvisioning() {
                 </div>}
                 <div className="grid gap-1.5">
                   <label htmlFor="factory-method" className="text-xs font-medium text-muted-foreground">Installation method</label>
-                  <NativeSelect id="factory-method" value={recipe} onChange={(event) => { setRecipe(event.target.value); setSourceSnapshot(""); }} disabled={busy}>
+                  <NativeSelect id="factory-method" value={recipe} onChange={(event) => { setRecipe(event.target.value); setSourceSnapshot(""); setSourceSnapshots([]); }} disabled={busy}>
                     {recipes.map(([value, label]) => <NativeSelectOption key={value} value={value}>{label}</NativeSelectOption>)}
                   </NativeSelect>
                 </div>
@@ -330,19 +343,59 @@ export default function ClientProvisioning() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="grid gap-1.5">
                     <label htmlFor="factory-source-image" className="text-xs font-medium text-muted-foreground">Source Windows image</label>
-                    <NativeSelect id="factory-source-image" value={sourceImageId} onChange={(event) => { setSourceImageId(event.target.value); setSourceSnapshot(""); }} disabled={busy}>
+                    <NativeSelect id="factory-source-image" value={sourceImageId} onChange={(event) => { setSourceImageId(event.target.value); setSourceSnapshot(""); setSourceSnapshots([]); }} disabled={busy}>
                       <NativeSelectOption value="">Select ready Windows image</NativeSelectOption>
                       {images.map((image) => <NativeSelectOption key={image.id} value={image.id}>{image.name}</NativeSelectOption>)}
                     </NativeSelect>
                   </div>
                   <div className="grid gap-1.5">
-                    <label htmlFor="factory-source-snapshot" className="text-xs font-medium text-muted-foreground">Latest source snapshot</label>
-                    <Input id="factory-source-snapshot" value={sourceSnapshot} placeholder="No registered latest snapshot" readOnly />
+                    <label htmlFor="factory-source-snapshot" className="text-xs font-medium text-muted-foreground">Source snapshot</label>
+                    <NativeSelect id="factory-source-snapshot" value={sourceSnapshot} onChange={(event) => setSourceSnapshot(event.target.value)} disabled={busy}>
+                      <NativeSelectOption value="">Select source snapshot</NativeSelectOption>
+                      {sourceSnapshots.map(({ name }) => <NativeSelectOption key={name} value={name}>{name}</NativeSelectOption>)}
+                    </NativeSelect>
+                    {sourceSnapshot && sourceSnapshot !== sourceSnapshots.at(-1)?.name && (
+                      <p className="text-xs text-muted-foreground">An older snapshot can produce a separate verified image.</p>
+                    )}
                   </div>
                 </div>
               )}
 
-              {showDraftFields && (
+              {superMaintenance && (
+                <div className="grid gap-1.5">
+                  <label htmlFor="factory-super-client">Maintenance client</label>
+                  <NativeSelect id="factory-super-client" value={superClientId} onChange={(event) => setSuperClientId(event.target.value)} disabled={busy}>
+                    <NativeSelectOption value="">Select an active Super Client</NativeSelectOption>
+                    {clients.filter((item) => item.mode?.toLowerCase() === "super").map((item) => (
+                      <NativeSelectOption key={item.id} value={item.id}>{item.name}</NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  {!directVerification && <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={installSuperTools} onChange={(event) => setInstallSuperTools(event.target.checked)} disabled={busy} />
+                    Install Diskless Client tools on the working disk
+                  </label>}
+                  <p className="text-xs text-muted-foreground">Shut down the maintenance client before starting. {directVerification ? "Boot each selected client when the verification session names it." : "Boot the selected client above into WinPE."}</p>
+                </div>
+              )}
+
+              {(adapting || superMaintenance) && clients.some((item) => item.id !== clientId && item.enabled !== false) && (
+                <fieldset className="grid gap-1.5">
+                  <legend className="text-xs font-medium text-muted-foreground">Recheck existing boot NICs</legend>
+                  <p className="text-xs text-muted-foreground">Select up to eight powered-off clients. Boot each when the session names it, then shut it down. Groups following the latest snapshot can pick up the release on reboot.</p>
+                  {clients.filter((item) => item.id !== clientId && item.enabled !== false).map((item) => (
+                    <label key={item.id} className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" checked={regressionClients.includes(item.id)}
+                        disabled={busy || (regressionClients.length >= 8 && !regressionClients.includes(item.id))}
+                        onChange={(event) => setRegressionClients(event.target.checked
+                          ? [...regressionClients, item.id]
+                          : regressionClients.filter((id) => id !== item.id))} />
+                      {item.name}
+                    </label>
+                  ))}
+                </fieldset>
+              )}
+
+              {showDraftFields && !superMaintenance && (
                 <div className="grid gap-3 sm:grid-cols-2">
                   {recipe !== "interactive" && (
                     <div className="grid gap-1.5">
@@ -421,19 +474,19 @@ export default function ClientProvisioning() {
                 </details>
               )}
 
-              {recipe !== "interactive" && (
+              {recipe !== "interactive" && !superMaintenance && (
                 <label className="flex items-center gap-2 text-[12px] text-muted-foreground">
-                  <input type="checkbox" checked={assignOnReady} onChange={(event) => setAssignOnReady(event.target.checked)} />
+                  <input type="checkbox" checked={assignOnReady && (!adapting || !regressionClients.length)} disabled={adapting && regressionClients.length > 0} onChange={(event) => setAssignOnReady(event.target.checked)} />
                   Assign to this client after verification
                 </label>
               )}
 
               <div className="flex flex-col gap-3 border-t border-border/60 pt-4 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-xs leading-5 text-muted-foreground">
-                  {adapting ? "Only a private clone is changed. The source snapshot remains untouched." : "A private draft is created first. The current assignment is not replaced."}
+                  {superMaintenance ? "The maintenance client’s working disk is used for this update." : adapting ? "Only a private clone is changed. The source snapshot remains untouched." : "A private draft is created first. The current assignment is not replaced."}
                 </p>
                 <Button variant="primary" className="w-full sm:w-auto" disabled={!canStart} onClick={start}>
-                  {recipe === "interactive" ? "Start manual boot" : capturing || rawCapturing ? "Prepare PXE capture" : "Create verified image"}
+                  {directVerification ? "Start verification" : superMaintenance ? "Prepare Super update" : recipe === "interactive" ? "Start manual boot" : capturing || rawCapturing ? "Prepare PXE capture" : "Create verified image"}
                 </Button>
               </div>
 
@@ -452,13 +505,16 @@ export default function ClientProvisioning() {
                       })}
                     >Clear history</Button>
                   </div>
-                  {sessions.map(({ session, events, actions = [], console_available, capture_windows, raw_capture }) => {
+                  {sessions.map(({ session, events, actions = [], console_available, capture_windows, raw_capture, verification_client_id, super_client_id }) => {
+                    const verificationClient = clients.find((item) => item.id === verification_client_id) || client;
+                    const previousCheck = events?.find((event) => event.actor === "verification");
                     const phase = factoryPhaseIndex[session.state];
+                    const phases = super_client_id ? [...factoryPhases.slice(0, -1), "Ready to publish"] : factoryPhases;
                     return (
                       <article key={session.id} className="grid gap-3 rounded-xl border border-border/80 bg-muted/10 p-4">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <p className="text-[13px] font-medium text-foreground">
-                            {raw_capture ? "Capture whole Windows disk" : capture_windows ? "Capture local Windows volume" : recipes.find(([value]) => value === session.recipe)?.[1] || session.recipe}: {session.state} · {session.progress}%
+                            {super_client_id ? "Super Client maintenance" : raw_capture ? "Capture whole Windows disk" : capture_windows ? "Capture local Windows volume" : recipes.find(([value]) => value === session.recipe)?.[1] || session.recipe}: {super_client_id && session.state === "published" ? "verified" : session.state} · {session.progress}%
                           </p>
                           <Badge variant={session.state === "failed" ? "destructive" : "outline"}>
                             {session.kind === "factory" ? "Factory" : "Installer"}
@@ -466,15 +522,18 @@ export default function ClientProvisioning() {
                         </div>
                         {session.kind === "factory" && phase !== undefined && (
                           <ol aria-label="Image factory phase" className="flex flex-wrap gap-1.5 text-xs">
-                            {factoryPhases.map((name, index) => (
+                            {phases.map((name, index) => (
                               <li key={name} aria-current={index === phase ? "step" : undefined} className={index <= phase ? "rounded-md border border-primary/15 bg-primary/10 px-2 py-1 font-medium text-primary" : "rounded-md border border-border/60 px-2 py-1 text-muted-foreground"}>{index + 1}. {name}</li>
                             ))}
                           </ol>
                         )}
                         {session.kind === "factory" && <p className="break-all font-mono-data text-xs text-muted-foreground">Image: {session.image_name || "preparing"} · Verification attempt: {session.attempt} · Cleanup: {session.cleanup_state}</p>}
+                        {session.state === "verifying" && <p className="text-xs">{events?.find((event) => event.state === "verifying")?.message}</p>}
+                        {session.state === "saving" && <p className="text-xs">{previousCheck?.message}</p>}
                         {session.phase_deadline && !session.closed_at && <p className="text-xs text-muted-foreground">Phase deadline: {new Date(session.phase_deadline).toLocaleString()}</p>}
-                        {["saving", "verifying"].includes(session.state) && client?.status?.toLowerCase() !== "online" && <p role="status" className="rounded-lg border border-info/20 bg-info/5 p-2.5 text-xs text-info">Power on {client.name} so it can PXE boot and report the verification result.</p>}
-                        {session.published_image_id && <p className="break-all text-[12px] text-foreground">Published image: {session.image_name || session.published_image_id} · Assignment: {session.assignment_state}{session.assignment_error ? ` — ${session.assignment_error}` : ""}</p>}
+                        {(session.state === "verifying" || (session.state === "saving" && !previousCheck)) && !isOnlineStatus(verificationClient?.status) && <p role="status" className="rounded-lg border border-info/20 bg-info/5 p-2.5 text-xs text-info">Power on {verificationClient.name} so it can PXE boot and report the verification result.</p>}
+                        {super_client_id && session.state === "published" && <p className="text-xs">{session.closed_at ? "Verification passed. Publish from the maintenance client with Super Save." : "Verification passed. Shut down the verification client to finish cleanup."}</p>}
+                        {!super_client_id && session.published_image_id && <p className="break-all text-[12px] text-foreground">Published image: {session.image_name || session.published_image_id} · Assignment: {session.assignment_state}{session.assignment_error ? ` — ${session.assignment_error}` : ""}</p>}
                         {session.error && <p className="text-[12px] text-destructive">{session.error}</p>}
                         <div className="flex flex-wrap gap-2">
                           {console_available && consoleId !== session.id && <Button variant="outline" size="sm" onClick={() => setConsoleId(session.id)}>Open WinPE console</Button>}

@@ -23,6 +23,7 @@ import ClientGameDiskPicker from "./ClientGameDiskPicker";
 import BootLoaderSection from "./BootLoaderSection";
 import BootDiagnosticsSection from "./BootDiagnosticsSection";
 import HardwareSection from "./HardwareSection";
+import { isOnlineStatus } from "@/lib/clientStatus";
 import SystemSection from "./SystemSection";
 import { clientSchema } from "@/schema";
 import { useAuth } from "@/contexts/auth";
@@ -893,7 +894,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
 
               {canDeleteWriteback && (
                 <DangerZone
-                  online={client.status?.toLowerCase() === "online"}
+                  online={isOnlineStatus(client.status)}
                   deleting={deletingWriteback}
                   onDeleteWriteback={handleDeleteWriteback}
                 />

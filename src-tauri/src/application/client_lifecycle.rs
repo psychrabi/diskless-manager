@@ -775,9 +775,22 @@ async fn process(state: &AppState, client: &Client) -> Result<()> {
         tokio::task::spawn_blocking(move || storage.target_connected_if_present(&target_copy))
             .await?
             .ok();
-    // A connected client has finished its iPXE-to-OS handoff.
+    // A session does not end the handoff, because iPXE opens one before the
+    // system does. Only a check-in from Diskless Client, or the window, ends it.
     if connected == Some(true) {
-        super::boot_handoff_service::clear(&state.db_pool, client.id.as_str()).await?;
+        if let Some(handoff) =
+            super::boot_handoff_service::load(&state.db_pool, client.id.as_str()).await?
+        {
+            if handoff.is_live_at(now) {
+                super::boot_handoff_service::observe_session(
+                    &state.db_pool,
+                    client.id.as_str(),
+                    &handoff.attempt_id,
+                    now,
+                )
+                .await?;
+            }
+        }
     }
     // Only a confirmed-absent session can be explained by a boot in progress;
     // unknown state and an already-completed reset keep their existing paths.

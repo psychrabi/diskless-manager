@@ -86,7 +86,7 @@ impl ImageBackend for FakeZfs {
         let identity = self.identity(first);
         Ok(identity.is_some() && identity == self.identity(second))
     }
-    fn receive_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+    fn adopt_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
         anyhow::ensure!(
             !self.fail_receive.load(Ordering::SeqCst),
             "destination has been modified"
@@ -97,6 +97,10 @@ impl ImageBackend for FakeZfs {
             .lock()
             .unwrap()
             .push((destination.into(), identity));
+        // As with ZFS, the working copy becomes the image and is gone.
+        let working = source.split_once('@').context("no dataset")?.0;
+        self.datasets.lock().unwrap().remove(working);
+        self.snapshots.lock().unwrap().retain(|(s, _)| s != source);
         self.receives.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

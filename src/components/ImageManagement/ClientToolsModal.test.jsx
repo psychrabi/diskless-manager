@@ -21,7 +21,12 @@ const image = {
   id: "image-1",
   name: "pool/images/win11",
   os_type: "windows",
-  snapshots: [{ name: "installed" }, { name: "updated" }],
+  // Listed by name, as the server sends them: "updated" is the newest, not the last.
+  snapshots: [
+    { name: "installed", created: "2026-01-01T00:00:00+00:00" },
+    { name: "updated", created: "2026-02-01T00:00:00+00:00" },
+    { name: "zeroed", created: "2026-01-15T00:00:00+00:00" },
+  ],
 };
 
 beforeEach(() => vi.clearAllMocks());

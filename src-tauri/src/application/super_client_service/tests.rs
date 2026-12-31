@@ -92,7 +92,7 @@ impl ImageBackend for FakeImages {
             .insert(format!("{dataset}@{snapshot}"));
         Ok(())
     }
-    fn receive_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+    fn adopt_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
         anyhow::ensure!(
             !self.fail_receive.swap(false, Ordering::SeqCst),
             "injected incremental receive failure"
@@ -1198,6 +1198,29 @@ async fn offline_provisioning_and_ready_clients_can_enter_and_discard_super() {
         let updated = clients.find_by_id(&client.id).await.unwrap().unwrap();
         assert_eq!(updated.mode, BootMode::Normal);
     }
+}
+
+#[tokio::test]
+async fn winpe_handoff_detaches_and_restores_the_same_super_disk() {
+    let (mut service, _, _, backend, iscsi, client, _root) = fixture().await;
+    service.volume_safety = Some(volume_guard(false));
+    let session = service
+        .enter(client.id.as_str(), false, false)
+        .await
+        .unwrap();
+    service.detach_for_winpe(&session).await.unwrap();
+    assert!(iscsi.target.lock().unwrap().is_none());
+    assert!(backend.exists(&session.working_clone).unwrap());
+
+    service
+        .resume_after_winpe(client.id.as_str(), &session.id)
+        .await
+        .unwrap();
+    let target = iscsi.target.lock().unwrap();
+    assert_eq!(
+        target.as_ref().unwrap().luns[0].block_device,
+        PathBuf::from(format!("/dev/zvol/{}", session.working_clone))
+    );
 }
 
 #[tokio::test]

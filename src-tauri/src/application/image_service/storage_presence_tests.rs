@@ -19,7 +19,10 @@ impl ImageBackend for FakeStorage {
         Ok(())
     }
 
-    fn clone_origin(&self, _: &str) -> Result<Option<String>> {
+    fn clone_origin(&self, name: &str) -> Result<Option<String>> {
+        if name == "pool/images/verify-private" && self.present.contains(name) {
+            return Ok(Some("pool/images/origin@snapshot".into()));
+        }
         Ok(Some("pool/origin@snapshot".to_owned()))
     }
     fn owns_pending_import(&self, _: &str, image_id: &str) -> Result<bool> {
@@ -468,6 +471,39 @@ async fn verification_candidates_and_draft_snapshots_remain_private() {
     assert!(service.list().await.unwrap().is_empty());
     assert!(service.rename(&candidate.id, "public-name").await.is_err());
     assert!(service.delete(&candidate.id).await.is_err());
+}
+
+#[tokio::test]
+async fn verification_reclaims_storage_created_before_the_catalog_write() {
+    let service = service(
+        &["pool/images/origin@snapshot", "pool/images/verify-private"],
+        false,
+    )
+    .await;
+    let draft = service
+        .create_draft(CreateImageRequest {
+            name: "origin".into(),
+            os_type: "windows".into(),
+            size_gb: 20,
+            format: None,
+            description: None,
+        })
+        .await
+        .unwrap();
+    let frozen = service
+        .create_draft_snapshot(&draft.id, "snapshot")
+        .await
+        .unwrap();
+    let candidate = service
+        .create_verification_candidate(&draft.id, &frozen.name, "verify-private")
+        .await
+        .unwrap();
+    let reloaded = service
+        .create_verification_candidate(&draft.id, &frozen.name, "verify-private")
+        .await
+        .unwrap();
+    assert_eq!(candidate.id, reloaded.id);
+    assert_eq!(reloaded.source_snapshot.as_deref(), Some("snapshot"));
 }
 
 #[tokio::test]

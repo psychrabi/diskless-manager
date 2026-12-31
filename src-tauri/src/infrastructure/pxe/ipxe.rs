@@ -165,13 +165,13 @@ pub fn render_super_boot_denied() -> String {
 #[must_use]
 pub fn render_enrollment_pending() -> String {
     r##"#!ipxe
-echo ##########################################################
-echo # Diskless Manager - client enrollment                 #
-echo #                                                        #
-echo # Client ${client-mac} has been registered.             #
-echo # No master image has been assigned yet.                #
-echo # Ask an administrator to provision this machine.       #
-echo ##########################################################
+echo ======================================================
+echo Diskless Manager - client enrollment
+echo
+echo Client ${client-mac} has been registered.
+echo No master image has been assigned yet.
+echo Ask an administrator to provision this machine.
+echo ======================================================
 sleep 30
 reboot
 "##
@@ -244,12 +244,12 @@ reboot
 #[must_use]
 pub fn render_enrollment_disabled() -> String {
     r##"#!ipxe
-echo ##########################################################
-echo # Diskless Manager - client disabled                   #
-echo #                                                        #
-echo # This machine is disabled by an administrator.         #
-echo # Booting is not permitted.                             #
-echo ##########################################################
+echo ======================================================
+echo Diskless Manager - client disabled
+echo
+echo This machine is disabled by an administrator.
+echo Booting is not permitted.
+echo ======================================================
 sleep 60
 reboot
 "##
@@ -264,12 +264,12 @@ reboot
 #[must_use]
 pub fn render_inventory_boot() -> String {
     r##"#!ipxe
-echo ##########################################################
-echo # Diskless Manager - network inventory                  #
-echo #                                                        #
-echo # Booting WinPE to record this machine's Boot NIC.      #
-echo # The machine returns to the normal boot menu after.    #
-echo ##########################################################
+echo ======================================================
+echo Diskless Manager - network inventory
+echo
+echo Booting WinPE to record this machine's Boot NIC.
+echo The machine returns to the normal boot menu after.
+echo ======================================================
 kernel ${boot-url}/boot/winpe/wimboot || goto inventory_failed
 initrd ${boot-url}/boot/winpe/BCD BCD || goto inventory_failed
 initrd ${boot-url}/boot/winpe/boot.sdi boot.sdi || goto inventory_failed
@@ -358,12 +358,12 @@ pub fn with_hardware_report(script: &str) -> String {
 #[must_use]
 pub fn render_enrollment_closed() -> String {
     r##"#!ipxe
-echo ##########################################################
-echo # Diskless Manager - enrollment closed                  #
-echo #                                                        #
-echo # This machine is not registered.                       #
-echo # Ask an administrator to open enrollment and retry.    #
-echo ##########################################################
+echo ======================================================
+echo Diskless Manager - enrollment closed
+echo
+echo This machine is not registered.
+echo Ask an administrator to open enrollment and retry.
+echo ======================================================
 sleep 60
 reboot
 "##
@@ -1012,5 +1012,20 @@ mod tests {
         assert!(is_managed_script_path(root, "pc001.ipxe"));
         assert!(!is_managed_script_path(root, "../pc001.ipxe"));
         assert!(!is_managed_script_path(root, "/etc/passwd"));
+    }
+}
+
+#[cfg(test)]
+mod console_message_tests {
+    /// iPXE reads `#` as a comment, which blanks the line, and a leading `-`
+    /// as an option, which ends the script.
+    #[test]
+    fn refusal_messages_reach_the_console() {
+        let script = super::render_enrollment_disabled();
+        assert!(script.contains("echo This machine is disabled by an administrator."));
+        assert!(script
+            .lines()
+            .filter(|line| line.starts_with("echo"))
+            .all(|line| !line.contains('#') && !line.starts_with("echo -")));
     }
 }

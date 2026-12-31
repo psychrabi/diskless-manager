@@ -29,7 +29,7 @@ function InstallHelp({ serverUrl }) {
   return (
     <div className="space-y-3 text-sm text-muted-foreground">
       <p>
-        Diskless Client is not running on this client yet. It reports from Linux images: on the
+        Diskless Client is not running on this client yet. On the
         Images page, choose <span className="font-medium text-foreground">Add Diskless Client</span>{" "}
         for the image, then assign the new image to this client.
       </p>

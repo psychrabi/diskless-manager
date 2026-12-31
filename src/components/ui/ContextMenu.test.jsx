@@ -243,3 +243,9 @@ it("blocks inventory boot while a Super session owns the next boot", () => {
   expect(screen.getByRole("button", { name: "Request Inventory Boot" })).toBeDisabled();
   expect(screen.getByText(/finish the super session before requesting/i)).toBeInTheDocument();
 });
+
+it("offers only the reported system details for a running client", () => {
+  show({ id: "c1", name: "PC001", ip: "192.0.2.1", mac: "02:00:00:00:00:01", status: "Booted", master: "tank/image/windows" });
+  expect(screen.getByRole("button", { name: "System details" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit Client" })).not.toBeInTheDocument();
+});

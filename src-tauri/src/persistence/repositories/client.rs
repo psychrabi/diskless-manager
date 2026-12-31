@@ -792,7 +792,7 @@ pub(crate) async fn request_inventory_boot(
     let result = sqlx::query(
         "UPDATE clients SET inventory_boot_requested = 1
          WHERE id = ?1 AND lower(coalesce(mode, '')) != 'super'
-           AND NOT EXISTS (SELECT 1 FROM installation_sessions WHERE client_id = ?1 AND closed_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM installation_sessions WHERE closed_at IS NULL AND (client_id = ?1 OR json_extract(config_json,'$.super_client_id')=?1 OR EXISTS (SELECT 1 FROM json_each(config_json, '$.regression_clients') WHERE value=?1)))
            AND NOT EXISTS (SELECT 1 FROM super_sessions WHERE client_id = ?1 AND state != 'completed')",
     )
     .bind(client_id)

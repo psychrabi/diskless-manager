@@ -441,6 +441,20 @@ impl SuperClientService {
     }
 
     async fn recover_one(&self, mut session: SuperSession) -> Result<()> {
+        if session.state == SuperSessionState::Active {
+            let handed_off: Option<bool> = sqlx::query_scalar(
+                "SELECT closed_at IS NULL OR state='published' FROM installation_sessions
+                 WHERE json_extract(config_json,'$.super_session_id')=?
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(&session.id)
+            .fetch_optional(self.sessions.pool())
+            .await?;
+            if handed_off == Some(true) {
+                // An absent Super export is intentional until the handoff is closed or saved.
+                return Ok(());
+            }
+        }
         self.validate_no_conflicting_disk_owner(&session.client_id)
             .await?;
         let client_id =
@@ -683,7 +697,7 @@ impl SuperClientService {
     }
 
     async fn validate_no_conflicting_disk_owner(&self, client_id: &str) -> Result<()> {
-        let installation: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM installation_sessions WHERE client_id = ? AND closed_at IS NULL)")
+        let installation: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM installation_sessions WHERE closed_at IS NULL AND (client_id = ?1 OR json_extract(config_json,'$.super_client_id')=?1 OR EXISTS (SELECT 1 FROM json_each(config_json, '$.regression_clients') WHERE value=?1)))")
             .bind(client_id).fetch_one(self.sessions.pool()).await?;
         anyhow::ensure!(!installation, SuperSessionConflict::InstallationRecovery);
         let identity: bool = sqlx::query_scalar(
@@ -1026,6 +1040,69 @@ impl SuperClientService {
             self.remove_session_origin_snapshot(session).await?;
         }
         Ok(())
+    }
+
+    /// The caller holds the maintenance client's mutation lock and has reserved the disk.
+    pub(crate) async fn detach_for_winpe(&self, session: &SuperSession) -> Result<()> {
+        let id = ClientId::from_string(session.client_id.clone())?;
+        let client = self
+            .clients
+            .find_by_id(&id)
+            .await?
+            .context("Super client is missing")?;
+        anyhow::ensure!(
+            can_change_super_storage(&client.status),
+            "shut down the Super client first"
+        );
+        let (master, base) = session
+            .isolated_base()
+            .context("Super working clone is missing")?;
+        self.images
+            .verify_super_working_volume(&session.working_clone, &format!("{master}@{base}"))?;
+        let mut spec = self.normal_spec(&client).await?;
+        spec.dataset = session.working_clone.clone();
+        spec.source = StorageSource::ExistingVolume(spec.dataset.clone());
+        spec.backstore = StorageService::super_session_working_backstore(&session.working_clone);
+        spec.use_game_disk = false;
+        spec.game_disks.clear();
+        spec.installer_iso = None;
+        anyhow::ensure!(
+            self.iscsi
+                .active_session_peer_ips(&spec.target_iqn, &client.name)?
+                .is_empty(),
+            "Super client still has an active iSCSI session"
+        );
+        let desired = StorageService::build_super_session_iscsi_spec(&spec, None)?;
+        self.storage
+            .validate_super_session_target_for_replacement(&desired)?;
+        let owned = StorageService::super_session_backstores(
+            &session.client_id,
+            &session.working_clone,
+            false,
+        );
+        self.storage
+            .remove_super_session_target(&spec.target_iqn, &owned)?;
+        self.check_windows_disk(&session.working_clone)
+    }
+
+    /// Restore the original export after the installer and verification exports are gone.
+    pub(crate) async fn resume_after_winpe(&self, owner: &str, expected: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .get_for_client(owner)
+            .await?
+            .context("Super session is missing")?;
+        anyhow::ensure!(
+            session.id == expected && session.state == SuperSessionState::Active,
+            "Super session changed during maintenance"
+        );
+        let id = ClientId::from_string(owner.to_owned())?;
+        let client = self
+            .clients
+            .find_by_id(&id)
+            .await?
+            .context("Super client is missing")?;
+        self.prepare_storage(&client, &session).await
     }
 
     async fn finish_locked(

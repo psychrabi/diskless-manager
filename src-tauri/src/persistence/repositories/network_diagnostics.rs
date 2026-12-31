@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 // An installer or Super session already owns this client's next boot.
 const ELIGIBLE: &str = "c.enabled = 1 AND lower(coalesce(c.mode, '')) != 'super'
-    AND NOT EXISTS (SELECT 1 FROM installation_sessions WHERE client_id = c.id AND closed_at IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM installation_sessions WHERE closed_at IS NULL AND (client_id = c.id OR json_extract(config_json,'$.super_client_id')=c.id OR EXISTS (SELECT 1 FROM json_each(config_json, '$.regression_clients') WHERE value=c.id)))
     AND NOT EXISTS (SELECT 1 FROM super_sessions WHERE client_id = c.id AND state != 'completed')";
 
 #[derive(Debug, Serialize)]

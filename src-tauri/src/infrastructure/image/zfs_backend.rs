@@ -322,9 +322,19 @@ impl ImageBackend for ZfsImageBackend {
             .context("failed to destroy ZFS image")
     }
 
-    fn receive_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+    fn adopt_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
         self.command
-            .receive_incremental(origin, source, destination)
+            .adopt_clone_release(origin, source, destination)
+    }
+
+    fn finish_interrupted_release(
+        &self,
+        origin: &str,
+        source: &str,
+        destination: &str,
+    ) -> Result<()> {
+        self.command
+            .finish_interrupted_release(origin, source, destination)
     }
 
     fn rename(&self, old_name: &str, new_name: &str) -> Result<()> {

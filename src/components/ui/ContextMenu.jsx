@@ -225,6 +225,13 @@ export const ContextMenu = ({
             </p>
           </>
         )}
+        {isOnline && (
+          <>
+            <SectionHeader label="Management" />
+            {/* Editing waits for the client to be off; what it reports does not. */}
+            <MenuItem icon={Settings} label="System details" onClick={() => handleAction(actions.system)} />
+          </>
+        )}
         {!isOnline && (
           <>
             <SectionHeader label="Management" />

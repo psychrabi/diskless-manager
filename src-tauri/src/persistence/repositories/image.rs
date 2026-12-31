@@ -268,11 +268,11 @@ impl ImageRepository {
     /// ready, or the source image an adaptation adds the draft to during cleanup.
     pub async fn publish_verified_draft(
         &self,
-        session_id: &str,
+        session: &crate::persistence::repositories::installation::InstallationSession,
         draft_id: &str,
         published_id: &str,
-        target_iqn: &str,
-        attempt: i64,
+        result: &serde_json::Value,
+        message: &str,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let now = Utc::now().to_rfc3339();
@@ -286,13 +286,13 @@ impl ImageRepository {
         if !publishable {
             anyhow::bail!("verified draft is no longer publishable");
         }
-        let session = sqlx::query("UPDATE installation_sessions SET state='published',published_image_id=?,progress=100,phase_deadline=NULL,updated_at=? WHERE id=? AND kind='factory' AND legacy=0 AND closed_at IS NULL AND state='verifying' AND verification_target_iqn=? AND attempt=? AND draft_image_id=?")
-            .bind(published_id).bind(&now).bind(session_id).bind(target_iqn).bind(attempt).bind(draft_id).execute(&mut *tx).await?.rows_affected();
-        if session != 1 {
+        let updated = sqlx::query("UPDATE installation_sessions SET state='published',published_image_id=?,progress=100,phase_deadline=NULL,updated_at=?,config_json=json_set(config_json,'$.verified_boots',json_insert(COALESCE(json_extract(config_json,'$.verified_boots'),'[]'),'$[#]',json(?))) WHERE id=? AND kind='factory' AND legacy=0 AND closed_at IS NULL AND state='verifying' AND verification_target_iqn=? AND attempt=? AND draft_image_id=? AND COALESCE(json_array_length(config_json,'$.verified_boots'),0)=COALESCE(json_array_length(config_json,'$.regression_clients'),0)")
+            .bind(published_id).bind(&now).bind(result.to_string()).bind(&session.id).bind(&session.verification_target_iqn).bind(session.attempt).bind(draft_id).execute(&mut *tx).await?.rows_affected();
+        if updated != 1 {
             anyhow::bail!("verification attempt is no longer current");
         }
-        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,'Normal boot verified; image published','verification',?)")
-            .bind(session_id).bind(now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,?,'verification',?)")
+            .bind(&session.id).bind(message).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

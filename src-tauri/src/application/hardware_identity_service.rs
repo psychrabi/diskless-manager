@@ -250,7 +250,7 @@ impl HardwareIdentityService {
         .await?;
         ensure!(pending_super == 0, "managed Super session is pending");
         let pending_installation: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM installation_sessions WHERE client_id=? AND closed_at IS NULL",
+            "SELECT COUNT(*) FROM installation_sessions WHERE closed_at IS NULL AND (client_id = ?1 OR json_extract(config_json,'$.super_client_id')=?1 OR EXISTS (SELECT 1 FROM json_each(config_json, '$.regression_clients') WHERE value=?1))",
         )
         .bind(client_id)
         .fetch_one(&self.deps.repository.pool)

@@ -59,6 +59,29 @@ pub struct InstallationSession {
 }
 
 impl InstallationSession {
+    pub fn super_owner(&self) -> Result<Option<String>> {
+        let config: serde_json::Value = serde_json::from_str(&self.config_json)?;
+        Ok(config["super_client_id"].as_str().map(str::to_owned))
+    }
+
+    pub fn verification_clients(&self) -> Result<(String, Option<String>)> {
+        let config: serde_json::Value = serde_json::from_str(&self.config_json)?;
+        let passed = config["verified_boots"].as_array().map_or(0, Vec::len);
+        let mut clients = vec![self.client_id.clone()];
+        if let Some(checks) = config["regression_clients"].as_array() {
+            for check in checks {
+                clients.push(
+                    check
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("invalid regression client"))?
+                        .to_owned(),
+                );
+            }
+        }
+        let current = passed.min(clients.len() - 1);
+        Ok((clients[current].clone(), clients.get(current + 1).cloned()))
+    }
+
     pub fn raw_capture_pending(&self) -> bool {
         self.raw_capture_source().is_some() && !self.capture_flag("raw_capture_complete")
     }
@@ -128,7 +151,7 @@ impl InstallationRepository {
     }
     pub async fn active(&self, client: &str) -> Result<Option<InstallationSession>> {
         Ok(sqlx::query_as(&format!(
-            "{SESSION_SELECT} WHERE client_id=? AND closed_at IS NULL"
+            "{SESSION_SELECT} WHERE closed_at IS NULL AND (client_id=?1 OR json_extract(config_json,'$.super_client_id')=?1 OR EXISTS (SELECT 1 FROM json_each(config_json, '$.regression_clients') WHERE value=?1))"
         ))
         .bind(client)
         .fetch_optional(&self.pool)
@@ -165,9 +188,22 @@ impl InstallationRepository {
         .await?)
     }
     pub async fn expired_sessions(&self) -> Result<Vec<InstallationSession>> {
-        Ok(sqlx::query_as(&format!("{SESSION_SELECT} WHERE closed_at IS NULL AND legacy=0 AND phase_deadline IS NOT NULL AND phase_deadline<=? AND state IN ('preparing','waiting','installing','adapting','saving','verifying','manual')"))
+        Ok(sqlx::query_as(&format!("{SESSION_SELECT} WHERE closed_at IS NULL AND legacy=0 AND phase_deadline IS NOT NULL AND phase_deadline<=? AND state IN ('preparing','waiting','installing','adapting','saving','verifying','manual') AND NOT (state='saving' AND verification_snapshot IS NOT NULL AND COALESCE(json_array_length(config_json,'$.regression_clients'),0)>0)"))
             .bind(Utc::now().to_rfc3339()).fetch_all(&self.pool).await?)
     }
+    /// Release catalog metadata without deleting the Super-owned ZVOL.
+    pub async fn remove_super_draft_reference(&self, session: &InstallationSession) -> Result<()> {
+        anyhow::ensure!(
+            session.super_owner()?.is_some(),
+            "installation does not borrow a Super disk"
+        );
+        sqlx::query("DELETE FROM images WHERE id=? AND status='draft'")
+            .bind(&session.id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn finish_published_cleanup(&self, s: &InstallationSession) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
@@ -176,8 +212,17 @@ impl InstallationRepository {
         if changed != 1 {
             bail!("published cleanup changed; refresh before releasing session ownership");
         }
-        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,'Published image cleanup completed','server',?)")
-            .bind(&s.id).bind(now).execute(&mut *tx).await?;
+        let message = if s.super_owner()?.is_some() {
+            sqlx::query("DELETE FROM images WHERE id=? AND status='draft'")
+                .bind(&s.id)
+                .execute(&mut *tx)
+                .await?;
+            "Boot verification complete. Use Super Save to publish the update."
+        } else {
+            "Published image cleanup completed"
+        };
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,?,'server',?)")
+            .bind(&s.id).bind(message).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -293,7 +338,7 @@ impl InstallationRepository {
     /// itself is released by the recovery actions, not here.
     pub async fn clear_history(&self, client_id: &str) -> Result<u64> {
         let deleted = sqlx::query(
-            "DELETE FROM installation_sessions WHERE client_id=? AND closed_at IS NOT NULL AND cleanup_state='complete' AND assignment_state!='pending'",
+            "DELETE FROM installation_sessions WHERE client_id=? AND closed_at IS NOT NULL AND cleanup_state='complete' AND assignment_state!='pending' AND NOT EXISTS (SELECT 1 FROM super_sessions WHERE id=json_extract(installation_sessions.config_json,'$.super_session_id') AND state!='completed')",
         )
         .bind(client_id)
         .execute(&self.pool)
@@ -431,6 +476,35 @@ impl InstallationRepository {
         tx.commit().await?;
         Ok(())
     }
+    /// Record a passing check and retain the old target until the save worker can remove it.
+    pub async fn advance_verification(
+        &self,
+        session: &InstallationSession,
+        result: &serde_json::Value,
+        message: &str,
+    ) -> Result<()> {
+        let now = Utc::now();
+        let deadline = (now + chrono::Duration::minutes(30)).to_rfc3339();
+        let now = now.to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query("UPDATE installation_sessions SET state='saving',progress=88,phase_deadline=?,updated_at=?,config_json=json_set(config_json,'$.verified_boots',json_insert(COALESCE(json_extract(config_json,'$.verified_boots'),'[]'),'$[#]',json(?)),'$.verification_cleanup',1) WHERE id=? AND state='verifying' AND attempt=? AND updated_at=? AND closed_at IS NULL")
+            .bind(deadline).bind(&now).bind(result.to_string()).bind(&session.id)
+            .bind(session.attempt).bind(&session.updated_at).execute(&mut *tx).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "verification attempt is no longer current");
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'saving',88,?,'verification',?)")
+            .bind(&session.id).bind(message).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn finish_verification_cleanup(&self, session: &InstallationSession) -> Result<()> {
+        let changed = sqlx::query("UPDATE installation_sessions SET attempt=attempt+1,verification_image_id=NULL,verification_target_iqn=NULL,config_json=json_remove(config_json,'$.verification_cleanup'),updated_at=? WHERE id=? AND state='saving' AND updated_at=? AND closed_at IS NULL")
+            .bind(Utc::now().to_rfc3339()).bind(&session.id).bind(&session.updated_at)
+            .execute(&self.pool).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "verification cleanup is no longer current");
+        Ok(())
+    }
+
     pub async fn retry_verification(&self, s: &InstallationSession) -> Result<()> {
         let now = Utc::now();
         let deadline = (now + chrono::Duration::minutes(30)).to_rfc3339();
@@ -502,7 +576,15 @@ impl InstallationRepository {
         message: &str,
     ) -> Result<()> {
         let allowed = match s.state.as_str() {
-            "preparing" => matches!(state, "waiting" | "manual" | "failed" | "recovery_required"),
+            "preparing" => match state {
+                "saving" => {
+                    s.super_owner()?.is_some()
+                        && s.capture_flag("super_verify_only")
+                        && s.draft_image_id.is_some()
+                        && s.media_id.is_none()
+                }
+                _ => matches!(state, "waiting" | "manual" | "failed" | "recovery_required"),
+            },
             "waiting" => matches!(
                 state,
                 "installing" | "cancelled" | "failed" | "recovery_required"
@@ -600,7 +682,7 @@ mod tests {
     use super::*;
     async fn database() -> InstallationRepository {
         let pool = crate::test_support::memory_pool().await;
-        sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE clients(id TEXT PRIMARY KEY,installer_media_id TEXT); CREATE TABLE images(id TEXT PRIMARY KEY); CREATE TABLE installer_media(id TEXT PRIMARY KEY); INSERT INTO clients(id) VALUES ('client-a'),('client-b'); INSERT INTO images VALUES('image-a'); INSERT INTO installer_media VALUES('media-a');").execute(&pool).await.unwrap();
+        sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE clients(id TEXT PRIMARY KEY,installer_media_id TEXT); CREATE TABLE images(id TEXT PRIMARY KEY); CREATE TABLE installer_media(id TEXT PRIMARY KEY); CREATE TABLE super_sessions(id TEXT PRIMARY KEY,state TEXT NOT NULL); INSERT INTO clients(id) VALUES ('client-a'),('client-b'); INSERT INTO images VALUES('image-a'); INSERT INTO installer_media VALUES('media-a');").execute(&pool).await.unwrap();
         sqlx::raw_sql(include_str!(
             "../../../migrations/0023_installer_sessions.sql"
         ))
@@ -740,6 +822,147 @@ mod tests {
             r.get("session-missing").await.unwrap().is_none(),
             "an unknown id must not resolve to another session"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_super_verification_enters_the_durable_save_queue_without_an_installer() {
+        let repository = database().await;
+        let mut session = session();
+        session.media_id = None;
+        session.config_json = r#"{"super_client_id":"client-b","super_verify_only":true}"#.into();
+        repository.insert(&session).await.unwrap();
+        repository
+            .transition(&session, "saving", 88, "Freeze working disk")
+            .await
+            .unwrap();
+        let queued = repository.saving_sessions().await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, session.id);
+        assert!(queued[0].verification_target_iqn.is_none());
+    }
+
+    #[tokio::test]
+    async fn super_handoff_reserves_the_owner_and_releases_only_draft_metadata() {
+        let repository = database().await;
+        sqlx::raw_sql(
+            "ALTER TABLE images ADD COLUMN status TEXT DEFAULT 'ready';
+                       INSERT INTO images(id,status) VALUES ('session-a','draft');",
+        )
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+        let mut session = session();
+        session.state = "published".into();
+        session.published_image_id = Some("image-a".into());
+        session.draft_image_id = Some(session.id.clone());
+        session.config_json =
+            r#"{"super_client_id":"client-b","super_session_id":"super-test"}"#.into();
+        repository.insert(&session).await.unwrap();
+        assert_eq!(
+            repository.active("client-b").await.unwrap().unwrap().id,
+            session.id
+        );
+        repository.finish_published_cleanup(&session).await.unwrap();
+        let closed = repository.get(&session.id).await.unwrap().unwrap();
+        assert!(closed.draft_image_id.is_none());
+        assert_eq!(closed.published_image_id.as_deref(), Some("image-a"));
+        assert!(repository.active("client-b").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn regression_verification_survives_reload_on_the_same_snapshot() {
+        let repository = database().await;
+        let mut first = session();
+        first.recipe = "windows".into();
+        first.state = "verifying".into();
+        first.attempt = 1;
+        first.verification_image_id = Some("image-a".into());
+        first.verification_target_iqn = Some("iqn.example:verify.1".into());
+        first.verification_snapshot = Some("frozen".into());
+        first.config_json = r#"{"regression_clients":["client-b"]}"#.into();
+        sqlx::raw_sql(
+            "ALTER TABLE images ADD COLUMN status TEXT DEFAULT 'draft';
+                       ALTER TABLE images ADD COLUMN description TEXT;
+                       ALTER TABLE images ADD COLUMN updated_at TEXT;",
+        )
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+        let images =
+            crate::persistence::repositories::image::ImageRepository::new(repository.pool.clone());
+        repository.insert(&first).await.unwrap();
+        assert_eq!(
+            repository.active("client-b").await.unwrap().unwrap().id,
+            first.id
+        );
+        assert_eq!(
+            first.verification_clients().unwrap(),
+            ("client-a".into(), Some("client-b".into()))
+        );
+
+        let result = serde_json::json!({"client_id":"client-a","boot_nic_ids":["NIC-A"]});
+        assert!(images
+            .publish_verified_draft(&first, "image-a", "image-a", &result, "Too early")
+            .await
+            .is_err());
+        repository
+            .advance_verification(&first, &result, "First NIC passed")
+            .await
+            .unwrap();
+        assert!(repository
+            .advance_verification(&first, &result, "Duplicate")
+            .await
+            .is_err());
+        let pending = repository.get(&first.id).await.unwrap().unwrap();
+        assert_eq!(pending.state, "saving");
+        assert_eq!(
+            pending.verification_clients().unwrap(),
+            ("client-b".into(), None)
+        );
+        assert_eq!(
+            pending.verification_target_iqn,
+            first.verification_target_iqn
+        );
+
+        repository
+            .finish_verification_cleanup(&pending)
+            .await
+            .unwrap();
+        let next = repository.get(&first.id).await.unwrap().unwrap();
+        assert_eq!(next.attempt, 2);
+        assert!(next.verification_image_id.is_none());
+        assert!(next.verification_target_iqn.is_none());
+        assert_eq!(next.verification_snapshot, first.verification_snapshot);
+        assert_eq!(
+            next.verification_clients().unwrap(),
+            ("client-b".into(), None)
+        );
+        let mut next = next;
+        repository
+            .record_verification_candidate(&next, "image-a")
+            .await
+            .unwrap();
+        next = repository.get(&first.id).await.unwrap().unwrap();
+        repository
+            .set_verification_target(&next, "iqn.example:verify.2")
+            .await
+            .unwrap();
+        next = repository.get(&first.id).await.unwrap().unwrap();
+        repository
+            .transition(&next, "verifying", 90, "Second NIC ready")
+            .await
+            .unwrap();
+        next = repository.get(&first.id).await.unwrap().unwrap();
+        let result = serde_json::json!({"client_id":"client-b","boot_nic_ids":["NIC-B"]});
+        images
+            .publish_verified_draft(&next, "image-a", "image-a", &result, "Second NIC passed")
+            .await
+            .unwrap();
+        let published = repository.get(&first.id).await.unwrap().unwrap();
+        assert_eq!(published.state, "published");
+        assert_eq!(published.verification_snapshot, first.verification_snapshot);
+        let config: serde_json::Value = serde_json::from_str(&published.config_json).unwrap();
+        assert_eq!(config["verified_boots"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

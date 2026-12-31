@@ -36,6 +36,10 @@ const freeName = (snapshots) => {
   return name;
 };
 
+/** The server lists snapshots by name, so the newest is picked by its time. */
+const newestName = (snapshots) =>
+  snapshots.reduce((newest, snapshot) => (!newest || snapshot.created > newest.created ? snapshot : newest), null)?.name ?? "";
+
 /** Add Diskless Client to an image as a new snapshot. */
 export default function ClientToolsModal({ image, onClose }) {
   const windows = image.os_type === "windows";
@@ -43,7 +47,7 @@ export default function ClientToolsModal({ image, onClose }) {
   const { register, formState: { errors, isSubmitting }, submit, close } = useImageForm({
     schema,
     defaultValues: {
-      source_snapshot: snapshots.at(-1)?.name ?? "",
+      source_snapshot: newestName(snapshots),
       snapshot_name: freeName(snapshots),
       set_computer_name: windows,
       static_address: false,
