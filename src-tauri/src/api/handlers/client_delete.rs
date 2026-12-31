@@ -68,6 +68,19 @@ pub async fn delete_client(
         || client.block_device.is_some()
         || client.snapshot.is_some();
     if has_storage {
+        // The recorded disk is about to be destroyed; never take one that
+        // another client also uses.
+        if client::ClientRepository::new(state.db_pool.clone())
+            .has_other_storage_owner(&client)
+            .await
+            .map_err(|error| {
+                tracing::error!(client_id = %id, %error, "failed to check client storage ownership");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+        {
+            tracing::warn!(client_id = %id, "client deletion refused: storage is shared with another client");
+            return Err(StatusCode::CONFLICT);
+        }
         let storage = crate::application::client_storage_mapping::storage_from_client(&state.config, &settings, &client)
             .await
             .map_err(|error| {
@@ -160,6 +173,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining, 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_whose_disk_another_client_uses_is_refused_before_cleanup() {
+        let state = migrated_state().await;
+        sqlx::raw_sql(
+            "INSERT INTO clients (id, name, mac, ip, master, snapshot, writeback, enabled, created_at, updated_at)
+             VALUES ('a', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'tank/image/windows', 'tank/image/windows@r', 'tank/clients/shared', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    ('b', 'PC002', '02:00:00:00:00:02', '192.0.2.11', 'tank/image/windows', 'tank/image/windows@r', 'tank/clients/shared', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        let result = delete_client(State(state.clone()), Path("a".into())).await;
+
+        assert_eq!(result, Err(StatusCode::CONFLICT));
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 2);
     }
 
     #[tokio::test]

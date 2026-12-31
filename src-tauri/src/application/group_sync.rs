@@ -20,16 +20,24 @@ use crate::{
 ///
 /// `allow_ip` is false during a boot: the client already holds a lease for
 /// its current address, and moving it would break the session being started.
-fn group_update(client: &Client, defaults: &MemberDefaults, allow_ip: bool) -> UpdateClientRequest {
+/// `disk_is_clean` says the client's disk was just reset, so it holds no saved
+/// changes and even a persistent client may move to the group's image.
+fn group_update(
+    client: &Client,
+    defaults: &MemberDefaults,
+    allow_ip: bool,
+    disk_is_clean: bool,
+) -> UpdateClientRequest {
     let mut update = UpdateClientRequest::default();
-    let has_disk = client
-        .writeback
-        .as_deref()
-        .is_some_and(|dataset| !dataset.trim().is_empty());
+    let has_saved_changes = !disk_is_clean
+        && client
+            .writeback
+            .as_deref()
+            .is_some_and(|dataset| !dataset.trim().is_empty());
     if let Some((master, snapshot)) = &defaults.image {
         let differs =
             client.master != *master || client.snapshot.as_deref() != Some(snapshot.as_str());
-        if differs && !(client.keep_writeback && has_disk) {
+        if differs && !(client.keep_writeback && has_saved_changes) {
             update.master = Some(master.clone());
             update.snapshot = Some(snapshot.clone());
         }
@@ -72,6 +80,22 @@ pub async fn sync_client_with_group(
     client_id: &str,
     allow_ip: bool,
 ) -> Result<bool> {
+    sync_member(state, client_id, allow_ip, false).await
+}
+
+/// Applies the group's settings right after a member's disk was reset. This is
+/// how a persistent member moves to its group's current image. Same
+/// preconditions as [`sync_client_with_group`].
+pub async fn sync_reset_client_with_group(state: &AppState, client_id: &str) -> Result<bool> {
+    sync_member(state, client_id, false, true).await
+}
+
+async fn sync_member(
+    state: &AppState,
+    client_id: &str,
+    allow_ip: bool,
+    disk_is_clean: bool,
+) -> Result<bool> {
     let Some(defaults) = member_defaults(&state.db_pool, client_id).await? else {
         return Ok(false);
     };
@@ -94,7 +118,7 @@ pub async fn sync_client_with_group(
     {
         return Ok(false);
     }
-    let update = group_update(&client, &defaults, allow_ip);
+    let update = group_update(&client, &defaults, allow_ip, disk_is_clean);
     if is_empty(&update) {
         return Ok(false);
     }
@@ -185,10 +209,10 @@ mod tests {
 
     #[test]
     fn a_member_in_line_with_its_group_is_left_alone_during_boot() {
-        let update = group_update(&client(serde_json::json!({})), &defaults(), false);
+        let update = group_update(&client(serde_json::json!({})), &defaults(), false, false);
         assert!(is_empty(&update));
         // Outside a boot, the address moves into the group's range.
-        let update = group_update(&client(serde_json::json!({})), &defaults(), true);
+        let update = group_update(&client(serde_json::json!({})), &defaults(), true, false);
         assert_eq!(update.ip.as_deref(), Some("10.0.0.5"));
     }
 
@@ -199,6 +223,7 @@ mod tests {
                 "snapshot": "win11@v1", "use_game_disk": false, "game_disks": [],
             })),
             &defaults(),
+            false,
             false,
         );
         assert_eq!(update.master.as_deref(), Some("win11"));
@@ -215,12 +240,22 @@ mod tests {
         let persistent = client(serde_json::json!({
             "snapshot": "win11@v1", "keep_writeback": true, "writeback": "pool/clients/pc1",
         }));
-        assert!(is_empty(&group_update(&persistent, &group, false)));
+        assert!(is_empty(&group_update(&persistent, &group, false, false)));
+
+        // A reset just cleared the disk, so the member takes the group's image.
+        assert_eq!(
+            group_update(&persistent, &group, false, true)
+                .snapshot
+                .as_deref(),
+            Some("win11@v2")
+        );
 
         // Without a disk there is nothing to lose.
         let fresh = client(serde_json::json!({ "snapshot": "win11@v1", "keep_writeback": true }));
         assert_eq!(
-            group_update(&fresh, &group, false).snapshot.as_deref(),
+            group_update(&fresh, &group, false, false)
+                .snapshot
+                .as_deref(),
             Some("win11@v2")
         );
     }
@@ -230,6 +265,6 @@ mod tests {
         let mut group = defaults();
         group.image = None;
         let own = client(serde_json::json!({ "master": "win11-pc1", "snapshot": "win11-pc1@s" }));
-        assert!(is_empty(&group_update(&own, &group, false)));
+        assert!(is_empty(&group_update(&own, &group, false, false)));
     }
 }

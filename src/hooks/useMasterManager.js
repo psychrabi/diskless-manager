@@ -127,11 +127,11 @@ export const useMasterManager = () => {
     return runAction(async () => {
       const ok = await confirm({
         title: "Delete Image",
-        description: `This permanently deletes the image "${image.name}"${
+        description: `${
           recoveryPoints
-            ? ` and its ${recoveryPoints} snapshot${recoveryPoints === 1 ? "" : "s"}`
+            ? `Delete this image's ${recoveryPoints} snapshot${recoveryPoints === 1 ? "" : "s"} first; the server refuses to delete an image that still has any. `
             : ""
-        }, including every ZFS dataset behind it. Clients assigned to it must be reassigned before they can boot. This cannot be undone.`,
+        }This permanently deletes the image "${image.name}" and its ZFS storage. Clients assigned to it must be reassigned before they can boot. This cannot be undone.`,
         confirmText: "Delete Image",
         cancelText: "Cancel",
         confirmVariant: "destructive",

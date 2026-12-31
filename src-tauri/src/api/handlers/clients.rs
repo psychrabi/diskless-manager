@@ -570,6 +570,9 @@ pub async fn create_client(
             if error.is::<SuperMasterAssignmentReserved>() {
                 return client_master_reservation_conflict();
             }
+            if error.is::<crate::application::provisioning_service::ClientIdentityTaken>() {
+                return api_error(StatusCode::CONFLICT, error.to_string(), Value::Null);
+            }
             error!("Failed to create client '{}': {:#}", request.name, error);
 
             api_error(

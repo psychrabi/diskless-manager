@@ -196,7 +196,7 @@ export default function GroupManagement() {
                     </TableCell>
                     <TableCell>
                       <Badge variant={group.keep_writeback ? "default" : "secondary"}>
-                        {group.keep_writeback ? "Keeps changes" : "Resets each boot"}
+                        {group.keep_writeback ? "Keeps changes" : "Resets after shutdown"}
                       </Badge>
                     </TableCell>
                     <TableCell>

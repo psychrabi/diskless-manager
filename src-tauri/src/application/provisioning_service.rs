@@ -34,6 +34,12 @@ fn boot_reservation(
     }
 }
 
+/// Another client already has this name, MAC or IP address. The message names
+/// the taken value, so it is safe and useful to show to the administrator.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ClientIdentityTaken(String);
+
 fn pending_test_client_is_unprovisioned(client: &Client) -> bool {
     client.master == "pending"
         && client.snapshot.is_none()
@@ -236,13 +242,25 @@ impl ProvisioningService {
         let mut client = Client::create(request)?;
 
         if self.clients.exists_by_name(&client.name).await? {
-            bail!("client name already exists: {}", client.name);
+            return Err(ClientIdentityTaken(format!(
+                "Client name already exists: {}",
+                client.name
+            ))
+            .into());
         }
         if self.clients.exists_by_mac(&client.mac).await? {
-            bail!("client MAC address already exists: {}", client.mac);
+            return Err(ClientIdentityTaken(format!(
+                "Client MAC address already exists: {}",
+                client.mac
+            ))
+            .into());
         }
         if self.clients.exists_by_ip(&client.ip).await? {
-            bail!("client IP address already exists: {}", client.ip);
+            return Err(ClientIdentityTaken(format!(
+                "Client IP address already exists: {}",
+                client.ip
+            ))
+            .into());
         }
 
         let _master_guard = match &storage_spec.source {
@@ -686,6 +704,7 @@ mod tests {
             error.to_string().contains("IP address already exists"),
             "{error:#}"
         );
+        assert!(error.is::<ClientIdentityTaken>());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
             .fetch_one(&pool)
             .await

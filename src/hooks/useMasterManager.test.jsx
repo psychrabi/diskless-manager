@@ -56,7 +56,7 @@ it("requires the image name to be retyped before an image is deleted", async () 
     requireTyping: true,
     typingValue: "diskless/windows",
   }));
-  expect(mocks.confirm.mock.calls[0][0].description).toContain("2 snapshots");
+  expect(mocks.confirm.mock.calls[0][0].description).toContain("Delete this image's 2 snapshots first");
   expect(mocks.deleteImage).toHaveBeenCalledWith("img-1");
 });
 

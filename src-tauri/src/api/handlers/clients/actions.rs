@@ -431,5 +431,14 @@ pub(super) async fn reset_client_clean(
         .map_err(|error| {
             client_internal_error(&client.id, "Failed to reset client storage", error)
         })?;
+    crate::application::group_sync::sync_reset_client_with_group(state, &client.id)
+        .await
+        .map_err(|error| {
+            client_internal_error(
+                &client.id,
+                "The client was reset, but its group's image could not be applied",
+                error,
+            )
+        })?;
     Ok(Json(client.clone()))
 }

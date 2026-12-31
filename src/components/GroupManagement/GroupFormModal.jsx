@@ -216,7 +216,7 @@ const GroupFormModal = ({ group, masters, isOpen, onClose, refresh, onNotes }) =
               Keep changes between boots
             </FieldLabel>
             <FieldDescription className="text-xs">
-              When off, each client starts from the clean snapshot on every boot.
+              When off, a client returns to the clean snapshot once it has been powered off for the delay set in Settings. A quick restart keeps its changes.
             </FieldDescription>
           </FieldContent>
         </Field>
