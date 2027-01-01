@@ -268,6 +268,12 @@ fn ipxe_response(script: String) -> Response {
         .into_response()
 }
 
+async fn release_nvme_export(state: &AppState, client_id: &str) -> anyhow::Result<()> {
+    let id = crate::domain::ClientId::from_string(client_id.to_owned())?;
+    state.application.nvmeof_boot.release_offline(&id).await?;
+    Ok(())
+}
+
 /// Clear the boot loader's closed connections in the background, so they do not
 /// slow down the OS that starts next. A failure only costs boot time.
 fn forget_boot_loader_connections(peer: std::net::IpAddr) {
@@ -630,6 +636,14 @@ async fn enroll_client(
                         lock_client_id,
                         Some(std::time::Duration::from_secs(2)),
                         async move {
+                            // An export left from the previous run would block
+                            // changing the client's disk.
+                            if let Err(error) = release_nvme_export(&task_state, &client_id).await {
+                                warn!(
+                                    client_id,
+                                    "could not release the previous NVMe export: {error:#}"
+                                );
+                            }
                             // The client is not connected yet: take its
                             // group's settings and current game versions
                             // before its storage is made ready.

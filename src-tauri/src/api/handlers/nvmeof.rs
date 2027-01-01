@@ -98,7 +98,7 @@ pub async fn prepare_nvmeof_boot(
 pub async fn inspect_nvmeof_boot(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ApiResult<Json<crate::infrastructure::nvmeof::NvmeOfExportStatus>> {
+) -> ApiResult<Json<crate::application::nvmeof_boot_service::NvmeOfClientStatus>> {
     require_nvme_enabled(&state).await?;
     let id = client_id(id)?;
     state

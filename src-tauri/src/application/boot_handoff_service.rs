@@ -212,6 +212,11 @@ pub async fn clear(pool: &sqlx::SqlitePool, client_id: &str) -> Result<()> {
 /// never be read as disconnected.
 pub trait SessionProbe: Send + Sync {
     fn connected(&self, target_iqn: &str) -> Result<Option<bool>>;
+
+    /// Whether a client that boots over NVMe/TCP has an open connection.
+    fn nvme_connected(&self, _ip: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub struct SystemSessionProbe {
@@ -231,6 +236,10 @@ impl SessionProbe for SystemSessionProbe {
             .target_connected_if_present(target_iqn)
             .map(Some)
     }
+
+    fn nvme_connected(&self, ip: &str) -> Result<bool> {
+        Ok(crate::infrastructure::nvmeof::connected_peers()?.contains(ip))
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -238,6 +247,7 @@ struct DueAttempt {
     client_id: String,
     attempt_id: String,
     target_iqn: Option<String>,
+    nvme_ip: Option<String>,
 }
 
 /// Close every window whose deadline has passed.
@@ -254,7 +264,7 @@ pub async fn expire_due(
     now: i64,
 ) -> Result<usize> {
     let due = sqlx::query_as::<_, DueAttempt>(
-        "SELECT h.client_id, h.attempt_id, c.target_iqn FROM client_boot_handoffs h \
+        "SELECT h.client_id, h.attempt_id, c.target_iqn, CASE WHEN c.nvme_boot THEN CAST(c.ip AS TEXT) END AS nvme_ip FROM client_boot_handoffs h \
          JOIN clients c ON c.id = h.client_id \
          WHERE h.expiry_reported = 0 AND h.expires_at <= ?",
     )
@@ -269,7 +279,13 @@ pub async fn expire_due(
             None => Ok(Some(false)),
             Some(target_iqn) => {
                 let probe = probe.clone();
-                match tokio::task::spawn_blocking(move || probe.connected(&target_iqn)).await {
+                let nvme_ip = attempt.nvme_ip.clone();
+                match tokio::task::spawn_blocking(move || match nvme_ip {
+                    Some(ip) if probe.nvme_connected(&ip)? => Ok(Some(true)),
+                    _ => probe.connected(&target_iqn),
+                })
+                .await
+                {
                     Ok(result) => result,
                     Err(error) => Err(anyhow::anyhow!("session probe task failed: {error}")),
                 }
@@ -353,6 +369,36 @@ mod tests {
                 Ok(value) => Ok(*value),
                 Err(message) => Err(anyhow::anyhow!(*message)),
             }
+        }
+    }
+
+    struct NvmeOnly;
+
+    impl SessionProbe for NvmeOnly {
+        fn connected(&self, _target_iqn: &str) -> Result<Option<bool>> {
+            Ok(Some(false))
+        }
+
+        fn nvme_connected(&self, ip: &str) -> Result<bool> {
+            Ok(ip == "192.0.2.10")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_nvme_connection_counts_only_for_a_client_that_boots_over_nvme() {
+        for (nvme_boot, expired) in [(1, 0), (0, 1)] {
+            let pool = pool().await;
+            sqlx::query("UPDATE clients SET nvme_boot = ?")
+                .bind(nvme_boot)
+                .execute(&pool)
+                .await
+                .unwrap();
+            arm(&pool, CLIENT, "fp", 300, 0).await.unwrap();
+            assert_eq!(
+                expire_due(&pool, Arc::new(NvmeOnly), 301).await.unwrap(),
+                expired
+            );
+            assert_eq!(failures(&pool).await, expired as i64);
         }
     }
 

@@ -32,6 +32,37 @@ chain http://${{next-server}}/snponly-nvmeof.efi || goto failed
     )
 }
 
+/// EFI program, below the HTTP boot root, that connects the disk and starts
+/// Windows from it. It publishes the connection in an ACPI NBFT, which the
+/// `nvtcpboot` driver in the image reads to connect again inside Windows.
+pub const NVME_BOOT_LAUNCHER: &str = "nvme-tcp-boot.efi";
+
+/// Make the boot script of an assigned Windows image use NVMe/TCP.
+///
+/// `None` when the script does not boot an assigned Windows image directly,
+/// such as a menu or an administrator's own script. Before the launcher has
+/// started, a machine that cannot use it still boots over iSCSI. Afterwards it
+/// must not: Windows could then open the same disk over both transports.
+#[must_use]
+pub fn with_native_nvme_boot(script: &str, nqn: &str, namespace_uuid: &str) -> Option<String> {
+    const DIRECT_BOOT: &str = ":start\ngoto boot_windows\n";
+    if script.matches(DIRECT_BOOT).count() != 1 {
+        return None;
+    }
+    let host_uuid = crate::infrastructure::nvmeof::stable_uuid("host", nqn);
+    let nvme = format!(
+        r##":start
+iseq ${{platform}} efi || goto boot_windows
+iseq ${{buildarch}} x86_64 || goto boot_windows
+echo Booting Windows over NVMe/TCP...
+kernel ${{boot-url}}/{NVME_BOOT_LAUNCHER} mac=${{${{boot-nic}}/mac}} ip=${{${{boot-nic}}/ip}} mask=${{${{boot-nic}}/netmask}} gw=${{${{boot-nic}}/gateway}} target=${{next-server}} port={NVMET_TCP_PORT} nqn={nqn} uuid={namespace_uuid} host={host_uuid} || goto boot_windows
+boot || goto failed
+goto failed
+"##
+    );
+    Some(script.replacen(DIRECT_BOOT, &nvme, 1))
+}
+
 /// Render the common iPXE entry point used by every client.
 ///
 /// The common script normalizes the active NIC MAC and asks the server to
@@ -112,6 +143,41 @@ mod tests {
         assert!(script.contains("nvme://${next-server}:4420/${nvme-nqn}"));
         assert!(script.contains("set keep-san 1"));
         assert!(script.contains("sanboot ${nvme-root}"));
+    }
+
+    #[test]
+    fn native_boot_replaces_only_the_direct_windows_boot() {
+        let render = |assigned_windows| {
+            crate::infrastructure::pxe::render_client_script_for_boot(
+                "PC001",
+                None,
+                "iqn.test:pc001",
+                80,
+                true,
+                None,
+                assigned_windows,
+            )
+        };
+        let nqn = "nqn.2026-09.local.diskless:client.pc001";
+        let script = with_native_nvme_boot(&render(true), nqn, "ns-uuid").unwrap();
+        let (launch, rest) = script
+            .split_once(":start\n")
+            .unwrap()
+            .1
+            .split_once(":cancel\n")
+            .unwrap();
+        assert!(launch.contains("kernel ${boot-url}/nvme-tcp-boot.efi mac=${${boot-nic}/mac} "));
+        assert!(launch.contains(&format!(
+            " target=${{next-server}} port=4420 nqn={nqn} uuid=ns-uuid host="
+        )));
+        // Once the launcher ran, iSCSI must not open the same disk as well.
+        assert!(launch
+            .trim_end()
+            .ends_with("boot || goto failed\ngoto failed"));
+        assert!(rest.contains(":boot_windows\n"));
+
+        assert!(with_native_nvme_boot(&render(false), nqn, "ns-uuid").is_none());
+        assert!(with_native_nvme_boot("#!ipxe\nshell\n", nqn, "ns-uuid").is_none());
     }
 
     #[test]

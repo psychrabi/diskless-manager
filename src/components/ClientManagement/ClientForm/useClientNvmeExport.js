@@ -78,7 +78,7 @@ export function useClientNvmeExport({ client, isOpen, enabled }) {
       }
 
       const preparation = await prepareClientNvmeOf(clientId, serverIp);
-      setNvmeStatus(preparation.export);
+      setNvmeStatus({ ...preparation.export, boot_enabled: true });
       success(
         "NVMe/TCP",
         `NVMe/TCP target prepared for ${clientName} on ${serverIp}:4420.`

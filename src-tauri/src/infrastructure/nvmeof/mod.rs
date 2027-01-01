@@ -15,6 +15,7 @@ pub const NQN_PREFIX: &str = "nqn.2026-09.local.diskless:client.";
 pub struct NvmeOfExportStatus {
     pub nqn: String,
     pub block_device: Option<String>,
+    pub namespace_uuid: Option<String>,
     pub subsystem_present: bool,
     pub namespace_enabled: bool,
     pub port_attached: bool,
@@ -37,6 +38,38 @@ pub fn nqn_for_client(client_name: &str) -> String {
         .collect();
 
     format!("{NQN_PREFIX}{suffix}")
+}
+
+/// A UUID that is always the same for one NQN and purpose.
+#[must_use]
+pub fn stable_uuid(purpose: &str, nqn: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{purpose}:{nqn}"));
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+/// Addresses with an open connection to the NVMe/TCP target.
+///
+/// The kernel drops a connection whose keep-alive stops, so a machine that
+/// lost power leaves this set after its keep-alive timeout.
+pub fn connected_peers() -> std::io::Result<std::collections::HashSet<String>> {
+    let output = Command::new("ss")
+        .args(["-Htn", "state", "established"])
+        .arg(format!("( sport = :{NVMET_TCP_PORT} )"))
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "ss failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(crate::infrastructure::iscsi::peer_addresses(
+        &String::from_utf8_lossy(&output.stdout),
+    ))
 }
 
 pub fn ensure_export(nqn: &str, block_device: &Path) -> Result<NvmeOfExportStatus, String> {
@@ -71,6 +104,12 @@ pub fn ensure_export(nqn: &str, block_device: &Path) -> Result<NvmeOfExportStatu
         }
     } else {
         write_attr(&namespace.join("device_path"), &requested)?;
+        // The kernel picks a random UUID for every new export. Windows
+        // identifies the disk by it, so it must not change between boots.
+        write_attr(
+            &namespace.join("device_uuid"),
+            &stable_uuid("namespace", nqn),
+        )?;
         write_attr(&namespace.join("enable"), "1")?;
     }
 
@@ -91,6 +130,7 @@ pub fn inspect_export(nqn: &str) -> Result<NvmeOfExportStatus, String> {
     Ok(NvmeOfExportStatus {
         nqn: nqn.to_owned(),
         block_device: read_attr(&namespace.join("device_path")),
+        namespace_uuid: read_attr(&namespace.join("device_uuid")),
         subsystem_present: subsystem.exists(),
         namespace_enabled: read_attr(&namespace.join("enable")).as_deref() == Some("1"),
         port_attached: port_link(nqn).symlink_metadata().is_ok(),
@@ -380,6 +420,18 @@ mod tests {
         assert_eq!(
             nqn_for_client("Lab PC/02"),
             "nqn.2026-09.local.diskless:client.lab_pc_02"
+        );
+    }
+
+    #[test]
+    fn stable_uuids_repeat_for_one_client_and_differ_between_uses() {
+        let nqn = nqn_for_client("PC001");
+        let namespace = stable_uuid("namespace", &nqn);
+        assert_eq!(namespace, stable_uuid("namespace", &nqn));
+        assert_ne!(namespace, stable_uuid("host", &nqn));
+        assert_ne!(
+            namespace,
+            stable_uuid("namespace", &nqn_for_client("PC002"))
         );
     }
 

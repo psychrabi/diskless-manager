@@ -113,6 +113,24 @@ fn lists_local_port(listing: &str, port: u16) -> bool {
     })
 }
 
+/// Peer addresses in an `ss -Htn` listing restricted to one state.
+pub fn peer_addresses(output: &str) -> std::collections::HashSet<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let endpoint = line.split_whitespace().nth(3)?;
+            let (ip, port) = endpoint.rsplit_once(':')?;
+            port.parse::<u16>().ok()?;
+            let ip = ip.trim_matches(['[', ']']);
+            // A dual-stack portal reports IPv4 initiators as `::ffff:a.b.c.d`;
+            // clients are recorded by their plain IPv4 address.
+            ip.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical().to_string())
+        })
+        .collect()
+}
+
 /// Active TCP peers for the client's named initiator ACL. Missing or unreadable state
 /// is an error so a report cannot authenticate from an unknown session.
 pub fn active_session_peer_ips(target_iqn: &str, client_name: &str) -> Result<Vec<IpAddr>> {

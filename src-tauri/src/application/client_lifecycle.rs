@@ -775,6 +775,21 @@ async fn process(state: &AppState, client: &Client) -> Result<()> {
         tokio::task::spawn_blocking(move || storage.target_connected_if_present(&target_copy))
             .await?
             .ok();
+    // A client booted over NVMe/TCP has no iSCSI session. Unknown state must
+    // not count as offline for either transport.
+    let connected = match state
+        .application
+        .nvmeof_boot
+        .boot_connection(&client.id)
+        .await
+    {
+        Ok(Some(true)) => Some(true),
+        Ok(_) => connected,
+        Err(error) => {
+            tracing::warn!(client_id = %client.id, "could not read the NVMe connection state: {error:#}");
+            None
+        }
+    };
     // A session does not end the handoff, because iPXE opens one before the
     // system does. Only a check-in from Diskless Client, or the window, ends it.
     if connected == Some(true) {
@@ -906,6 +921,14 @@ async fn process(state: &AppState, client: &Client) -> Result<()> {
         }
         Decision::Wait => {}
         Decision::Delete => {
+            if !state
+                .application
+                .nvmeof_boot
+                .release_offline(&client.id)
+                .await?
+            {
+                return Err(PendingRecoverySafetyError::ClientConnected.into());
+            }
             delete_writeback_locked(state, client).await?;
             tracing::info!(client_id = %client.id, "non-persistent client storage deletion completed");
         }

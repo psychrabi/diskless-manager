@@ -25,7 +25,9 @@ export function NvmeSection({ client, status, loading, ready, error, action, onP
           </h3>
           <p className="mt-1 text-xs text-muted-foreground">
             Exposes this client's existing ZVOL through Linux NVMe/TCP.
-            iSCSI remains the normal/default boot path.
+            A prepared client with a Windows image boots from it, so the image
+            must contain the NVMe/TCP boot driver and Secure Boot must be off.
+            Remove the target to boot over iSCSI again.
           </p>
         </div>
         <Badge variant={loading ? "secondary" : ready ? "default" : "outline"}>
@@ -48,6 +50,7 @@ export function NvmeSection({ client, status, loading, ready, error, action, onP
         <StatusValue label="TCP port:">{status?.tcp_port || 4420}</StatusValue>
         <StatusValue label="Subsystem:">{status?.subsystem_present ? "Present" : "Missing"}</StatusValue>
         <StatusValue label="Port attached:">{status?.port_attached ? "Yes" : "No"}</StatusValue>
+        <StatusValue label="Next boot:">{status?.boot_enabled ? "NVMe/TCP" : "iSCSI"}</StatusValue>
       </div>
 
       {error && (
@@ -69,7 +72,7 @@ export function NvmeSection({ client, status, loading, ready, error, action, onP
           <RefreshCw data-icon="inline-start" />
           Refresh Status
         </Button>
-        <Button type="button" variant="ghost" disabled={Boolean(action) || !status?.subsystem_present} onClick={onRemove}>
+        <Button type="button" variant="ghost" disabled={Boolean(action) || !(status?.subsystem_present || status?.boot_enabled)} onClick={onRemove}>
           <Trash2 data-icon="inline-start" />
           {action === "remove" ? "Removing..." : "Remove NVMe Target"}
         </Button>

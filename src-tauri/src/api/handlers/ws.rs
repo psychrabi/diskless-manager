@@ -1,3 +1,4 @@
+use crate::infrastructure::iscsi::peer_addresses;
 use crate::persistence::repositories::client;
 use axum::{
     extract::{
@@ -9,7 +10,7 @@ use axum::{
 };
 use futures::{sink::SinkExt, stream::StreamExt};
 use once_cell::sync::Lazy;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -135,23 +136,6 @@ async fn handle_metrics_socket_with_validation(
     }
 }
 
-fn iscsi_peers(output: &str) -> HashSet<String> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let endpoint = line.split_whitespace().nth(3)?;
-            let (ip, port) = endpoint.rsplit_once(':')?;
-            port.parse::<u16>().ok()?;
-            let ip = ip.trim_matches(['[', ']']);
-            // A dual-stack portal reports IPv4 initiators as `::ffff:a.b.c.d`;
-            // clients are recorded by their plain IPv4 address.
-            ip.parse::<std::net::IpAddr>()
-                .ok()
-                .map(|ip| ip.to_canonical().to_string())
-        })
-        .collect()
-}
-
 pub(crate) async fn fetch_metrics(state: &AppState) -> Result<MetricsUpdate, String> {
     state
         .metrics_collector
@@ -187,7 +171,7 @@ async fn fetch_metrics_uncached(state: &AppState) -> Result<MetricsUpdate, Strin
             Default::default()
         });
     let collector = Arc::clone(&state.metrics_collector);
-    let (snapshot, lio_rates, peers) = tokio::task::spawn_blocking(move || {
+    let (snapshot, lio_rates, peers, nvme_peers) = tokio::task::spawn_blocking(move || {
         let output = std::process::Command::new("ss")
             .args([
                 "-Htn",
@@ -200,10 +184,12 @@ async fn fetch_metrics_uncached(state: &AppState) -> Result<MetricsUpdate, Strin
         if !output.status.success() {
             return Err("failed to inspect iSCSI connections".to_string());
         }
-        let peers = iscsi_peers(&String::from_utf8_lossy(&output.stdout));
+        let peers = peer_addresses(&String::from_utf8_lossy(&output.stdout));
+        let nvme_peers = crate::infrastructure::nvmeof::connected_peers()
+            .map_err(|error| format!("failed to inspect NVMe connections: {error}"))?;
         let snapshot = collector.collect(&client_ips, iscsi_port);
         let lio_rates = collector.collect_lio(&lio_sources);
-        Ok((snapshot, lio_rates, peers))
+        Ok((snapshot, lio_rates, peers, nvme_peers))
     })
     .await
     .map_err(|error| format!("metrics collection task failed: {error}"))??;
@@ -218,7 +204,7 @@ async fn fetch_metrics_uncached(state: &AppState) -> Result<MetricsUpdate, Strin
         if let Some(lio) = sample.iscsi.clone() {
             sample.network.get_or_insert(lio);
         }
-        let connected = peers.contains(&ip)
+        let iscsi_connected = peers.contains(&ip)
             && target_by_ip
                 .get(&ip)
                 .map(|target_iqn| {
@@ -229,6 +215,7 @@ async fn fetch_metrics_uncached(state: &AppState) -> Result<MetricsUpdate, Strin
                         })
                 })
                 .unwrap_or(false);
+        let connected = iscsi_connected || nvme_peers.contains(&ip);
         // "Booted" means the system itself answers, not only that its disk is connected.
         let status = match (connected, booted.contains(&ip)) {
             (true, true) => "Booted",
@@ -265,7 +252,7 @@ mod tests {
 
     #[test]
     fn iscsi_peers_do_not_mark_another_client_online() {
-        let peers = super::iscsi_peers(
+        let peers = super::peer_addresses(
             "0 0 192.168.1.250:3260 192.168.123.10:28157\n0 0 [::1]:3260 [::1]:4567\nmalformed\n",
         );
         assert!(peers.contains("192.168.123.10"));
@@ -276,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_dual_stack_portal_reports_ipv4_clients_by_their_ipv4_address() {
-        let peers = super::iscsi_peers(
+        let peers = super::peer_addresses(
             "0      0      [::ffff:192.168.1.250]:3260 [::ffff:192.168.1.121]:48792\n",
         );
         assert!(peers.contains("192.168.1.121"), "{peers:?}");

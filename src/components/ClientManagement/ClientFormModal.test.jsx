@@ -378,6 +378,7 @@ it("prepares and removes an NVMe export through the client dialog", async () => 
   await screen.findByText("Ready");
   expect(prepareClientNvmeOf).toHaveBeenCalledWith("nvme-client", "192.0.2.10");
 
+  expect(screen.getByText("Next boot:").parentElement).toHaveTextContent("NVMe/TCP");
   await user.click(screen.getByRole("button", { name: "Remove NVMe Target" }));
   await screen.findByText("Not ready");
   expect(removeClientNvmeOf).toHaveBeenCalledWith("nvme-client");

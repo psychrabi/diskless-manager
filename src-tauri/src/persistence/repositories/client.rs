@@ -46,6 +46,9 @@ pub(crate) struct NvmeOfClient {
     pub snapshot: Option<String>,
     pub block_device: Option<String>,
     pub block_store: Option<String>,
+    pub ip: String,
+    /// Boots its Windows image over NVMe/TCP instead of iSCSI.
+    pub nvme_boot: bool,
 }
 
 impl NvmeOfClient {
@@ -129,7 +132,9 @@ impl ClientRepository {
                 CAST(master AS TEXT) AS master,
                 CAST(snapshot AS TEXT) AS snapshot,
                 CAST(block_device AS TEXT) AS block_device,
-                CAST(block_store AS TEXT) AS block_store
+                CAST(block_store AS TEXT) AS block_store,
+                CAST(ip AS TEXT) AS ip,
+                nvme_boot
             FROM clients
             WHERE id = ?
             "#,
@@ -138,6 +143,16 @@ impl ClientRepository {
         .fetch_optional(&self.pool)
         .await
         .context("failed to query NVMe-oF client")
+    }
+
+    pub(crate) async fn set_nvme_boot(&self, id: &ClientId, enabled: bool) -> Result<()> {
+        sqlx::query("UPDATE clients SET nvme_boot = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(id.as_str())
+            .execute(&self.pool)
+            .await
+            .context("failed to save the NVMe boot choice")?;
+        Ok(())
     }
 
     pub async fn has_other_storage_owner(&self, client: &Client) -> Result<bool> {

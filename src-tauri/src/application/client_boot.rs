@@ -468,6 +468,7 @@ pub async fn ensure_client_boot_ready(
             .await?
             .and_then(|stored| stored.plan.computer_name)
             .or_else(|| crate::infrastructure::pxe::derive_computer_name(&client.name));
+    let ordinary_boot = super_boot.is_none();
     let script = render_client_menu(
         &clients,
         &client,
@@ -477,6 +478,20 @@ pub async fn ensure_client_boot_ready(
         computer_name,
     )
     .await?;
+    let script = if ordinary_boot && settings.client_features.enable_experimental_nvme_target {
+        state
+            .application
+            .nvmeof_boot
+            .boot_script(
+                &id,
+                std::path::Path::new(&settings.http.root_dir),
+                &boot_server_ip(&settings),
+                script,
+            )
+            .await?
+    } else {
+        script
+    };
     let fingerprint =
         crate::application::client_lifecycle::lifecycle_fingerprint(state, &client).await?;
     sqlx::query("INSERT INTO client_offline_resets(client_id, fingerprint, offline_since, completed, failures, retry_after, last_error) VALUES (?, ?, NULL, 0, 0, 0, NULL) ON CONFLICT(client_id) DO UPDATE SET fingerprint = excluded.fingerprint, offline_since = NULL, completed = 0, failures = 0, retry_after = 0, last_error = NULL")

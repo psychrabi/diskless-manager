@@ -22,9 +22,12 @@ built frontend; `src-tauri/` retains its historical directory name.
   DHCP, TFTP, HTTP, Samba, and boot script configuration with readiness checks.
 - **Administration:** first-administrator setup, role-based access, user and
   license management, SSH testing, and application backup/restore.
-- **Experimental NVMe/TCP:** expose an existing client ZVOL through Linux
-  NVMe/TCP. iSCSI is the default boot path; firmware tooling is provided in
-  `scripts/build-nvmeof-ipxe.sh`.
+- **Experimental NVMe/TCP:** boot a client's Windows image over NVMe/TCP.
+  Preparing the target on the client's Advanced tab selects it; removing the
+  target returns the client to iSCSI, the default. It needs x86-64 UEFI without
+  Secure Boot, the `nvtcpboot` driver in the image, and the launcher from the
+  `nvme-tcp-netboot` project as `nvme-tcp-boot.efi` in the HTTP boot root. The
+  export has no authentication: use it only on a trusted network.
 
 ## Requirements
 
