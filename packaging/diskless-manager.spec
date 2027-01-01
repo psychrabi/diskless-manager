@@ -1,5 +1,5 @@
 Name:           diskless-manager
-Version:        1.0.1
+Version:        1.0.5
 Release:        1%{?dist}
 Summary:        Diskless boot server for PXE/iSCSI clients
 License:        MIT
