@@ -81,6 +81,20 @@ pub async fn delete_client(
             tracing::warn!(client_id = %id, "client deletion refused: storage is shared with another client");
             return Err(StatusCode::CONFLICT);
         }
+        // Closes the NVMe port for this client too; refused while it runs.
+        if !state
+            .application
+            .nvmeof_boot
+            .release_offline(&client.id)
+            .await
+            .map_err(|error| {
+                tracing::error!(client_id = %id, error = %format_args!("{error:#}"), "failed to release the NVMe export; retaining client record");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+        {
+            tracing::warn!(client_id = %id, "client deletion refused: connected to its NVMe disk");
+            return Err(StatusCode::CONFLICT);
+        }
         let storage = crate::application::client_storage_mapping::storage_from_client(&state.config, &settings, &client)
             .await
             .map_err(|error| {

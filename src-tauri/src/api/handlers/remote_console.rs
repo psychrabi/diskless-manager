@@ -4,7 +4,7 @@
 //! pinned UltraVNC files to Windows images from before Diskless Client had its
 //! own screen server. Registration carries no bearer token: like driver
 //! reports, it is trusted only when the request comes from an address holding
-//! a live iSCSI session on the client's own target. Admin endpoints return the
+//! a live connection to the client's own disk. Admin endpoints return the
 //! registered password and relay the browser to the client's VNC port.
 
 use crate::{
@@ -129,7 +129,8 @@ pub struct RegisterConsole {
 }
 
 /// The client a request from inside a booted system belongs to. Trusted only
-/// from the address holding the live iSCSI session on the client's own target.
+/// from the address holding the live iSCSI session on the client's own target,
+/// or the connection to its NVMe export.
 pub(super) async fn booted_client(
     state: &AppState,
     client_id: Option<&str>,
@@ -146,11 +147,11 @@ pub(super) async fn booted_client(
             "client has no active iSCSI target",
         )
     })?;
-    if !verify_report_session(&target_iqn, &client.name, peer).await {
+    if !verify_report_session(state, &client, &target_iqn, peer).await {
         return Err(error(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "no active iSCSI session for this client from the requesting address",
+            "no active iSCSI session or NVMe connection for this client from the requesting address",
         ));
     }
     Ok(client)

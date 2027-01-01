@@ -50,6 +50,9 @@ export function NvmeSection({ client, status, loading, ready, error, action, onP
         <StatusValue label="TCP port:">{status?.tcp_port || 4420}</StatusValue>
         <StatusValue label="Subsystem:">{status?.subsystem_present ? "Present" : "Missing"}</StatusValue>
         <StatusValue label="Port attached:">{status?.port_attached ? "Yes" : "No"}</StatusValue>
+        <StatusValue label="Access:">
+          {!status?.subsystem_present ? "—" : status.allow_any_host ? "Open to any host" : "Restricted to this client"}
+        </StatusValue>
         <StatusValue label="Next boot:">{status?.boot_enabled ? "NVMe/TCP" : "iSCSI"}</StatusValue>
       </div>
 

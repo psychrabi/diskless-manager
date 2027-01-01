@@ -1,3 +1,9 @@
+mod host;
+mod port_filter;
+
+pub use host::HostId;
+pub use port_filter::restrict_port;
+
 use serde::Serialize;
 use std::{
     fs,
@@ -6,7 +12,11 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(not(test))]
 pub const NVMET_ROOT: &str = "/sys/kernel/config/nvmet";
+/// Tests must not see or change the exports of the machine they run on.
+#[cfg(test)]
+pub const NVMET_ROOT: &str = "/nonexistent/nvmet";
 pub const NVMET_PORT_ID: &str = "1";
 pub const NVMET_TCP_PORT: u16 = 4420;
 pub const NQN_PREFIX: &str = "nqn.2026-09.local.diskless:client.";
@@ -72,7 +82,17 @@ pub fn connected_peers() -> std::io::Result<std::collections::HashSet<String>> {
     ))
 }
 
-pub fn ensure_export(nqn: &str, block_device: &Path) -> Result<NvmeOfExportStatus, String> {
+/// Export `block_device` to one host only.
+///
+/// The caller must have restricted the TCP port first. `running` says that the
+/// client's system is connected now, so an export made by an older version
+/// must keep accepting the ID that system already uses.
+pub fn ensure_export(
+    nqn: &str,
+    block_device: &Path,
+    host: &HostId,
+    running: bool,
+) -> Result<NvmeOfExportStatus, String> {
     validate_nqn(nqn)?;
     validate_block_device(block_device)?;
     ensure_kernel_support()?;
@@ -80,11 +100,12 @@ pub fn ensure_export(nqn: &str, block_device: &Path) -> Result<NvmeOfExportStatu
     ensure_tcp_port()?;
 
     let subsystem = subsystem_path(nqn);
-    if !subsystem.exists() {
+    let existed = subsystem.exists();
+    if !existed {
         sudo_command(["mkdir", path_str(&subsystem)?])?;
     }
 
-    write_attr(&subsystem.join("attr_allow_any_host"), "1")?;
+    restrict_host(nqn, host, running && existed)?;
 
     let namespace = subsystem.join("namespaces/1");
     if !namespace.exists() {
@@ -119,6 +140,37 @@ pub fn ensure_export(nqn: &str, block_device: &Path) -> Result<NvmeOfExportStatu
     }
 
     inspect_export(nqn)
+}
+
+/// Make an existing export accept only its own client. Never disconnects:
+/// the kernel checks the host when it connects.
+pub fn restrict_host(nqn: &str, host: &HostId, running: bool) -> Result<(), String> {
+    validate_nqn(nqn)?;
+    host::restrict(Path::new(NVMET_ROOT), nqn, host, running)
+}
+
+/// Stop an export without a client from accepting new connections.
+pub fn close_export(nqn: &str) -> Result<(), String> {
+    validate_nqn(nqn)?;
+    host::refuse_unlisted(&subsystem_path(nqn))
+}
+
+/// Whether the manager has an export with this name.
+#[must_use]
+pub fn export_exists(nqn: &str) -> bool {
+    subsystem_path(nqn).exists()
+}
+
+/// Names of all exports the manager made.
+pub fn managed_exports() -> Result<Vec<String>, String> {
+    let subsystems = Path::new(NVMET_ROOT).join("subsystems");
+    if !subsystems.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(host::entries(&subsystems)?
+        .into_iter()
+        .filter(|nqn| nqn.starts_with(NQN_PREFIX))
+        .collect())
 }
 
 pub fn inspect_export(nqn: &str) -> Result<NvmeOfExportStatus, String> {
@@ -157,12 +209,8 @@ pub fn remove_export(nqn: &str) -> Result<(), String> {
         sudo_command(["rmdir", path_str(&namespace)?])?;
     }
 
-    let namespaces = subsystem.join("namespaces");
-    if namespaces.exists() {
-        let _ = sudo_command(["rmdir", path_str(&namespaces)?]);
-    }
-
     if subsystem.exists() {
+        host::unlink_except(Path::new(NVMET_ROOT), &subsystem, None)?;
         sudo_command(["rmdir", path_str(&subsystem)?])?;
     }
 
@@ -350,55 +398,52 @@ fn path_str(path: &Path) -> Result<&str, String> {
 }
 
 fn sudo_command<const N: usize>(args: [&str; N]) -> Result<(), String> {
-    let status = Command::new("sudo")
-        .arg("-n")
-        .args(args)
-        .status()
-        .map_err(|e| format!("failed to execute privileged NVMe target command: {e}"))?;
-
-    if !status.success() {
-        return Err(format!(
-            "privileged NVMe target command failed with status {status}; ensure diskless-manager has passwordless sudo for nvmet setup commands"
-        ));
-    }
-
-    Ok(())
+    privileged(&args, b"").map_err(|error| {
+        format!(
+            "privileged NVMe target command failed: {error}; ensure diskless-manager has passwordless sudo for nvmet setup commands"
+        )
+    })
 }
 
-fn write_attr(path: &Path, value: &str) -> Result<(), String> {
-    let path = path_str(path)?;
-    let mut child = Command::new("sudo")
-        .arg("-n")
-        .arg("tee")
-        .arg(path)
+/// Run a command as root with `input` on its standard input.
+fn privileged(args: &[&str], input: &[u8]) -> Result<(), String> {
+    // Tests work on temporary files they own.
+    let mut command = if cfg!(test) {
+        Command::new(args[0])
+    } else {
+        let mut sudo = Command::new("sudo");
+        sudo.arg("-n").arg(args[0]);
+        sudo
+    };
+    let mut child = command
+        .args(&args[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn privileged write for {path}: {e}"))?;
-
-    {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("failed to open stdin for privileged write to {path}"))?;
-        stdin
-            .write_all(value.as_bytes())
-            .map_err(|e| format!("failed to write NVMe target attribute {path}: {e}"))?;
-    }
-
+        .map_err(|error| format!("could not start {}: {error}", args[0]))?;
+    let written = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(input));
     let output = child
         .wait_with_output()
-        .map_err(|e| format!("failed waiting for privileged write to {path}: {e}"))?;
-
+        .map_err(|error| format!("could not wait for {}: {error}", args[0]))?;
+    // The command's own message explains more than a closed pipe does.
     if !output.status.success() {
         return Err(format!(
-            "failed to write NVMe target attribute {path}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "{} ({})",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            output.status
         ));
     }
+    written.map_err(|error| format!("could not write to {}: {error}", args[0]))
+}
 
-    Ok(())
+fn write_attr(path: &Path, value: &str) -> Result<(), String> {
+    let path = path_str(path)?;
+    privileged(&["tee", path], value.as_bytes())
+        .map_err(|error| format!("failed to write NVMe target attribute {path}: {error}"))
 }
 
 fn read_attr(path: &Path) -> Option<String> {
@@ -424,11 +469,10 @@ mod tests {
     }
 
     #[test]
-    fn stable_uuids_repeat_for_one_client_and_differ_between_uses() {
+    fn stable_uuids_repeat_for_one_client_and_differ_between_clients() {
         let nqn = nqn_for_client("PC001");
         let namespace = stable_uuid("namespace", &nqn);
         assert_eq!(namespace, stable_uuid("namespace", &nqn));
-        assert_ne!(namespace, stable_uuid("host", &nqn));
         assert_ne!(
             namespace,
             stable_uuid("namespace", &nqn_for_client("PC002"))

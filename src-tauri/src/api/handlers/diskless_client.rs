@@ -2,7 +2,7 @@
 //! and the administrator's view of it.
 //!
 //! A check-in carries no bearer token: like a console registration, it is
-//! accepted only from the address holding the client's live iSCSI session.
+//! accepted only from the address connected to the client's own disk.
 
 use axum::{
     extract::{ConnectInfo, Path, State},

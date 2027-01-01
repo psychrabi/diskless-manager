@@ -43,19 +43,25 @@ pub const NVME_BOOT_LAUNCHER: &str = "nvme-tcp-boot.efi";
 /// such as a menu or an administrator's own script. Before the launcher has
 /// started, a machine that cannot use it still boots over iSCSI. Afterwards it
 /// must not: Windows could then open the same disk over both transports.
+///
+/// The result contains the client's host ID, which is a credential.
 #[must_use]
-pub fn with_native_nvme_boot(script: &str, nqn: &str, namespace_uuid: &str) -> Option<String> {
+pub fn with_native_nvme_boot(
+    script: &str,
+    nqn: &str,
+    namespace_uuid: &str,
+    host_id: &str,
+) -> Option<String> {
     const DIRECT_BOOT: &str = ":start\ngoto boot_windows\n";
     if script.matches(DIRECT_BOOT).count() != 1 {
         return None;
     }
-    let host_uuid = crate::infrastructure::nvmeof::stable_uuid("host", nqn);
     let nvme = format!(
         r##":start
 iseq ${{platform}} efi || goto boot_windows
 iseq ${{buildarch}} x86_64 || goto boot_windows
 echo Booting Windows over NVMe/TCP...
-kernel ${{boot-url}}/{NVME_BOOT_LAUNCHER} mac=${{${{boot-nic}}/mac}} ip=${{${{boot-nic}}/ip}} mask=${{${{boot-nic}}/netmask}} gw=${{${{boot-nic}}/gateway}} target=${{next-server}} port={NVMET_TCP_PORT} nqn={nqn} uuid={namespace_uuid} host={host_uuid} || goto boot_windows
+kernel ${{boot-url}}/{NVME_BOOT_LAUNCHER} mac=${{${{boot-nic}}/mac}} ip=${{${{boot-nic}}/ip}} mask=${{${{boot-nic}}/netmask}} gw=${{${{boot-nic}}/gateway}} target=${{next-server}} port={NVMET_TCP_PORT} nqn={nqn} uuid={namespace_uuid} host={host_id} || goto boot_windows
 boot || goto failed
 goto failed
 "##
@@ -159,7 +165,7 @@ mod tests {
             )
         };
         let nqn = "nqn.2026-09.local.diskless:client.pc001";
-        let script = with_native_nvme_boot(&render(true), nqn, "ns-uuid").unwrap();
+        let script = with_native_nvme_boot(&render(true), nqn, "ns-uuid", "host-uuid").unwrap();
         let (launch, rest) = script
             .split_once(":start\n")
             .unwrap()
@@ -168,7 +174,7 @@ mod tests {
             .unwrap();
         assert!(launch.contains("kernel ${boot-url}/nvme-tcp-boot.efi mac=${${boot-nic}/mac} "));
         assert!(launch.contains(&format!(
-            " target=${{next-server}} port=4420 nqn={nqn} uuid=ns-uuid host="
+            " target=${{next-server}} port=4420 nqn={nqn} uuid=ns-uuid host=host-uuid "
         )));
         // Once the launcher ran, iSCSI must not open the same disk as well.
         assert!(launch
@@ -176,8 +182,8 @@ mod tests {
             .ends_with("boot || goto failed\ngoto failed"));
         assert!(rest.contains(":boot_windows\n"));
 
-        assert!(with_native_nvme_boot(&render(false), nqn, "ns-uuid").is_none());
-        assert!(with_native_nvme_boot("#!ipxe\nshell\n", nqn, "ns-uuid").is_none());
+        assert!(with_native_nvme_boot(&render(false), nqn, "ns-uuid", "host-uuid").is_none());
+        assert!(with_native_nvme_boot("#!ipxe\nshell\n", nqn, "ns-uuid", "host-uuid").is_none());
     }
 
     #[test]

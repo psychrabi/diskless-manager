@@ -342,12 +342,13 @@ it("ignores an earlier client's status response after switching clients", async 
   let finishFirst;
   getClientNvmeOfStatus.mockImplementation((id) => id === "one"
     ? new Promise((resolve) => { finishFirst = resolve; })
-    : Promise.resolve({ nqn: "second-client", subsystem_present: true, namespace_enabled: true, port_attached: true }));
+    : Promise.resolve({ nqn: "second-client", allow_any_host: true, subsystem_present: true, namespace_enabled: true, port_attached: true }));
   const client = { id: "one", name: "PC001", mac: "00:11:22:33:44:55", ip: "192.168.1.101", master: "windows", snapshot: "windows@ready", keep_writeback: false };
   const props = { client, masters: [], isOpen: true, onClose: () => {}, refresh: () => {} };
   const { rerender } = render(<ClientFormModal {...props} />);
   rerender(<ClientFormModal {...props} client={{ ...client, id: "two", name: "PC002" }} />);
   expect(await screen.findByText("second-client")).toBeInTheDocument();
+  expect(screen.getByText("Access:").parentElement).toHaveTextContent("Open to any host");
   await act(async () => finishFirst({ nqn: "first-client", subsystem_present: false }));
   expect(screen.getByText("second-client")).toBeInTheDocument();
   expect(screen.queryByText("first-client")).not.toBeInTheDocument();
@@ -366,7 +367,7 @@ it("prepares and removes an NVMe export through the client dialog", async () => 
   });
   getClientNvmeOfStatus.mockReset().mockResolvedValue(null);
   prepareClientNvmeOf.mockResolvedValue({
-    export: { subsystem_present: true, namespace_enabled: true, port_attached: true },
+    export: { subsystem_present: true, namespace_enabled: true, port_attached: true, allow_any_host: false },
   });
   removeClientNvmeOf.mockResolvedValue(undefined);
 
@@ -379,6 +380,7 @@ it("prepares and removes an NVMe export through the client dialog", async () => 
   expect(prepareClientNvmeOf).toHaveBeenCalledWith("nvme-client", "192.0.2.10");
 
   expect(screen.getByText("Next boot:").parentElement).toHaveTextContent("NVMe/TCP");
+  expect(screen.getByText("Access:").parentElement).toHaveTextContent("Restricted to this client");
   await user.click(screen.getByRole("button", { name: "Remove NVMe Target" }));
   await screen.findByText("Not ready");
   expect(removeClientNvmeOf).toHaveBeenCalledWith("nvme-client");

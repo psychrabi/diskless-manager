@@ -1,4 +1,5 @@
 use crate::domain::{BootMode, Client, ClientId, ClientStatus, MacAddress, PxeMode};
+use crate::infrastructure::nvmeof::HostId;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, SqlitePool};
@@ -153,6 +154,28 @@ impl ClientRepository {
             .await
             .context("failed to save the NVMe boot choice")?;
         Ok(())
+    }
+
+    /// The client's NVMe host ID, created on first use and then kept, because
+    /// a running client reconnects with it.
+    pub(crate) async fn ensure_nvme_host_id(&self, id: &ClientId) -> Result<HostId> {
+        let stored: String = sqlx::query_scalar(
+            "UPDATE clients SET nvme_host_id = COALESCE(nvme_host_id, ?) WHERE id = ? RETURNING nvme_host_id",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to load the NVMe host ID")?;
+        HostId::parse(&stored).context("the stored NVMe host ID is not a UUID")
+    }
+
+    /// ID, name and address of every client.
+    pub(crate) async fn nvme_addresses(&self) -> Result<Vec<(String, String, String)>> {
+        sqlx::query_as("SELECT CAST(id AS TEXT), CAST(name AS TEXT), CAST(ip AS TEXT) FROM clients")
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list client addresses")
     }
 
     pub async fn has_other_storage_owner(&self, client: &Client) -> Result<bool> {

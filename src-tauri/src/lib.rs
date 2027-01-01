@@ -55,6 +55,17 @@ pub async fn run() -> anyhow::Result<()> {
     // Initialize application state
     let state = AppState::new().await?;
 
+    // Exports outlive the service, and a reboot or firewall flush drops the
+    // port's address list. Restrict them before anything can change them.
+    if let Err(error) = state
+        .application
+        .nvmeof_boot
+        .restrict_existing_exports()
+        .await
+    {
+        tracing::error!("could not restrict the existing NVMe exports: {error:#}");
+    }
+
     // Bind before opening the UI so startup cannot appear successful when the
     // configured API address is unavailable.
     let api_state = state.clone();

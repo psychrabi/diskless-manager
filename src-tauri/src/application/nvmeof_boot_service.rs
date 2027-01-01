@@ -2,7 +2,8 @@ use crate::{
     domain::ClientId,
     infrastructure::{
         nvmeof::{
-            connected_peers, ensure_export, inspect_export, nqn_for_client, remove_export,
+            close_export, connected_peers, ensure_export, export_exists, inspect_export,
+            managed_exports, nqn_for_client, remove_export, restrict_host, restrict_port, HostId,
             NvmeOfExportStatus,
         },
         pxe::{
@@ -13,7 +14,12 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NvmeOfBootPreparation {
@@ -50,15 +56,46 @@ where
         .map_err(anyhow::Error::msg)
 }
 
+/// Addresses of the clients whose export satisfies `exported`. An address that
+/// is not IPv4 cannot be allowed, so that client stays locked out.
+fn allowed_addresses(
+    clients: &[(String, String, String)],
+    exported: impl Fn(&str, &str) -> bool,
+) -> BTreeSet<Ipv4Addr> {
+    clients
+        .iter()
+        .filter(|(id, name, _)| exported(id, name))
+        .filter_map(|(id, _, ip)| match ip.trim().parse() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                tracing::warn!(client_id = %id, "NVMe/TCP needs an IPv4 address; this client cannot connect");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Whether a report from `peer` comes from the system this client booted over
+/// NVMe/TCP, which has no iSCSI session.
+fn is_booted_peer(nvme_boot: bool, client_ip: &str, peer: IpAddr, connected: bool) -> bool {
+    nvme_boot && connected && client_ip.parse() == Ok(peer.to_canonical())
+}
+
 #[derive(Clone)]
 pub struct NvmeOfBootService {
     clients: ClientRepository,
     sessions: SuperSessionRepository,
+    /// Held while exports and the port's address list change together.
+    exports: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl NvmeOfBootService {
     pub fn new(clients: ClientRepository, sessions: SuperSessionRepository) -> Self {
-        Self { clients, sessions }
+        Self {
+            clients,
+            sessions,
+            exports: Arc::default(),
+        }
     }
 
     async fn client(
@@ -69,6 +106,124 @@ impl NvmeOfBootService {
             .find_nvmeof_client(id)
             .await?
             .ok_or_else(|| NvmeOfClientNotFound(id.to_string()).into())
+    }
+
+    /// Open the port for a client, then run `export`. Without the address
+    /// restriction nothing is exported.
+    async fn export_to<T: Send + 'static>(
+        &self,
+        id: &ClientId,
+        export: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T> {
+        let guard = self.exports.clone().lock_owned().await;
+        let clients = self.clients.nvme_addresses().await?;
+        let id = id.to_string();
+        configfs(move || {
+            let _guard = guard;
+            restrict_port(&allowed_addresses(&clients, |client, name| {
+                client == id || export_exists(&nqn_for_client(name))
+            }))?;
+            export()
+        })
+        .await
+    }
+
+    /// Remove an export, then close the port for its client.
+    async fn remove_client_export(&self, name: &str) -> Result<()> {
+        let nqn = nqn_for_client(name);
+        let guard = self.exports.clone().lock_owned().await;
+        let clients = self.clients.nvme_addresses().await?;
+        configfs(move || {
+            let _guard = guard;
+            if !export_exists(&nqn) {
+                return Ok(());
+            }
+            remove_export(&nqn)?;
+            // The export is gone, so an address left in the list opens nothing.
+            if let Err(error) = restrict_port(&allowed_addresses(&clients, |_, name| {
+                export_exists(&nqn_for_client(name))
+            })) {
+                tracing::warn!("{error}");
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Restrict the exports that outlived the previous service process, which
+    /// may have been an older version that accepted any host, and restore the
+    /// port's address list. Connected clients stay connected.
+    pub async fn restrict_existing_exports(&self) -> Result<()> {
+        let guard = self.exports.clone().lock_owned().await;
+        let clients = self.clients.nvme_addresses().await?;
+        let mut owners = std::collections::HashMap::new();
+        for (id, name, ip) in &clients {
+            let nqn = nqn_for_client(name);
+            if export_exists(&nqn) {
+                let client = ClientId::from_string(id.clone())?;
+                match self.clients.ensure_nvme_host_id(&client).await {
+                    Ok(host) => {
+                        owners.insert(nqn, (ip.clone(), host));
+                    }
+                    // Without an owner the export is closed below.
+                    Err(error) => tracing::error!(client_id = %id, "{error:#}"),
+                }
+            }
+        }
+        configfs(move || {
+            let _guard = guard;
+            let exports = managed_exports()?;
+            if exports.is_empty() {
+                return Ok(());
+            }
+            let mut failures = Vec::new();
+            let port = restrict_port(&allowed_addresses(&clients, |_, name| {
+                export_exists(&nqn_for_client(name))
+            }));
+            let peers = connected_peers().ok();
+            for nqn in exports {
+                let result = match owners.get(&nqn) {
+                    None => close_export(&nqn),
+                    Some((ip, host)) => {
+                        // Unknown counts as running, so nobody is locked out.
+                        let running = peers.as_ref().map_or(true, |peers| peers.contains(ip));
+                        if port.is_err() && !running {
+                            remove_export(&nqn)
+                        } else {
+                            restrict_host(&nqn, host, running)
+                        }
+                    }
+                };
+                failures.extend(result.err());
+            }
+            failures.extend(port.err());
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; "))
+            }
+        })
+        .await
+    }
+
+    /// Whether `peer` is the system this client booted over NVMe/TCP.
+    pub async fn is_booted_from(&self, id: &ClientId, peer: IpAddr) -> Result<bool> {
+        let client = self.client(id).await?;
+        if !is_booted_peer(client.nvme_boot, &client.ip, peer, true) {
+            return Ok(false);
+        }
+        let connected = Self::is_connected(&client.ip).await?;
+        Ok(is_booted_peer(
+            client.nvme_boot,
+            &client.ip,
+            peer,
+            connected,
+        ))
+    }
+
+    /// Whether this client's boot script carries its NVMe host ID.
+    pub async fn boots_over_nvme(&self, id: &ClientId) -> Result<bool> {
+        Ok(self.client(id).await?.nvme_boot)
     }
 
     /// Whether this machine has an open connection to the NVMe/TCP target.
@@ -102,8 +257,7 @@ impl NvmeOfBootService {
         if Self::is_connected(&client.ip).await? {
             return Ok(false);
         }
-        let nqn = nqn_for_client(&client.name);
-        configfs(move || remove_export(&nqn)).await?;
+        self.remove_client_export(&client.name).await?;
         Ok(true)
     }
 
@@ -124,16 +278,19 @@ impl NvmeOfBootService {
             tracing::warn!(client_id = %id, launcher = %launcher.display(), "NVMe boot launcher is missing; booting over iSCSI");
             return Ok(script);
         }
-        if with_native_nvme_boot(&script, "", "").is_none() {
+        if with_native_nvme_boot(&script, "", "", "").is_none() {
             tracing::warn!(client_id = %id, "NVMe boot needs an assigned Windows image and the standard boot script; using the client's own script");
             return Ok(script);
         }
-        let prepared = self.prepare(id, server_ip).await?;
+        // The machine is asking for its boot script, so its system is not
+        // running, even if an old connection has not timed out yet.
+        let (prepared, host) = self.export(id, server_ip, false).await?;
         let uuid = prepared
             .export
             .namespace_uuid
             .context("the NVMe export has no namespace UUID")?;
-        with_native_nvme_boot(&script, &prepared.nqn, &uuid).context("NVMe boot script changed")
+        with_native_nvme_boot(&script, &prepared.nqn, &uuid, host.expose())
+            .context("NVMe boot script changed")
     }
 
     /// Export an existing client's disk and make its Windows image boot over
@@ -144,6 +301,18 @@ impl NvmeOfBootService {
     /// NVMe/TCP and then returned to the existing iSCSI path without a database
     /// migration or destructive reprovisioning step.
     pub async fn prepare(&self, id: &ClientId, server_ip: &str) -> Result<NvmeOfBootPreparation> {
+        let client = self.client(id).await?;
+        let running = Self::is_connected(&client.ip).await?;
+        let (prepared, _) = self.export(id, server_ip, running).await?;
+        Ok(prepared)
+    }
+
+    async fn export(
+        &self,
+        id: &ClientId,
+        server_ip: &str,
+        running: bool,
+    ) -> Result<(NvmeOfBootPreparation, HostId)> {
         let client = self.client(id).await?;
 
         if client.enabled == 0 {
@@ -167,10 +336,21 @@ impl NvmeOfBootService {
                 anyhow::anyhow!("client '{}' has no provisioned block device", client.name)
             })?;
 
+        if client.ip.parse::<Ipv4Addr>().is_err() {
+            bail!(
+                "client '{}' needs an IPv4 address for NVMe/TCP",
+                client.name
+            );
+        }
+
         let nqn = nqn_for_client(&client.name);
         let device = PathBuf::from(block_device);
-        let export_nqn = nqn.clone();
-        let export = configfs(move || ensure_export(&export_nqn, &device))
+        let host = self.clients.ensure_nvme_host_id(id).await?;
+        let (export_nqn, export_host) = (nqn.clone(), host.clone());
+        let export = self
+            .export_to(id, move || {
+                ensure_export(&export_nqn, &device, &export_host, running)
+            })
             .await
             .with_context(|| {
                 format!("failed to export client '{}' through NVMe/TCP", client.name)
@@ -178,14 +358,15 @@ impl NvmeOfBootService {
 
         self.clients.set_nvme_boot(id, true).await?;
 
-        Ok(NvmeOfBootPreparation {
+        let prepared = NvmeOfBootPreparation {
             client_id: client.id.to_string(),
             client_name: client.name,
             boot_uri: nvme_tcp_uri(server_ip, &nqn),
             ipxe_script: render_windows_nvmeof_boot(&nqn),
             nqn,
             export,
-        })
+        };
+        Ok((prepared, host))
     }
 
     /// Inspect the experimental export for an existing client without changing
@@ -211,8 +392,95 @@ impl NvmeOfBootService {
                 client.name
             );
         }
-        let nqn = nqn_for_client(&client.name);
-        configfs(move || remove_export(&nqn)).await?;
+        self.remove_client_export(&client.name).await?;
         self.clients.set_nvme_boot(id, false).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn service() -> (NvmeOfBootService, sqlx::SqlitePool) {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO clients (id, name, mac, ip, master, snapshot, block_device, enabled, created_at, updated_at)
+             VALUES ('pc', 'PC001', '02:00:00:00:00:01', '192.0.2.10', 'tank/windows', 'tank/windows@v1', '/dev/zvol/tank/pc', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = NvmeOfBootService::new(
+            ClientRepository::new(pool.clone()),
+            SuperSessionRepository::new(pool.clone()),
+        );
+        (service, pool)
+    }
+
+    #[test]
+    fn only_clients_with_an_export_and_an_ipv4_address_reach_the_port() {
+        let client = |id: &str, ip: &str| (id.to_string(), id.to_uppercase(), ip.to_string());
+        let clients = [
+            client("a", "192.0.2.1"),
+            client("b", "192.0.2.2"),
+            client("c", "2001:db8::1"),
+            client("d", "192.0.2.4; flush ruleset"),
+        ];
+        let allowed = allowed_addresses(&clients, |id, _| id != "b");
+        assert_eq!(allowed, BTreeSet::from(["192.0.2.1".parse().unwrap()]));
+    }
+
+    #[test]
+    fn a_report_needs_the_clients_address_and_a_live_nvme_connection() {
+        let peer = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        assert!(is_booted_peer(true, "192.0.2.1", peer("192.0.2.1"), true));
+        assert!(is_booted_peer(
+            true,
+            "192.0.2.1",
+            peer("::ffff:192.0.2.1"),
+            true
+        ));
+        assert!(!is_booted_peer(true, "192.0.2.1", peer("192.0.2.2"), true));
+        assert!(!is_booted_peer(true, "192.0.2.1", peer("192.0.2.1"), false));
+        assert!(!is_booted_peer(false, "192.0.2.1", peer("192.0.2.1"), true));
+    }
+
+    #[tokio::test]
+    async fn the_host_id_is_absent_until_needed_and_then_stays_the_same() {
+        let (service, pool) = service().await;
+        let stored = || async {
+            sqlx::query_scalar::<_, Option<String>>("SELECT nvme_host_id FROM clients")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(stored().await, None);
+        let id = ClientId::from_string("pc").unwrap();
+        let first = service.clients.ensure_nvme_host_id(&id).await.unwrap();
+        assert_eq!(stored().await.as_deref(), Some(first.expose()));
+        assert_eq!(
+            service.clients.ensure_nvme_host_id(&id).await.unwrap(),
+            first
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_exported_when_the_port_cannot_be_restricted() {
+        let (service, _pool) = service().await;
+        let id = ClientId::from_string("pc").unwrap();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let export_ran = ran.clone();
+        let result = service
+            .export_to(&id, move || {
+                export_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(result.unwrap_err().to_string().contains("firewall"));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        let error = service.export(&id, "192.0.2.1", false).await.unwrap_err();
+        assert!(format!("{error:#}").contains("firewall"), "{error:#}");
+        assert!(!service.boots_over_nvme(&id).await.unwrap());
     }
 }

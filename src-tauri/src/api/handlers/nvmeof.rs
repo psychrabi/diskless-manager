@@ -68,10 +68,42 @@ async fn require_nvme_enabled(state: &AppState) -> Result<(), NvmeOfApiError> {
     }
 }
 
+/// Drop an offline client's export before its name or address changes: the
+/// export is named after the client and open to its address. The next boot
+/// exports the disk again. A connected client would lose its disk, so the
+/// change is refused. The caller holds the client's mutation lock.
+pub(crate) async fn release_for_identity_change(
+    state: &AppState,
+    id: &str,
+    current: (&str, &str),
+    name: Option<&str>,
+    ip: Option<&str>,
+) -> ApiResult<()> {
+    if name.map_or(true, |name| name == current.0) && ip.map_or(true, |ip| ip == current.1) {
+        return Ok(());
+    }
+    let id = client_id(id.to_owned())?;
+    if state
+        .application
+        .nvmeof_boot
+        .release_offline(&id)
+        .await
+        .map_err(service_error)?
+    {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::CONFLICT,
+            "The client is connected to its NVMe disk; shut it down and retry in two minutes",
+            Value::Null,
+        ))
+    }
+}
+
 /// POST /api/clients/{id}/nvmeof/prepare
 ///
-/// Creates an unauthenticated experimental NVMe/TCP export for the client's
-/// existing ZVOL and returns the NQN, boot URI and iPXE boot fragment.
+/// Creates an experimental NVMe/TCP export of the client's existing ZVOL that
+/// accepts only this client's host ID and address, and returns the NQN, boot URI and iPXE boot fragment.
 pub async fn prepare_nvmeof_boot(
     State(state): State<AppState>,
     Path(id): Path<String>,

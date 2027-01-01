@@ -75,7 +75,7 @@ pub async fn update_client(
         }
     }
 
-    state
+    let current = state
         .application
         .clients
         .get_by_string(&id)
@@ -95,6 +95,15 @@ pub async fn update_client(
             Value::Null,
         ));
     }
+
+    super::nvmeof::release_for_identity_change(
+        &state,
+        &id,
+        (&current.name, &current.ip.to_string()),
+        None,
+        request.ip.as_deref(),
+    )
+    .await?;
 
     let settings = state.settings.read().await.clone();
 

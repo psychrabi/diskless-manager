@@ -335,11 +335,11 @@ pub async fn submit_report(
     } else {
         None
     };
-    if !verify_report_session(&target_iqn, &client.name, peer.ip()).await {
+    if !verify_report_session(&state, &client, &target_iqn, peer.ip()).await {
         return Err((
             StatusCode::FORBIDDEN,
             Json(NetworkDriverError {
-                error: "no active iSCSI session for this client from the reporting address"
+                error: "no active iSCSI session or NVMe connection for this client from the reporting address"
                     .to_string(),
             }),
         ));
@@ -454,13 +454,16 @@ fn peer_authorized(peers: &[IpAddr], peer: IpAddr) -> bool {
     peers.iter().map(|p| normalize(*p)).any(|p| p == peer)
 }
 
+/// Whether a report comes from the system this client booted: its address holds
+/// the client's iSCSI session, or its NVMe/TCP connection.
 pub(crate) async fn verify_report_session(
+    state: &AppState,
+    client: &Client,
     target_iqn: &str,
-    client_name: &str,
     peer: IpAddr,
 ) -> bool {
     let target = target_iqn.to_string();
-    let name = client_name.to_string();
+    let name = client.name.clone();
     let peers = tokio::task::spawn_blocking(move || {
         crate::infrastructure::iscsi::active_session_peer_ips(&target, &name)
     })
@@ -468,7 +471,18 @@ pub(crate) async fn verify_report_session(
     .ok()
     .and_then(|result| result.ok())
     .unwrap_or_default();
-    peer_authorized(&peers, peer)
+    if peer_authorized(&peers, peer) {
+        return true;
+    }
+    state
+        .application
+        .nvmeof_boot
+        .is_booted_from(&client.id, peer)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(client_id = %client.id, "could not read the NVMe connection state: {error:#}");
+            false
+        })
 }
 
 pub(crate) async fn resolve_report_client(

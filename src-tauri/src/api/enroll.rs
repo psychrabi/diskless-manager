@@ -615,10 +615,9 @@ async fn enroll_client(
                 let provisioning = (!client.master.trim().is_empty() && client.master != "pending")
                     || has_installation_session(&state, client.id.as_str()).await;
                 let script = if provisioning
-                    && client.chap_enabled
-                    && !peer_is_client(&client, remote.ip()).await
+                    && !may_receive_credentials(&state, &client, remote.ip()).await
                 {
-                    // The boot script carries the CHAP secret. A MAC in the
+                    // The boot script carries the CHAP secret or NVMe host ID. A MAC in the
                     // URL is not proof of identity: any machine can send one.
                     warn!(
                         client = %client.name,
@@ -928,6 +927,37 @@ async fn peer_is_client(client: &crate::domain::Client, peer: std::net::IpAddr) 
         Some(mac) => mac == client.mac,
         None => peer_matches_client_ip(&client.ip.to_string(), peer),
     }
+}
+
+/// Whether this peer may have the client's boot script, which carries the CHAP
+/// secret or the NVMe host ID when the client uses them.
+async fn may_receive_credentials(
+    state: &AppState,
+    client: &crate::domain::Client,
+    peer: std::net::IpAddr,
+) -> bool {
+    let nvme_enabled = state
+        .settings
+        .read()
+        .await
+        .client_features
+        .enable_experimental_nvme_target;
+    let nvme = nvme_enabled
+        && state
+            .application
+            .nvmeof_boot
+            .boots_over_nvme(&client.id)
+            .await
+            .unwrap_or_else(|error| {
+                warn!(client = %client.name, "could not read the NVMe boot choice: {error:#}");
+                true
+            });
+    // The NVMe port is open to the reserved address only, so a client that got
+    // another one could not reach its disk.
+    if nvme && !peer_matches_client_ip(&client.ip.to_string(), peer) {
+        return false;
+    }
+    !(nvme || client.chap_enabled) || peer_is_client(client, peer).await
 }
 
 fn neighbour_mac(table: &str, peer: std::net::IpAddr) -> Option<MacAddress> {
@@ -1527,6 +1557,36 @@ mod tests {
         let (_, script) = get_enroll(&state, "02:00:00:00:00:cc").await;
         assert!(script.contains("does not match"), "{script}");
         assert!(!script.contains("synthetic-password"));
+    }
+
+    #[tokio::test]
+    async fn the_nvme_host_id_is_refused_to_another_machine() {
+        let state = test_state().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, target_iqn, nvme_boot, created_at, updated_at) VALUES ('nvme', 'nvme', '02:00:00:00:00:cd', '192.0.2.77', 'pool/master', 1, 'iqn.test:nvme', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&state.db_pool).await.unwrap();
+        let client = ClientRepository::new(state.db_pool.clone())
+            .find_by_mac(&MacAddress::parse("02:00:00:00:00:cd").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let may = |peer: &str| {
+            let (state, client) = (state.clone(), client.clone());
+            let peer = peer.parse().unwrap();
+            async move { may_receive_credentials(&state, &client, peer).await }
+        };
+        // Without the feature the script boots over iSCSI and has no secret.
+        assert!(may("192.0.2.50").await);
+
+        state
+            .settings
+            .write()
+            .await
+            .client_features
+            .enable_experimental_nvme_target = true;
+        assert!(may("192.0.2.77").await);
+        assert!(!may("192.0.2.50").await);
+        let (_, script) = get_enroll(&state, "02:00:00:00:00:cd").await;
+        assert!(script.contains("does not match"), "{script}");
     }
 
     #[tokio::test]

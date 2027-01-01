@@ -26,8 +26,13 @@ built frontend; `src-tauri/` retains its historical directory name.
   Preparing the target on the client's Advanced tab selects it; removing the
   target returns the client to iSCSI, the default. It needs x86-64 UEFI without
   Secure Boot, the `nvtcpboot` driver in the image, and the launcher from the
-  `nvme-tcp-netboot` project as `nvme-tcp-boot.efi` in the HTTP boot root. The
-  export has no authentication: use it only on a trusted network.
+  `nvme-tcp-netboot` project as `nvme-tcp-boot.efi` in the HTTP boot root. It
+  also needs `nft`, and the client must use its reserved IPv4 address. Each
+  export accepts only its client's random host ID, and port 4420 only the
+  addresses of clients with an export. This is an allow-list, not real
+  authentication: the ID and all disk data cross the network unencrypted, and
+  addresses can be forged. Use it only on a trusted network. The boot menu's
+  older iPXE NVMe entry does not send the ID, so it cannot connect.
 
 ## Requirements
 

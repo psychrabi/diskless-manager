@@ -138,6 +138,15 @@ pub(super) async fn update_client_assignment(
     existing_client: Client,
     mut request: UpdateClientRequest,
 ) -> ApiResult<Json<Client>> {
+    crate::api::handlers::nvmeof::release_for_identity_change(
+        &state,
+        &id,
+        (&existing_client.name, &existing_client.ip),
+        request.name.as_deref(),
+        request.ip.as_deref(),
+    )
+    .await?;
+
     let settings = state.settings.read().await;
 
     // A persistence-only PATCH must retain the selected snapshot. A full form
