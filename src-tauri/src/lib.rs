@@ -92,6 +92,11 @@ pub async fn run() -> anyhow::Result<()> {
         state.clone(),
         background_shutdown_rx.clone(),
     ));
+    let iscsi_port = state.settings.read().await.iscsi.portal_port;
+    let latency_task = tokio::spawn(crate::application::disk_latency::run(
+        iscsi_port,
+        background_shutdown_rx.clone(),
+    ));
 
     // Fetch the pinned UltraVNC release once so WinPE and client consoles can
     // use it. Failure leaves the consoles unavailable; boots are unaffected.
@@ -132,6 +137,7 @@ pub async fn run() -> anyhow::Result<()> {
         let _ = spare_task.await;
         let _ = maintenance_task.await;
         let _ = enroll_task.await;
+        let _ = latency_task.await;
     };
     if tokio::time::timeout(Duration::from_secs(30), background_tasks)
         .await

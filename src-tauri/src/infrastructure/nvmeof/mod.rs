@@ -19,6 +19,8 @@ pub const NVMET_ROOT: &str = "/sys/kernel/config/nvmet";
 pub const NVMET_ROOT: &str = "/nonexistent/nvmet";
 pub const NVMET_PORT_ID: &str = "1";
 pub const NVMET_TCP_PORT: u16 = 4420;
+const NVMET_IDLE_POLL: &str = "/sys/module/nvmet_tcp/parameters/idle_poll_period_usecs";
+const IDLE_POLL_MICROSECONDS: &str = "500";
 pub const NQN_PREFIX: &str = "nqn.2026-09.local.diskless:client.";
 
 #[derive(Debug, Clone, Serialize)]
@@ -367,6 +369,14 @@ fn ensure_tcp_port() -> Result<(), String> {
             return Err(format!(
                 "nvmet port {NVMET_PORT_ID} is already configured as {current_type}/{service}; expected tcp/{NVMET_TCP_PORT}"
             ));
+        }
+    }
+
+    // Checking for the next request a little longer before going idle answers
+    // small requests sooner. It is an optimization, so a failure is not fatal.
+    if read_attr(Path::new(NVMET_IDLE_POLL)).as_deref() != Some(IDLE_POLL_MICROSECONDS) {
+        if let Err(error) = write_attr(Path::new(NVMET_IDLE_POLL), IDLE_POLL_MICROSECONDS) {
+            tracing::warn!("{error}");
         }
     }
 
