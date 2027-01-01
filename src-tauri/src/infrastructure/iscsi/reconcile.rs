@@ -4,6 +4,8 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::path::PathBuf;
 
+const ISCSI_PORT: u16 = 3260;
+
 /// Return the configfs file that tracks dynamic iSCSI sessions for a target.
 fn dynamic_sessions_path(target_iqn: &str) -> PathBuf {
     PathBuf::from(format!(
@@ -11,8 +13,18 @@ fn dynamic_sessions_path(target_iqn: &str) -> PathBuf {
     ))
 }
 
-/// `ss` arguments that discard one peer's iSCSI connections in `state`.
-fn discard_connections_args(peer: IpAddr, state: &str) -> Vec<String> {
+/// `ss` arguments that discard one peer's connections to local `ports` in `state`.
+fn discard_connections_args(peer: IpAddr, ports: &[u16], state: &str) -> Vec<String> {
+    let ports = ports
+        .iter()
+        .map(|port| format!("sport = :{port}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let peer = match peer {
+        // A dual-stack listener reports IPv4 peers as mapped IPv6 addresses.
+        IpAddr::V4(ip) => format!("dst = {ip} or dst = [::ffff:{ip}]"),
+        IpAddr::V6(ip) => format!("dst = [{ip}]"),
+    };
     vec![
         "--no-header".into(),
         "--kill".into(),
@@ -20,14 +32,28 @@ fn discard_connections_args(peer: IpAddr, state: &str) -> Vec<String> {
         "--numeric".into(),
         "state".into(),
         state.into(),
-        match peer {
-            // A dual-stack portal reports IPv4 peers as mapped IPv6 addresses.
-            IpAddr::V4(ip) => {
-                format!("sport = :3260 and ( dst = {ip} or dst = [::ffff:{ip}] )")
-            }
-            IpAddr::V6(ip) => format!("sport = :3260 and dst = [{ip}]"),
-        },
+        format!("( {ports} ) and ( {peer} )"),
     ]
+}
+
+/// Discard one peer's connections and return the `ss` listing of them.
+async fn discard_connections(peer: IpAddr, ports: &[u16], state: &str) -> Result<String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::process::Command::new("ss")
+            .args(discard_connections_args(peer, ports, state))
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("ss timed out")?
+    .context("failed to run ss")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "ss failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Forget iSCSI connections of a restarting client that LIO has already closed.
@@ -41,26 +67,50 @@ fn discard_connections_args(peer: IpAddr, state: &str) -> Vec<String> {
 /// matches and the client only starts slower.
 pub async fn discard_closed_connections(peer: IpAddr) -> Result<()> {
     for state in ["fin-wait-1", "last-ack"] {
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            tokio::process::Command::new("ss")
-                .args(discard_connections_args(peer, state))
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .context("ss timed out")?
-        .context("failed to run ss")?;
-        anyhow::ensure!(
-            output.status.success(),
-            "ss failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        if !output.stdout.is_empty() {
+        if !discard_connections(peer, &[ISCSI_PORT], state)
+            .await?
+            .is_empty()
+        {
             tracing::info!(%peer, state, "discarded a closed iSCSI connection of a restarting client");
         }
     }
     Ok(())
+}
+
+/// Forget the boot loader's connections once it has closed them.
+///
+/// The loader hands over to the OS without waiting for the server's side of the
+/// close, so the kernel keeps repeating it. When a repeat reaches Windows while
+/// it resolves the server's address, Windows' reset takes the place of its
+/// queued iSCSI connection request, which it repeats only after 3 seconds.
+///
+/// Runs until the loader's iSCSI connection is gone, for a minute at most. It
+/// matches only `last-ack`: there the client has closed its side first, whereas
+/// a connection the server closes may still be delivering a download.
+pub async fn discard_boot_loader_connections(peer: IpAddr, http_port: u16) -> Result<()> {
+    // The network card needs several seconds to come up again in the OS.
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let discarded = discard_connections(peer, &[ISCSI_PORT, http_port], "last-ack").await?;
+        if !discarded.is_empty() {
+            tracing::info!(%peer, "discarded closed boot loader connections");
+        }
+        // LIO closes its side last, up to two seconds after the HTTP server.
+        if lists_local_port(&discarded, ISCSI_PORT) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Whether an `ss` listing of one state has a connection to local `port`.
+fn lists_local_port(listing: &str, port: u16) -> bool {
+    listing.lines().any(|line| {
+        line.split_whitespace()
+            .nth(2)
+            .and_then(|local| local.rsplit_once(':'))
+            .is_some_and(|(_, found)| found == port.to_string())
+    })
 }
 
 /// Active TCP peers for the client's named initiator ACL. Missing or unreadable state
@@ -251,21 +301,49 @@ mod tests {
     #[tokio::test]
     async fn discarding_closed_connections_keeps_live_ones() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let args = super::discard_connections_args("127.0.0.1".parse().unwrap(), "fin-wait-1");
-        assert!(args.last().unwrap().starts_with("sport = :3260 and ("));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         for peer in ["127.0.0.1", "::1"] {
-            super::discard_closed_connections(peer.parse().unwrap())
+            let peer = peer.parse().unwrap();
+            super::discard_closed_connections(peer).await.unwrap();
+            let discarded = super::discard_connections(peer, &[3260, port], "last-ack")
                 .await
                 .unwrap();
+            assert!(!super::lists_local_port(&discarded, port));
         }
         client.write_all(b"x").await.unwrap();
         assert_eq!(server.read_u8().await.unwrap(), b'x');
+    }
+
+    #[test]
+    fn closed_connection_filter_covers_only_the_given_ports_and_peer() {
+        let filter = |peer: &str| {
+            super::discard_connections_args(peer.parse().unwrap(), &[3260, 4237], "last-ack")
+                .pop()
+                .unwrap()
+        };
+        assert_eq!(
+            filter("192.0.2.5"),
+            "( sport = :3260 or sport = :4237 ) and ( dst = 192.0.2.5 or dst = [::ffff:192.0.2.5] )"
+        );
+        assert_eq!(
+            filter("2001:db8::5"),
+            "( sport = :3260 or sport = :4237 ) and ( dst = [2001:db8::5] )"
+        );
+    }
+
+    #[test]
+    fn local_port_is_read_from_the_connection_list() {
+        let http = "0 1 192.0.2.1:4237 192.0.2.5:3260\n";
+        assert!(!super::lists_local_port(http, 3260));
+        assert!(!super::lists_local_port("", 3260));
+        let both = format!("{http}0 49 [::ffff:192.0.2.1]:3260 [::ffff:192.0.2.5]:49664\n");
+        assert!(super::lists_local_port(&both, 3260));
     }
 
     #[test]

@@ -14,8 +14,8 @@ pub use model::{
 
 pub use provisioner::IscsiProvisioner;
 pub use reconcile::{
-    active_session_peer_ips, connected_targets, discard_closed_connections,
-    target_has_active_sessions,
+    active_session_peer_ips, connected_targets, discard_boot_loader_connections,
+    discard_closed_connections, target_has_active_sessions,
 };
 pub use safe::SafeIscsiProvisioner;
 pub use targetcli::TargetCliProvisioner;

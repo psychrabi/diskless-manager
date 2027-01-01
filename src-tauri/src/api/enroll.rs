@@ -268,6 +268,24 @@ fn ipxe_response(script: String) -> Response {
         .into_response()
 }
 
+/// Clear the boot loader's closed connections in the background, so they do not
+/// slow down the OS that starts next. A failure only costs boot time.
+fn forget_boot_loader_connections(peer: std::net::IpAddr) {
+    let configured = std::env::var("DISKLESS_ENROLL_ADDR").ok();
+    tokio::spawn(async move {
+        let result = match enroll_address(configured.as_deref()) {
+            Ok(addr) => {
+                crate::infrastructure::iscsi::discard_boot_loader_connections(peer, addr.port())
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            warn!(%peer, "could not discard closed boot loader connections: {error:#}");
+        }
+    });
+}
+
 /// Whether unknown MACs may currently self-register.
 ///
 /// The window is lazy-expiring: no background job closes it, the check
@@ -642,7 +660,10 @@ async fn enroll_client(
                         },
                     );
                     match receive.await {
-                        Ok(Ok(Ok(script))) => script,
+                        Ok(Ok(Ok(script))) => {
+                            forget_boot_loader_connections(remote.ip());
+                            script
+                        }
                         Ok(Ok(Err(error))) => {
                             warn!(client = %client.name, "PXE storage readiness deferred: {error}");
                             crate::infrastructure::pxe::render_enrollment_retry()
