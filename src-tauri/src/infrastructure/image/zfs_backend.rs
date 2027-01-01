@@ -16,6 +16,11 @@ use crate::{
     },
 };
 
+/// Block size of new image volumes, inherited by every client clone. It matches
+/// the OpenZFS default: a 4 KiB client write rewrites one whole block, so the
+/// earlier 128K multiplied small random writes by 32. Existing volumes keep theirs.
+const IMAGE_BLOCK_SIZE: &str = "16K";
+
 #[derive(Clone)]
 pub struct ZfsImageBackend {
     config: crate::config::RuntimeConfig,
@@ -167,7 +172,7 @@ impl ZfsImageBackend {
                 "-V",
                 &format!("{size_gb}G"),
                 "-o",
-                "volblocksize=128K",
+                &format!("volblocksize={IMAGE_BLOCK_SIZE}"),
                 "-o",
                 &format!("org.diskless:import-id={image_id}"),
                 destination,
@@ -297,7 +302,7 @@ impl ImageBackend for ZfsImageBackend {
 
     fn create_volume(&self, name: &str, size_gb: u64) -> Result<()> {
         self.volumes
-            .create(name, &format!("{}G", size_gb), "128K")
+            .create(name, &format!("{}G", size_gb), IMAGE_BLOCK_SIZE)
             .context("failed to create image ZVOL")
     }
 
