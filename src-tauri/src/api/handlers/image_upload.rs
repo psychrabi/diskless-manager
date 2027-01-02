@@ -3,6 +3,7 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
+use std::path::Path;
 use tokio::io::AsyncWriteExt;
 
 use crate::api::error::api_error;
@@ -76,6 +77,74 @@ pub(super) fn import_error(error: anyhow::Error) -> ApiError {
     )
 }
 
+/// Write the upload's last field, its one disk image, to `source` in `stage`.
+async fn receive_image(
+    multipart: &mut Multipart,
+    limit: u64,
+    stage: &Path,
+    source: &Path,
+) -> Result<(), ApiError> {
+    let mut field = multipart
+        .next_field()
+        .await
+        .map_err(multipart_error)?
+        .filter(|field| field.name() == Some("file") && field.file_name().is_some())
+        .ok_or_else(|| reply(StatusCode::BAD_REQUEST, "Disk image file is required"))?;
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(source)
+        .await
+        .map_err(staging_error)?;
+    const SPACE_CHECK_INTERVAL: u64 = 64 * 1024 * 1024;
+    let mut size = 0u64;
+    let mut check_at = 0;
+    let mut available_until = 0;
+    while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+        let next_size = size.saturating_add(chunk.len() as u64);
+        if next_size > limit {
+            return Err(reply(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Disk image exceeds the configured upload limit",
+            ));
+        }
+        if next_size > check_at || next_size > available_until {
+            let folder = stage.to_owned();
+            let free = tokio::task::spawn_blocking(move || ImageService::staging_capacity(&folder))
+                .await
+                .map_err(staging_error)?
+                .map_err(staging_error)?;
+            available_until = size.saturating_add(free);
+            check_at = size.saturating_add(SPACE_CHECK_INTERVAL);
+        }
+        if next_size > available_until {
+            return Err(reply(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "Insufficient free space to stage the disk image",
+            ));
+        }
+        output.write_all(&chunk).await.map_err(staging_error)?;
+        size = next_size;
+    }
+    // The next field cannot be read while this one is held.
+    drop(field);
+    if size == 0
+        || multipart
+            .next_field()
+            .await
+            .map_err(multipart_error)?
+            .is_some()
+    {
+        return Err(reply(
+            StatusCode::BAD_REQUEST,
+            "Upload must contain exactly one non-empty disk image",
+        ));
+    }
+    output.flush().await.map_err(staging_error)?;
+    Ok(())
+}
+
 pub async fn upload(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
@@ -98,70 +167,13 @@ pub async fn upload(
         .preflight_import(name.clone())
         .await
         .map_err(import_error)?;
-    let mut field = multipart
-        .next_field()
-        .await
-        .map_err(multipart_error)?
-        .filter(|field| field.name() == Some("file") && field.file_name().is_some())
-        .ok_or_else(|| reply(StatusCode::BAD_REQUEST, "Disk image file is required"))?;
-
     let limit = state.settings.read().await.installer_media.max_upload_bytes as u64;
     let root = state.data_dir.clone();
     let (stage, source) = tokio::task::spawn_blocking(move || ImageService::import_stage(&root))
         .await
         .map_err(staging_error)?
         .map_err(staging_error)?;
-    let mut output = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&source)
-        .await
-        .map_err(staging_error)?;
-    const SPACE_CHECK_INTERVAL: u64 = 64 * 1024 * 1024;
-    let mut size = 0u64;
-    let mut check_at = 0;
-    let mut available_until = 0;
-    while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
-        let next_size = size.saturating_add(chunk.len() as u64);
-        if next_size > limit {
-            return Err(reply(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Disk image exceeds the configured upload limit",
-            ));
-        }
-        if next_size > check_at || next_size > available_until {
-            let folder = stage.path().to_owned();
-            let free = tokio::task::spawn_blocking(move || ImageService::staging_capacity(&folder))
-                .await
-                .map_err(staging_error)?
-                .map_err(staging_error)?;
-            available_until = size.saturating_add(free);
-            check_at = size.saturating_add(SPACE_CHECK_INTERVAL);
-        }
-        if next_size > available_until {
-            return Err(reply(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "Insufficient free space to stage the disk image",
-            ));
-        }
-        output.write_all(&chunk).await.map_err(staging_error)?;
-        size = next_size;
-    }
-    if size == 0
-        || multipart
-            .next_field()
-            .await
-            .map_err(multipart_error)?
-            .is_some()
-    {
-        return Err(reply(
-            StatusCode::BAD_REQUEST,
-            "Upload must contain exactly one non-empty disk image",
-        ));
-    }
-    output.flush().await.map_err(staging_error)?;
-    drop(output);
+    receive_image(&mut multipart, limit, stage.path(), &source).await?;
     let request = ImportImageRequest {
         name,
         os_type,
@@ -180,7 +192,7 @@ pub async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::Body, http::Request};
+    use axum::{body::Body, extract::FromRequest, http::Request};
     use tower::ServiceExt;
 
     #[test]
@@ -196,6 +208,33 @@ mod tests {
 
         assert!(!stage.exists());
         assert!(other.is_dir());
+    }
+
+    #[tokio::test]
+    async fn one_image_is_received_and_anything_else_is_refused() {
+        let file = "--disk\r\nContent-Disposition: form-data; name=\"file\"; filename=\"disk.raw\"\r\n\r\ndata\r\n";
+        let empty = file.replace("data", "");
+        for (parts, limit, expected) in [
+            (file.to_owned(), 4, Ok(())),
+            (file.to_owned(), 3, Err(StatusCode::PAYLOAD_TOO_LARGE)),
+            (format!("{file}{file}"), 4, Err(StatusCode::BAD_REQUEST)),
+            (empty, 4, Err(StatusCode::BAD_REQUEST)),
+        ] {
+            let request = Request::post("/")
+                .header("content-type", "multipart/form-data; boundary=disk")
+                .body(Body::from(format!("{parts}--disk--\r\n")))
+                .unwrap();
+            let mut multipart = Multipart::from_request(request, &()).await.unwrap();
+            let stage = tempfile::tempdir().unwrap();
+            let source = stage.path().join("image");
+
+            let result = receive_image(&mut multipart, limit, stage.path(), &source).await;
+
+            assert_eq!(result.map_err(|(status, _)| status), expected);
+            if expected.is_ok() {
+                assert_eq!(std::fs::read(&source).unwrap(), b"data");
+            }
+        }
     }
 
     #[tokio::test]
