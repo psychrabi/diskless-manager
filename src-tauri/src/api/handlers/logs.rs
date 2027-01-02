@@ -22,14 +22,20 @@ where
     F: FnOnce() -> Result<T, AppError> + Send + 'static,
 {
     match tokio::task::spawn_blocking(operation).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(AppError::Validation(message))) => {
-            tracing::warn!(%message, "{context}");
-            Err(StatusCode::BAD_REQUEST)
-        }
-        Ok(Err(error)) => {
+        Ok(result) => log_result(context, result),
+        Err(error) => {
             tracing::error!(%error, "{context}");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+fn log_result<T>(context: &str, result: Result<T, AppError>) -> Result<T, StatusCode> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(AppError::Validation(message)) => {
+            tracing::warn!(%message, "{context}");
+            Err(StatusCode::BAD_REQUEST)
         }
         Err(error) => {
             tracing::error!(%error, "{context}");
@@ -38,22 +44,20 @@ where
     }
 }
 
-/// Return one managed service's journal (`unit`) or the application log for
-/// `date` (today when omitted).
+/// Return one managed service's journal or the application log, optionally
+/// restricted to a UTC calendar day. The application log defaults to today.
 pub async fn get_logs(
     Query(params): Query<LogsQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let lines = params.lines.unwrap_or(50);
+    let lines = params.lines.unwrap_or(50).clamp(1, 1000);
     let logs = match params.unit {
-        Some(unit) => {
-            blocking_log_operation("failed to read service logs", move || {
-                command::read_service_logs(&unit, lines)
-            })
-            .await?
-        }
+        Some(unit) => log_result(
+            "failed to read service logs",
+            command::read_service_logs(&unit, lines, params.date.as_deref()).await,
+        )?,
         None => {
             blocking_log_operation("failed to read application logs", move || {
-                command::read_logs_for_date(params.date.as_deref())
+                command::read_logs_for_date(params.date.as_deref(), lines as usize)
             })
             .await?
         }
@@ -63,7 +67,9 @@ pub async fn get_logs(
 
 pub async fn list_log_dates() -> Result<Json<serde_json::Value>, StatusCode> {
     let dates = blocking_log_operation("failed to list log dates", command::list_log_dates).await?;
-    Ok(Json(json!({ "dates": dates })))
+    Ok(Json(
+        json!({ "dates": dates, "today": chrono::Utc::now().format("%Y-%m-%d").to_string() }),
+    ))
 }
 
 pub async fn clear_logs() -> Result<Json<serde_json::Value>, StatusCode> {

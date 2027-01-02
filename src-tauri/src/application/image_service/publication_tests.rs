@@ -20,6 +20,14 @@ pub(crate) struct FakeZfs {
     identities: AtomicUsize,
     receives: AtomicUsize,
     fail_receive: AtomicBool,
+    /// Storage identity of each volume, kept when it is renamed.
+    guids: Mutex<HashMap<String, usize>>,
+    /// Leave replaced volumes behind, as a busy device does.
+    pub(crate) keep_retired: AtomicBool,
+    /// Another volume takes the retired name just before it is destroyed.
+    pub(crate) swap_retired: AtomicBool,
+    /// Why the disk of a first boot may not be published.
+    pub(crate) unclean_first_boot: AtomicBool,
 }
 
 impl FakeZfs {
@@ -27,6 +35,29 @@ impl FakeZfs {
         let snapshots = self.snapshots.lock().unwrap();
         let found = snapshots.iter().find(|(name, _)| name == snapshot);
         found.map(|(_, identity)| *identity)
+    }
+
+    fn guid(&self, volume: &str) -> usize {
+        let mut guids = self.guids.lock().unwrap();
+        *guids
+            .entry(volume.into())
+            .or_insert_with(|| self.identities.fetch_add(1, Ordering::SeqCst))
+    }
+
+    fn discard(&self, retired: &str, guid: Option<&str>) -> Result<()> {
+        anyhow::ensure!(!self.keep_retired.load(Ordering::SeqCst), "dataset is busy");
+        if self.swap_retired.swap(false, Ordering::SeqCst) {
+            self.guids.lock().unwrap().remove(retired);
+        }
+        anyhow::ensure!(
+            guid.map_or(true, |guid| guid == self.guid(retired).to_string()),
+            "not the replaced volume"
+        );
+        self.destroy(retired)
+    }
+
+    pub(crate) fn receives(&self) -> usize {
+        self.receives.load(Ordering::SeqCst)
     }
 }
 
@@ -55,7 +86,12 @@ impl ImageBackend for FakeZfs {
             "volume has snapshots"
         );
         self.datasets.lock().unwrap().remove(name);
+        self.guids.lock().unwrap().remove(name);
         Ok(())
+    }
+    fn volume_guid(&self, name: &str) -> Result<String> {
+        anyhow::ensure!(self.exists(name)?, "no such volume");
+        Ok(self.guid(name).to_string())
     }
     fn rename(&self, _: &str, _: &str) -> Result<()> {
         unimplemented!()
@@ -86,7 +122,13 @@ impl ImageBackend for FakeZfs {
         let identity = self.identity(first);
         Ok(identity.is_some() && identity == self.identity(second))
     }
-    fn adopt_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+    fn adopt_clone_release(
+        &self,
+        origin: &str,
+        source: &str,
+        destination: &str,
+        retired_guid: Option<&str>,
+    ) -> Result<()> {
         anyhow::ensure!(
             !self.fail_receive.load(Ordering::SeqCst),
             "destination has been modified"
@@ -102,10 +144,55 @@ impl ImageBackend for FakeZfs {
         self.datasets.lock().unwrap().remove(working);
         self.snapshots.lock().unwrap().retain(|(s, _)| s != source);
         self.receives.fetch_add(1, Ordering::SeqCst);
+        let (image, release) = destination.split_once('@').context("no dataset")?;
+        let retired = self.retired_volume(image, release)?;
+        let (old, new) = (self.guid(image), self.guid(working));
+        self.guids
+            .lock()
+            .unwrap()
+            .extend([(retired.clone(), old), (image.to_owned(), new)]);
+        self.clone_image(origin, &retired)?;
+        // Like the real adapter, a volume that stays behind is no error.
+        self.discard(&retired, retired_guid).ok();
+        Ok(())
+    }
+    fn finish_interrupted_release(
+        &self,
+        origin: &str,
+        source: &str,
+        _: &str,
+        retired_guid: Option<&str>,
+    ) -> Result<()> {
+        let image = origin.split_once('@').context("no dataset")?.0;
+        let (clone, release) = source.split_once('@').context("no dataset")?;
+        let retired = self.retired_volume(image, release)?;
+        if !self.exists(clone)? && self.exists(&retired)? {
+            self.discard(&retired, retired_guid).ok();
+        }
+        Ok(())
+    }
+    fn retired_volume(&self, image: &str, release: &str) -> Result<String> {
+        Ok(format!("{image}-retired-{release}"))
+    }
+    fn discard_retired_volume(&self, _: &str, retired: &str, guid: &str) -> Result<()> {
+        self.discard(retired, Some(guid))
+    }
+    fn verify_first_boot(&self, _: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.unclean_first_boot.load(Ordering::SeqCst),
+            "the answer file is still present"
+        );
         Ok(())
     }
     fn destroy_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
         let name = format!("{dataset}@{snapshot}");
+        let datasets = self.datasets.lock().unwrap();
+        anyhow::ensure!(
+            !datasets.iter().any(
+                |(clone, origin)| clone.contains("-retired-") && origin.as_ref() == Some(&name)
+            ),
+            "snapshot has dependent clones"
+        );
         self.snapshots.lock().unwrap().retain(|(s, _)| *s != name);
         Ok(())
     }

@@ -1784,6 +1784,7 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
     // driver binding in the resulting image.
     assert_eq!(manifest["boot_arm"]["require_boot_nic_identity"], false);
     assert_eq!(manifest["boot_arm"]["require_boot_nic_binding"], true);
+    assert_eq!(manifest["boot_arm"]["clear_paging_files"], true);
     assert_eq!(manifest["driver_packages"], json!([package_id]));
     assert_eq!(manifest["saved_cards"], json!([]));
     assert_eq!(manifest["reporter"]["installation_verification"], true);
@@ -1923,6 +1924,7 @@ async fn winpe_adaptation_lists_the_saved_cards_except_its_own() {
         cards[0]["boot_arm"]["expected_boot_nic_groups"],
         json!([[r"PCI\VEN_10EC&DEV_8125"]])
     );
+    assert_eq!(cards[0]["boot_arm"]["boot_driver_inf_sha256"], "ab");
     // Without a catalog driver, Windows' own driver is used.
     assert!(cards[0].get("driver_bundle_url").is_none());
     let (status, _) = fixture

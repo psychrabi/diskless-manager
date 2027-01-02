@@ -68,9 +68,11 @@ fn required_dependencies_ready(
         && dependencies
             .iter()
             .filter(|dependency| {
-                !matches!(dependency.name.as_str(), "wakeonlan" | "wol" | "iftop")
-                    && (nfs_enabled
-                        || !matches!(dependency.name.as_str(), "nfs-utils" | "nfs-kernel-server"))
+                !matches!(
+                    dependency.name.as_str(),
+                    "wakeonlan" | "wol" | "iftop" | "7zip"
+                ) && (nfs_enabled
+                    || !matches!(dependency.name.as_str(), "nfs-utils" | "nfs-kernel-server"))
             })
             .all(|dependency| dependency.installed)
 }
@@ -368,6 +370,11 @@ mod tests {
             },
             crate::commands::system::DependencyStatus {
                 name: "iftop".into(),
+                installed: false,
+                version: None,
+            },
+            crate::commands::system::DependencyStatus {
+                name: "7zip".into(),
                 installed: false,
                 version: None,
             },

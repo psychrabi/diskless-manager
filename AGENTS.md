@@ -29,6 +29,20 @@
   without a defined workload and measurements. Parallelization, SIMD, Rayon,
   and specialized dataframe libraries are choices, not universal requirements.
 
+## Swarms
+
+- When there is more than one thing to check or do, split the work across a swarm
+  of agents. A single small task needs none.
+- Only the lead agent starts a swarm. A delegated worker does its own task and
+  does not delegate further.
+- Allowed models: GPT Sol (low), Claude Opus 5.6 (low), Gemini Helium, Gemini
+  Hydrogen, SubQ Savant 1.5, and Hy4.1 Flash Free.
+- If a model fails, is unavailable, or has used up its tokens or quota, switch to
+  another model from this list straight away. Do not keep retrying the same one.
+  Say which model was replaced, and avoid it for the rest of the task.
+- Give each writing worker its own worktree and files, and have a different model
+  review its change. The lead integrates the changes and runs the full checks.
+
 ## Rust and asynchronous work
 
 - Use Rust naming conventions and rustfmt. Prefer borrowing where practical.

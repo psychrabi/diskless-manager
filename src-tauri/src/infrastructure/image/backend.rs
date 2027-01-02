@@ -65,6 +65,21 @@ pub trait ImageBackend: Send + Sync {
         anyhow::bail!("volume identity inspection is unavailable")
     }
 
+    /// Commit every write the volume has accepted to the pool.
+    fn flush(&self, _name: &str) -> Result<()> {
+        anyhow::bail!("volume flush is unavailable")
+    }
+
+    /// Committed bytes that `name` holds beyond its newest snapshot or origin.
+    fn written(&self, _name: &str) -> Result<u64> {
+        anyhow::bail!("written size inspection is unavailable")
+    }
+
+    /// Whether `name` has snapshots of its own, not counting its origin.
+    fn has_snapshots(&self, _name: &str) -> Result<bool> {
+        anyhow::bail!("snapshot inspection is unavailable")
+    }
+
     fn create_volume(&self, name: &str, size_gb: u64) -> Result<()>;
 
     fn destroy(&self, name: &str) -> Result<()>;
@@ -96,7 +111,16 @@ pub trait ImageBackend: Send + Sync {
 
     /// Add a clone's snapshot to its origin image as a release. The clone may
     /// no longer exist afterwards.
-    fn adopt_clone_release(&self, _origin: &str, _source: &str, _destination: &str) -> Result<()> {
+    ///
+    /// With `retired_guid`, the replaced volume is destroyed only if it still has
+    /// this identity right before that.
+    fn adopt_clone_release(
+        &self,
+        _origin: &str,
+        _source: &str,
+        _destination: &str,
+        _retired_guid: Option<&str>,
+    ) -> Result<()> {
         anyhow::bail!("incremental clone publication is unavailable")
     }
 
@@ -106,8 +130,26 @@ pub trait ImageBackend: Send + Sync {
         _origin: &str,
         _source: &str,
         _destination: &str,
+        _retired_guid: Option<&str>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// The name [`Self::adopt_clone_release`] gives the volume it replaces. It
+    /// destroys that volume at the end, but only logs a failure to do so.
+    fn retired_volume(&self, _image: &str, _release: &str) -> Result<String> {
+        anyhow::bail!("incremental clone publication is unavailable")
+    }
+
+    /// Destroy a replaced volume that is still there, if its identity is `guid`.
+    fn discard_retired_volume(&self, _image: &str, _retired: &str, _guid: &str) -> Result<()> {
+        anyhow::bail!("incremental clone publication is unavailable")
+    }
+
+    /// Fail unless `volume` holds a fully shut down Windows without its answer
+    /// file in any known place.
+    fn verify_first_boot(&self, _volume: &str) -> Result<()> {
+        anyhow::bail!("first boot inspection is unavailable")
     }
 
     fn destroy_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()>;

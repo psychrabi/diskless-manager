@@ -32,6 +32,25 @@ pub fn enroll_address(configured: Option<&str>) -> anyhow::Result<SocketAddr> {
         .map_err(|error| anyhow::anyhow!("invalid enrollment bind address '{value}': {error}"))
 }
 
+/// Address at which clients reach the enrollment listener, which also takes
+/// their reports. Fails when the listener or `server_ip` is not reachable.
+pub(crate) fn client_url(configured: Option<&str>, server_ip: &str) -> anyhow::Result<String> {
+    let mut addr = enroll_address(configured)?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(
+            server_ip
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid HTTP server IP '{server_ip}'"))?,
+        );
+    }
+    anyhow::ensure!(
+        !addr.ip().is_loopback() && !addr.ip().is_unspecified() && addr.port() != 0,
+        "clients cannot reach the enrollment listener at {addr}"
+    );
+    Ok(format!("http://{addr}"))
+}
+
 /// Stable auto-generated client name for a newly enrolled MAC.
 fn client_name_from_mac(mac: &MacAddress) -> String {
     let slug: String = mac
@@ -2214,6 +2233,31 @@ mod tests {
     fn enroll_address_rejects_invalid_configuration() {
         let error = enroll_address(Some("not-an-address")).expect_err("invalid address must fail");
         assert!(error.to_string().contains("not-an-address"));
+    }
+
+    #[test]
+    fn client_url_follows_the_enrollment_listener() {
+        for (configured, server_ip, expected) in [
+            (None, "192.0.2.1", "http://192.0.2.1:4237"),
+            (Some("0.0.0.0:4321"), "192.0.2.1", "http://192.0.2.1:4321"),
+            (Some("192.0.2.7:4321"), "192.0.2.1", "http://192.0.2.7:4321"),
+            (
+                Some("[::]:4321"),
+                "2001:db8::1",
+                "http://[2001:db8::1]:4321",
+            ),
+        ] {
+            assert_eq!(client_url(configured, server_ip).unwrap(), expected);
+        }
+        for (configured, server_ip) in [
+            (None, ""),
+            (None, "127.0.0.1"),
+            (None, "0.0.0.0"),
+            (Some("127.0.0.1:4237"), "192.0.2.1"),
+            (Some("nonsense"), "192.0.2.1"),
+        ] {
+            assert!(client_url(configured, server_ip).is_err(), "{configured:?}");
+        }
     }
 
     #[test]

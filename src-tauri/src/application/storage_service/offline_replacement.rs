@@ -8,6 +8,9 @@ pub struct OfflineReplacement {
     pub staged: String,
     pub backup: String,
     pub committed: bool,
+    /// The staged clone as it was before any client could reach it.
+    #[serde(default)]
+    pub baseline: Option<CloneBaseline>,
 }
 
 impl OfflineReplacement {
@@ -18,6 +21,7 @@ impl OfflineReplacement {
             backup: format!("{}-previous-{token}", spec.dataset),
             spec,
             committed: false,
+            baseline: None,
         }
     }
 
@@ -33,6 +37,7 @@ impl OfflineReplacement {
             staged: spare,
             spec,
             committed: false,
+            baseline: None,
         }
     }
 }
@@ -61,7 +66,11 @@ impl StorageService {
         Ok(())
     }
 
-    pub fn replace_offline(&self, operation: &OfflineReplacement) -> Result<()> {
+    /// Put a fresh clone in place of the client's disk, keeping the old one.
+    ///
+    /// Returns the new clone's measurement, taken before its first export:
+    /// the client may reconnect and write as soon as that exists.
+    pub fn replace_offline(&self, operation: &OfflineReplacement) -> Result<Option<CloneBaseline>> {
         let spec = &operation.spec;
         self.validate_spec(spec)?;
         self.image_backend.settle_device_changes(&[&spec.dataset])?;
@@ -90,6 +99,7 @@ impl StorageService {
         if !self.image_backend.verify(&operation.staged)? {
             bail!("staged clone verification failed");
         }
+        let baseline = self.measure_fresh_clone(&operation.staged);
         if existing {
             self.image_backend.validate_unmounted(&spec.dataset)?;
         }
@@ -103,7 +113,8 @@ impl StorageService {
         }
         self.image_backend
             .rename(&operation.staged, &spec.dataset)?;
-        self.expose_existing(spec)
+        self.expose_existing(spec)?;
+        Ok(baseline)
     }
 
     /// Remove the retained volume after its verified replacement is committed.
@@ -641,7 +652,7 @@ mod tests {
         service
             .inspect_assignment_with_safety(&mut operation, &Offline)
             .unwrap();
-        service.prepare_assignment(&mut operation).unwrap();
+        service.prepare_assignment(&mut operation, false).unwrap();
         *target.fail_next.lock().unwrap() = true;
         assert!(service
             .switch_assignment_with_safety(&operation, &Offline)

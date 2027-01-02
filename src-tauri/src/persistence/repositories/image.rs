@@ -297,6 +297,39 @@ impl ImageRepository {
         Ok(())
     }
 
+    /// Publish a draft that has become the disk of its verified first boot, with
+    /// its snapshot. The caller has confirmed that the old draft is destroyed.
+    pub(crate) async fn publish_first_boot(
+        &self,
+        session_id: &str,
+        draft_id: &str,
+        snapshot: &str,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let now = Utc::now().to_rfc3339();
+        let image = sqlx::query("UPDATE images SET status='ready',description='Published after verified normal boot',updated_at=? WHERE id=? AND status='draft'")
+            .bind(&now).bind(draft_id).execute(&mut *tx).await?.rows_affected();
+        let release = sqlx::query("UPDATE images SET status='ready',updated_at=? WHERE parent_id=? AND kind='snapshot' AND name=?")
+            .bind(&now).bind(draft_id).bind(snapshot).execute(&mut *tx).await?.rows_affected();
+        let session = sqlx::query("UPDATE installation_sessions SET state='published',published_image_id=?1,progress=100,error=NULL,first_boot_state=NULL,retired_volume=NULL,retired_volume_guid=NULL,updated_at=?2 WHERE id=?3 AND draft_image_id=?1 AND state='saving' AND first_boot_state='discarding' AND verification_image_id IS NULL AND closed_at IS NULL")
+            .bind(draft_id).bind(&now).bind(session_id).execute(&mut *tx).await?.rows_affected();
+        anyhow::ensure!(
+            (image, release, session) == (1, 1, 1),
+            "verified draft is no longer publishable"
+        );
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'published',100,'The image is the disk that finished its first boot','server',?)")
+            .bind(session_id).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replaced draft volumes that open sessions still have to destroy.
+    pub(crate) async fn retired_volumes(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT retired_volume FROM installation_sessions WHERE closed_at IS NULL AND retired_volume IS NOT NULL")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     pub async fn delete(&self, id: &str) -> Result<bool> {
         let (transaction, deleted) = self.begin_delete(id, false, &[]).await?;
         transaction.commit().await?;
@@ -442,7 +475,9 @@ impl ImageRepository {
             "UPDATE installation_sessions
              SET verification_image_id = CASE WHEN verification_image_id = ?2 THEN NULL ELSE verification_image_id END,
                  draft_image_id = CASE WHEN draft_image_id = ?2 THEN NULL ELSE draft_image_id END
-             WHERE id = ?1 AND state = 'published' AND closed_at IS NULL
+             WHERE id = ?1 AND closed_at IS NULL
+               AND (state = 'published'
+                    OR (first_boot_state = 'adopting' AND draft_image_id IS NOT ?2))
                AND published_image_id IS NOT ?2
                AND (verification_image_id = ?2 OR draft_image_id = ?2)",
         )

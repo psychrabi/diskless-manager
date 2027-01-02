@@ -21,7 +21,10 @@ import { prepareWindowsAssignment } from "@/api/modules/windowsServicing";
 import { useAppStore } from "@/store/useAppStore";
 import { listGameDisks } from "@/api/modules/zfs";
 import ClientFormModal from "./ClientFormModal";
+import { listGroups, setClientGroup } from "@/api/modules/groups";
 import { readConfig } from "@/api/modules/config";
+
+vi.mock("@/api/modules/groups", () => ({ listGroups: vi.fn(async () => []), setClientGroup: vi.fn() }));
 
 vi.mock("@/api/modules/config", () => ({ readConfig: vi.fn() }));
 
@@ -109,6 +112,30 @@ it("saves an unchecked keep-writeback setting as false", async () => {
   await user.click(screen.getByRole("button", { name: "Save" }));
 
   expect(updateClient).toHaveBeenCalledWith("six", { keep_writeback: false });
+});
+
+it("shows the server refusal for a group-only move and keeps the form open", async () => {
+  const refusal = new Error("Saved changes for PC006. Reset the client writeback first.");
+  vi.mocked(listGroups).mockResolvedValueOnce([{ id: "lab", name: "Lab", client_ids: [], keep_writeback: false }]);
+  vi.mocked(setClientGroup).mockRejectedValueOnce(refusal);
+  const onClose = vi.fn();
+  const client = {
+    id: "six", name: "PC006", mac: "00:11:22:33:44:69", ip: "192.168.1.106",
+    master: "windows", snapshot: "windows@ready", keep_writeback: true, writeback: "pool/pc6",
+  };
+  render(
+    <MemoryRouter>
+      <ClientFormModal client={client} masters={[]} isOpen onClose={onClose} refresh={() => {}} />
+    </MemoryRouter>,
+  );
+
+  fireEvent.change(await screen.findByLabelText("Group"), { target: { value: "lab" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Client Management", refusal));
+  expect(setClientGroup).toHaveBeenCalledWith("six", "lab", true);
+  expect(updateClient).not.toHaveBeenCalled();
+  expect(toast.success).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
 });
 
 it("saves a per-client Windows identity plan only when it changed", async () => {

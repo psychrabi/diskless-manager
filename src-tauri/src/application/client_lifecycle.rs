@@ -1,6 +1,7 @@
 //! Durable offline deadlines; independent of UI connections and ping status.
 use super::storage_service::{
-    OfflineAssignment, OfflineDeletion, OfflineReplacement, OwnedGameClone, StorageService,
+    CloneBaseline, OfflineAssignment, OfflineDeletion, OfflineReplacement, OwnedGameClone,
+    StorageService,
 };
 use crate::{
     domain::{
@@ -223,8 +224,8 @@ async fn storage_spec(pool: &sqlx::SqlitePool, client: &Client) -> Result<Client
     })
 }
 
-/// Caller must hold `state.client_mutations`; pending operations are rejected here.
-pub async fn delete_writeback_locked(state: &AppState, client: &Client) -> Result<()> {
+/// Reject storage that a Super session, an installer or a pending recovery owns.
+pub(crate) async fn ensure_storage_idle(state: &AppState, client: &Client) -> Result<()> {
     if incomplete_super_session(state, client.id.as_str()).await? {
         return Err(PendingRecoverySafetyError::IncompleteSuperSession.into());
     }
@@ -245,6 +246,12 @@ pub async fn delete_writeback_locked(state: &AppState, client: &Client) -> Resul
     if pending != 0 {
         return Err(PendingRecoverySafetyError::PendingOperation.into());
     }
+    Ok(())
+}
+
+/// Caller must hold `state.client_mutations`; pending operations are rejected here.
+pub async fn delete_writeback_locked(state: &AppState, client: &Client) -> Result<()> {
+    ensure_storage_idle(state, client).await?;
     let mut spec = storage_spec(&state.db_pool, client).await?;
     let persisted_device = client
         .block_device
@@ -405,9 +412,14 @@ pub(crate) async fn stage_assignment(
         "client already has a pending storage operation"
     );
     let storage = state.application.storage.clone();
+    let persistent: bool =
+        sqlx::query_scalar("SELECT COALESCE(keep_writeback, 1) <> 0 FROM clients WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&state.db_pool)
+            .await?;
     let operation = tokio::task::spawn_blocking(move || {
         let mut operation = operation;
-        storage.prepare_assignment(&mut operation)?;
+        storage.prepare_assignment(&mut operation, persistent)?;
         Ok::<_, anyhow::Error>(operation)
     })
     .await??;
@@ -475,13 +487,41 @@ async fn recover_assignment(
         )
         .await?;
     }
+    let baseline = operation
+        .desired_guid
+        .clone()
+        .zip(operation.desired_written)
+        .map(|(guid, written)| CloneBaseline { guid, written });
     let storage = state.application.storage.clone();
     tokio::task::spawn_blocking(move || storage.recover_assignment(&operation, committed))
         .await??;
-    sqlx::query("UPDATE client_offline_resets SET operation = NULL WHERE client_id = ?")
-        .bind(id)
-        .execute(&state.db_pool)
+    clear_replacement_journal(&state.db_pool, id, committed, baseline.as_ref()).await
+}
+
+/// Clear the journal of a finished replacement. With `committed` the client has
+/// a new disk, whose baseline is stored in the same transaction; without one,
+/// the client counts as having saved changes. A rollback keeps the old disk
+/// and with it the old baseline.
+async fn clear_replacement_journal(
+    pool: &sqlx::SqlitePool,
+    client_id: &str,
+    committed: bool,
+    baseline: Option<&CloneBaseline>,
+) -> Result<()> {
+    let mut transaction = pool.begin().await?;
+    if committed {
+        crate::persistence::repositories::client::store_baseline(
+            &mut transaction,
+            client_id,
+            baseline,
+        )
         .await?;
+    }
+    sqlx::query("UPDATE client_offline_resets SET operation = NULL WHERE client_id = ?")
+        .bind(client_id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -498,16 +538,11 @@ fn assignment_committed(client: &Client, operation: &OfflineAssignment) -> bool 
     matches(&operation.desired) && !matches(&operation.prior)
 }
 
-/// Stage and verify a replacement while retaining the old clone under a recovery journal.
-/// The caller must hold the client mutation lock until this operation returns.
-pub(crate) async fn reset_storage(state: &AppState, client_id: &str) -> Result<()> {
-    let client = state
-        .application
-        .clients
-        .get_by_string(client_id)
-        .await?
-        .context("client no longer exists")?;
-    let mut spec = storage_spec(&state.db_pool, &client).await?;
+/// The storage of a snapshot-backed client as its record describes it, with
+/// its game disks and live CHAP credentials.
+async fn reset_spec(state: &AppState, client: &Client) -> Result<ClientStorageSpec> {
+    let client_id = client.id.as_str();
+    let mut spec = storage_spec(&state.db_pool, client).await?;
     anyhow::ensure!(
         client.block_device.as_deref() == Some(spec.block_device().to_string_lossy().as_ref()),
         "persisted block device does not match writeback dataset"
@@ -524,6 +559,28 @@ pub(crate) async fn reset_storage(state: &AppState, client_id: &str) -> Result<(
         client.chap_enabled,
     )
     .await?;
+    Ok(spec)
+}
+
+/// Stage and verify a replacement while retaining the old clone under a recovery journal.
+/// The caller must hold the client mutation lock until this operation returns.
+pub(crate) async fn reset_storage(state: &AppState, client_id: &str) -> Result<()> {
+    let client = state
+        .application
+        .clients
+        .get_by_string(client_id)
+        .await?
+        .context("client no longer exists")?;
+    let spec = reset_spec(state, &client).await?;
+    // The export of a switched-off client outlives its last run.
+    if !state
+        .application
+        .nvmeof_boot
+        .release_offline(&client.id)
+        .await?
+    {
+        return Err(PendingRecoverySafetyError::ClientConnected.into());
+    }
 
     let storage = state.application.storage.clone();
     let mut work = OfflineReplacement::new(spec);
@@ -548,9 +605,11 @@ pub(crate) async fn reset_storage(state: &AppState, client_id: &str) -> Result<(
     );
     let storage_for_replace = storage.clone();
     let replacement = work.clone();
-    tokio::task::spawn_blocking(move || storage_for_replace.replace_offline(&replacement))
-        .await??;
+    let baseline =
+        tokio::task::spawn_blocking(move || storage_for_replace.replace_offline(&replacement))
+            .await??;
 
+    journal.baseline.clone_from(&baseline);
     journal.committed = true;
     work.committed = true;
     sqlx::query("UPDATE client_offline_resets SET operation = ? WHERE client_id = ?")
@@ -559,11 +618,7 @@ pub(crate) async fn reset_storage(state: &AppState, client_id: &str) -> Result<(
         .execute(&state.db_pool)
         .await?;
     tokio::task::spawn_blocking(move || storage.finish_offline_replacement(&work)).await??;
-    sqlx::query("UPDATE client_offline_resets SET operation = NULL WHERE client_id = ?")
-        .bind(client_id)
-        .execute(&state.db_pool)
-        .await?;
-    Ok(())
+    clear_replacement_journal(&state.db_pool, client_id, true, baseline.as_ref()).await
 }
 
 async fn persist_deletion(
@@ -672,7 +727,7 @@ pub async fn run(state: AppState, mut shutdown: tokio::sync::watch::Receiver<boo
     }
 }
 
-async fn tick(state: &AppState) -> Result<()> {
+pub(super) async fn tick(state: &AppState) -> Result<()> {
     // Close expired boot handoffs first: an expired window is what allows the
     // offline timer to run again for the client in this same sweep.
     let probe: Arc<dyn super::boot_handoff_service::SessionProbe> = Arc::new(
@@ -709,6 +764,12 @@ async fn process_locked(state: AppState, client_id: String) -> Result<()> {
     let Some(_guard) = state.client_mutations.try_lock_client(&client_id).await else {
         return Ok(());
     };
+    // Whoever turned persistence off held this lock until it was confirmed.
+    crate::persistence::repositories::client::restore_unverified_policy(
+        &state.db_pool,
+        Some(&client_id),
+    )
+    .await?;
     let id = crate::domain::ClientId::from_string(client_id.clone())?;
     let repository = ClientRepository::new(state.db_pool.clone());
     let current = repository
@@ -1055,6 +1116,8 @@ async fn recover_pending_operation(
         .await
         .map_err(PendingRecoveryError::Other)?;
     }
+    // Measured before the replacement was first exported, so still valid here.
+    let (committed, baseline) = (operation.committed, operation.baseline.clone());
     let result = tokio::task::spawn_blocking(move || {
         if operations
             .target_connected(&operation.spec.target_iqn)
@@ -1075,14 +1138,9 @@ async fn recover_pending_operation(
     .await
     .map_err(|error| PendingRecoveryError::Other(error.into()))?;
     result?;
-    sqlx::query(
-        "UPDATE client_offline_resets SET operation = NULL WHERE client_id = ? AND operation IS NOT NULL",
-    )
-    .bind(client.id.as_str())
-    .execute(pool)
-    .await
-    .map_err(|error| PendingRecoveryError::Other(error.into()))?;
-    Ok(())
+    clear_replacement_journal(pool, client.id.as_str(), committed, baseline.as_ref())
+        .await
+        .map_err(PendingRecoveryError::Other)
 }
 
 async fn record_manual_recovery_failure(

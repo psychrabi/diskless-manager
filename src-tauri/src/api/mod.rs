@@ -4,6 +4,7 @@ pub mod handlers;
 pub mod middleware;
 pub mod routes;
 pub mod server;
+pub mod tls;
 pub mod util;
 pub mod vnc_relay;
 

@@ -39,6 +39,13 @@ impl StorageSource {
     }
 }
 
+/// Identity and size of a fresh clone, measured before a client could write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneBaseline {
+    pub guid: String,
+    pub written: u64,
+}
+
 /// Describes the Linux/ZFS block device that backs a diskless client.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StorageVolume {

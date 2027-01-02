@@ -25,6 +25,7 @@ use crate::{
     state::AppState,
     types::Claims,
 };
+use anyhow::Context;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -221,13 +222,32 @@ pub async fn prepare_image_remote_catalog(
         .map_err(operation_error)
 }
 
+/// The configured report server, or else the address clients enroll at.
+fn default_report_server_url(
+    settings: &crate::core::config::Settings,
+    enroll_addr: Option<&str>,
+) -> anyhow::Result<String> {
+    let configured = settings.windows_servicing.report_server_url.trim();
+    if !configured.is_empty() {
+        return Ok(configured.trim_end_matches('/').to_owned());
+    }
+    crate::api::enroll::client_url(enroll_addr, &settings.http.server_ip).context(
+        "the address for client reports cannot be determined; enter a Report server URL in System Settings",
+    )
+}
+
 /// The detached task finishes release even if the HTTP caller closes its connection.
 pub async fn prepare_image_managed(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
-    Json(request): Json<ManagedWindowsPreparationRequest>,
+    Json(mut request): Json<ManagedWindowsPreparationRequest>,
 ) -> Result<Json<ManagedWindowsPreparationResult>, (StatusCode, Json<WindowsServicingError>)> {
     require_admin(&claims)?;
+    if request.commit && request.report_server_url.is_none() {
+        let configured = std::env::var("DISKLESS_ENROLL_ADDR").ok();
+        let url = default_report_server_url(&*state.settings.read().await, configured.as_deref());
+        request.report_server_url = Some(url.map_err(operation_error)?);
+    }
     request.validate().map_err(operation_error)?;
     let result = tokio::spawn(managed_workflow(state, request))
         .await
@@ -542,6 +562,46 @@ pub async fn list_revisions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn report_server_defaults_to_the_enrollment_address() {
+        let mut settings = crate::core::config::Settings::default();
+        settings.http.server_ip = "192.0.2.1".into();
+        let url = |settings: &_| super::default_report_server_url(settings, Some("0.0.0.0:4321"));
+        assert_eq!(url(&settings).unwrap(), "http://192.0.2.1:4321");
+        settings.windows_servicing.report_server_url = "http://192.0.2.9:8080/".into();
+        assert_eq!(url(&settings).unwrap(), "http://192.0.2.9:8080");
+    }
+
+    #[tokio::test]
+    async fn commit_asks_for_a_report_server_when_none_can_be_determined() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let (state, app, admin, _) = crate::api::security_tests::setup().await;
+        state.settings.write().await.http.server_ip = String::new();
+        let request = serde_json::json!({
+            "host": "worker", "username": "admin", "image_id": "image",
+            "source_snapshot": "installed", "new_name": "prepared",
+            "portal": "192.0.2.1", "commit": true,
+        });
+        let response = app
+            .oneshot(
+                Request::post("/api/pxe/windows/prepare-image/managed")
+                    .header("authorization", format!("Bearer {admin}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("enter a Report server URL"), "{body}");
+    }
+
     #[tokio::test]
     async fn assignment_rejects_unpublished_sources_before_driver_inspection() {
         use axum::{body::Body, http::Request};

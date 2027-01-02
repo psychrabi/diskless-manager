@@ -51,7 +51,8 @@ once after rotating them. Failed storage cleanup retains the client record for r
 The setup wizard checks distribution-specific packages and can install them
 through the authorized backend account. Core tools include OpenZFS, `targetcli`,
 `qemu-img`, ISC DHCP, TFTP, Apache, and Samba. NFS tools are required when NFS is
-enabled. Wake-on-LAN and `iftop` are optional for setup readiness.
+enabled. Wake-on-LAN, `iftop`, and 7-Zip are optional for setup readiness, but
+building Windows images needs 7-Zip.
 
 | Service/tool | Debian/Ubuntu package | Fedora/RHEL package | Arch package |
 | --- | --- | --- | --- |
@@ -62,6 +63,7 @@ enabled. Wake-on-LAN and `iftop` are optional for setup readiness.
 | TFTP | `tftpd-hpa` | `tftp-server` | `tftp-hpa` |
 | HTTP boot files | `apache2` | `httpd` | `apache` |
 | Samba | `samba` | `samba` | `samba` |
+| Reading Windows ISOs | `7zip` | `7zip` | `7zip` |
 | NFS | `nfs-kernel-server` | `nfs-utils` | `nfs-utils` |
 | Building Windows images on the server (optional) | `qemu-system-x86 libvirt-daemon-system ovmf` | `qemu-kvm libvirt edk2-ovmf` | `qemu-base libvirt edk2-ovmf` |
 
@@ -313,6 +315,7 @@ and SQLite database automatically. Configure the server through the wizard and
 | --- | --- |
 | `diskless.db` | Users, clients, image metadata, settings, and other application records |
 | `jwt-secret` | Automatically generated signing secret when `JWT_SECRET` is unset |
+| `https-self-signed.pem` | Generated HTTPS key and certificate, if HTTPS is enabled without a certificate of your own |
 | `diskless-manager.log` | Backend log |
 | `backups/` | Safety backups created during restore |
 
@@ -352,6 +355,9 @@ DISKLESS_TEST_ZVOL=diskless/test/iscsi-smoke \
 | --- | --- | --- |
 | `FRONTEND_DIR` | `../dist` relative to the backend working directory | Built frontend directory; set an absolute path for deployment |
 | `DISKLESS_API_ADDR` | `127.0.0.1:8080` | Management API, WebSocket metrics, and browser UI listener |
+| `DISKLESS_HTTPS_ADDR` | Unset (HTTPS off) | Additional HTTPS listener for the management UI, such as `0.0.0.0:8443`; see [HTTPS](#https) |
+| `DISKLESS_HTTPS_CERT` | Self-signed certificate | PEM certificate for HTTPS, followed by any intermediate certificates |
+| `DISKLESS_HTTPS_KEY` | Self-signed key | Unencrypted PEM private key for `DISKLESS_HTTPS_CERT` |
 | `DISKLESS_ENROLL_ADDR` | `0.0.0.0:4237` | Dedicated PXE enrollment listener |
 | `JWT_SECRET` | Generated and persisted locally | Optional signing secret override, at least 32 bytes |
 
@@ -376,6 +382,69 @@ your server firewall. PXE clients use the separate enrollment listener on TCP
 4237 by default, alongside DHCP, TFTP, HTTP boot files, and iSCSI services.
 Enrollment of unknown clients is closed until an administrator opens its
 registration window.
+
+### HTTPS
+
+HTTPS is off by default. To add an HTTPS listener for the management UI, set its
+address with `sudo systemctl edit diskless-manager` and restart the service:
+
+```ini
+[Service]
+Environment=DISKLESS_HTTPS_ADDR=0.0.0.0:8443
+```
+
+Allow that TCP port through your server firewall, then open
+`https://<server-ip>:8443`. The server does not change the firewall.
+
+**Self-signed certificate.** Without a certificate of your own, the server
+creates one for its hostname, `localhost`, and the server IP from **System
+Settings**. Browsers warn that it is not trusted. Before accepting the warning,
+compare the certificate's SHA-256 fingerprint in the browser with the one in the
+backend log. The key and certificate are stored in `https-self-signed.pem` in the
+application data directory, readable only by the server account. The certificate
+is valid for 825 days. The server replaces it, without a restart, in the last 30
+days, and at startup if it does not cover the current server IP. Browsers then
+warn again. Application backups do not include it.
+
+**Your own certificate.** Set both paths and restart. Restart again after
+renewing the files:
+
+```ini
+Environment=DISKLESS_HTTPS_CERT=/etc/diskless-manager/https.crt
+Environment=DISKLESS_HTTPS_KEY=/etc/diskless-manager/https.key
+```
+
+The key must belong to the server account or root and have mode `0600`. The
+server refuses a key that other accounts own or can access. It does not check
+whether your certificate has expired or matches the server's name; browsers
+report that.
+
+**If HTTPS does not start.** An invalid certificate, key, or address never stops
+the server: HTTP and client boot keep working, and the HTTPS port refuses
+connections. The UI does not show the problem. Look for `HTTPS is unavailable` in
+the backend log, which gives the reason:
+
+```bash
+sudo sh -c 'grep HTTPS /root/.config/com.diskless.local/diskless-manager.log.*'
+```
+
+**HTTP stays reachable.** The HTTP listener keeps running and does not redirect to
+HTTPS. Signing in over HTTP still sends the password and session token
+unencrypted. To restrict it, allow the HTTP port in your firewall only
+from the networks that need it. These clients may use it, and blocking them also
+stops their reports and screen connections:
+
+- Windows images and clients whose reporter or screen service was set up with
+  `http://<server-ip>:8080`, including images prepared from a browser at that
+  address by earlier versions.
+- Windows images prepared with a **Report server URL** on that port in **System
+  Settings**.
+- Any other tool or script configured with the management address.
+
+Setting `DISKLESS_API_ADDR` to `127.0.0.1:8080` cuts all of them off. Do not block
+the enrollment port, 4237, or the HTTP boot file port: clients boot over them
+without HTTPS. Keep addresses given to clients on HTTP, because clients do not
+trust the self-signed certificate.
 
 ### Systemd
 

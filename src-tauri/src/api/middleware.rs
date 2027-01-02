@@ -91,6 +91,7 @@ fn audit_action(method: &Method, path: &str) -> String {
         "discard",
         "enter",
         "install",
+        "message",
         "password",
         "reboot",
         "restart",
@@ -519,6 +520,13 @@ mod tests {
             "delete"
         );
         assert_eq!(audit_action(&Method::POST, "/api/clients"), "create");
+        assert_eq!(
+            audit_action(
+                &Method::POST,
+                "/api/clients/client-1/diskless-client/message"
+            ),
+            "message"
+        );
     }
 
     #[test]

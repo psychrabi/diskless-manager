@@ -342,8 +342,14 @@ fn log_directory(current: &std::path::Path) -> &std::path::Path {
     current.parent().unwrap_or(std::path::Path::new("."))
 }
 
-/// Resolve the rotated log file for `date`, accepting only `YYYY-MM-DD` so
-/// the request can never name a path outside the log directory.
+/// Accept only a canonical calendar date, never a path or journal expression.
+fn parse_log_date(date: &str) -> Result<chrono::NaiveDate, AppError> {
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .ok()
+        .filter(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
+        .ok_or_else(|| AppError::Validation("log date must be YYYY-MM-DD".into()))
+}
+
 fn dated_log_path(
     current: &std::path::Path,
     date: Option<&str>,
@@ -351,10 +357,7 @@ fn dated_log_path(
     match date.filter(|date| !date.is_empty()) {
         None => Ok(current.to_path_buf()),
         Some(date) => {
-            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                .ok()
-                .filter(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
-                .ok_or_else(|| AppError::Validation("log date must be YYYY-MM-DD".into()))?;
+            parse_log_date(date)?;
             Ok(log_directory(current).join(format!("{LOG_FILE_PREFIX}{date}")))
         }
     }
@@ -364,13 +367,17 @@ fn dated_log_path(
 ///
 /// A day without a log file yields empty text; a malformed date is a
 /// validation error and any other read failure is an I/O error.
-pub fn read_logs_for_date(date: Option<&str>) -> Result<String, AppError> {
-    read_dated_log(&log_file_path(), date)
+pub fn read_logs_for_date(date: Option<&str>, lines: usize) -> Result<String, AppError> {
+    read_dated_log(&log_file_path(), date, lines)
 }
 
-fn read_dated_log(current: &std::path::Path, date: Option<&str>) -> Result<String, AppError> {
+fn read_dated_log(
+    current: &std::path::Path,
+    date: Option<&str>,
+    lines: usize,
+) -> Result<String, AppError> {
     let path = dated_log_path(current, date)?;
-    match read_log_tail(&path, MAX_LOG_TAIL_BYTES) {
+    match read_log_tail(&path, MAX_LOG_TAIL_BYTES, lines) {
         Ok(text) => Ok(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(AppError::Io(error)),
@@ -434,21 +441,28 @@ fn truncate_log(path: &std::path::Path) -> std::io::Result<()> {
         .map(drop)
 }
 
-fn read_log_tail(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
+fn read_log_tail(path: &std::path::Path, max_bytes: u64, lines: usize) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
     let length = file.metadata()?.len();
     let start = length.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start))?;
+    let read_start = start.saturating_sub(1);
+    file.seek(SeekFrom::Start(read_start))?;
     let mut bytes = Vec::new();
-    file.take(max_bytes).read_to_end(&mut bytes)?;
+    file.take(length - read_start).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
-    if start > 0 {
-        // A tail can begin in the middle of a record. Drop that partial line.
-        if let Some(newline) = text.find('\n') {
-            return Ok(text[newline + 1..].to_owned());
-        }
-    }
-    Ok(text.into_owned())
+    let text = if start > 0 {
+        // The byte limit can cut the first line in half.
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    let start = text
+        .split_inclusive('\n')
+        .rev()
+        .take(lines)
+        .map(str::len)
+        .sum::<usize>();
+    Ok(text[text.len() - start..].to_owned())
 }
 
 /// Read logs for a specific systemd unit
@@ -467,26 +481,130 @@ pub fn log_service_unit(unit: &str) -> Option<&'static str> {
     })
 }
 
-pub fn read_service_logs(unit: &str, lines: u32) -> Result<String, AppError> {
+pub async fn read_service_logs(
+    unit: &str,
+    lines: u32,
+    date: Option<&str>,
+) -> Result<String, AppError> {
     let service = log_service_unit(unit)
         .ok_or_else(|| AppError::Validation(format!("unknown log unit '{unit}'")))?;
-    let output = std::process::Command::new("journalctl")
-        .arg("-u")
-        .arg(service)
-        .arg("-n")
-        .arg(lines.to_string())
-        .arg("--no-pager")
-        .output()
-        .map_err(AppError::Io)?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(AppError::Command(format!(
-            "journalctl failed for {service}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
+    let mut command = tokio::process::Command::new("journalctl");
+    command.args([
+        "-u",
+        service,
+        "-n",
+        &lines.to_string(),
+        "--no-pager",
+        "--output=json",
+        "--reverse",
+        "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER",
+    ]);
+    if let Some(date) = date.filter(|date| !date.is_empty()) {
+        let date = parse_log_date(date)?;
+        command.args([
+            "--since",
+            &format!("{date} 00:00:00 UTC"),
+            "--until",
+            &format!("{date} 23:59:59.999999 UTC"),
+        ]);
     }
+    let output = read_journal_output(
+        command,
+        MAX_LOG_TAIL_BYTES,
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
+    Ok(format_service_logs(&String::from_utf8_lossy(&output)))
+}
+
+async fn read_journal_output(
+    mut command: tokio::process::Command,
+    max_bytes: u64,
+    deadline: std::time::Duration,
+) -> Result<Vec<u8>, AppError> {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing journal stdout"))?;
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(deadline, async {
+        stdout.take(max_bytes + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > max_bytes {
+            return Ok(None);
+        }
+        child.wait().await.map(Some)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(status))) if status.success() => Ok(bytes),
+        Ok(Ok(Some(status))) => Err(AppError::Command(format!("journalctl failed: {status}"))),
+        Ok(Ok(None)) => {
+            child.kill().await?;
+            // Reverse order lets the byte cap keep the newest complete records.
+            bytes.truncate(max_bytes as usize);
+            bytes.truncate(
+                bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |index| index + 1),
+            );
+            Ok(bytes)
+        }
+        Ok(Err(error)) => {
+            child.kill().await?;
+            Err(error.into())
+        }
+        Err(_) => {
+            child.kill().await?;
+            Err(AppError::Command("journalctl timed out".into()))
+        }
+    }
+}
+
+// Journal short output omits priority. Use the journal field instead of guessing
+// severity from words in the service message.
+fn format_service_logs(output: &str) -> String {
+    output
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+            let timestamp = entry["__REALTIME_TIMESTAMP"].as_str()?.parse().ok()?;
+            let timestamp = chrono::DateTime::from_timestamp_micros(timestamp)?.to_rfc3339();
+            let level = match entry["PRIORITY"].as_str() {
+                Some("0" | "1" | "2" | "3") => "ERROR",
+                Some("4") => "WARN",
+                Some("5") => "NOTICE",
+                Some("6") => "INFO",
+                Some("7") => "DEBUG",
+                _ => "UNKNOWN",
+            };
+            let identifier = entry["SYSLOG_IDENTIFIER"].as_str().unwrap_or("journal");
+            let message = &entry["MESSAGE"];
+            let bytes;
+            let message = match message.as_str() {
+                Some(message) => std::borrow::Cow::Borrowed(message),
+                None if message.is_array() => {
+                    bytes = message
+                        .as_array()?
+                        .iter()
+                        .map(|byte| u8::try_from(byte.as_u64()?).ok())
+                        .collect::<Option<Vec<_>>>()?;
+                    String::from_utf8_lossy(&bytes)
+                }
+                None => std::borrow::Cow::Borrowed("[message unavailable]"),
+            };
+            let message = message.replace('\n', "\n    ");
+            Some(format!("{timestamp} {level} {identifier}: {message}\n"))
+        })
+        .collect()
 }
 
 /// Empty today's application log file.
@@ -496,7 +614,10 @@ pub fn clear_logs() -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clear_log_directory, read_dated_log, read_log_tail};
+    use super::{
+        clear_log_directory, format_service_logs, read_dated_log, read_journal_output,
+        read_log_tail,
+    };
     use crate::error::AppError;
 
     #[test]
@@ -506,11 +627,40 @@ mod tests {
         std::fs::write(&path, "old line\nsecond line\nthird line\n")
             .expect("log fixture should be written");
 
-        let tail = read_log_tail(&path, 20).expect("tail should be readable");
+        let tail = read_log_tail(&path, 20, 50).expect("tail should be readable");
         assert_eq!(tail, "third line\n");
 
-        let whole = read_log_tail(&path, 1024).expect("small file should be readable");
-        assert!(whole.starts_with("old line\n"));
+        let whole = read_log_tail(&path, 1024, 2).expect("small file should be readable");
+        assert_eq!(whole, "second line\nthird line\n");
+    }
+
+    #[tokio::test]
+    async fn journal_reader_bounds_output_and_times_out_stalled_commands() {
+        use std::time::Duration;
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "printf 'newest\nolder\n'; while :; do :; done"]);
+        assert_eq!(
+            read_journal_output(command, 9, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            b"newest\n"
+        );
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "while :; do :; done"]);
+        let error = read_journal_output(command, 9, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn journal_text_uses_priority_and_keeps_multiline_messages_together() {
+        let output = r#"{"__REALTIME_TIMESTAMP":"1000000","PRIORITY":"4","SYSLOG_IDENTIFIER":"test","MESSAGE":"update\nmore details"}
+{"__REALTIME_TIMESTAMP":"2000000","MESSAGE":"error mentioned without priority"}"#;
+        assert_eq!(
+            format_service_logs(output),
+            "1970-01-01T00:00:02+00:00 UNKNOWN journal: error mentioned without priority\n1970-01-01T00:00:01+00:00 WARN test: update\n    more details\n"
+        );
     }
 
     #[test]
@@ -524,13 +674,16 @@ mod tests {
         )
         .expect("rotated log should be written");
 
-        assert_eq!(read_dated_log(&current, None).unwrap(), "today\n");
-        assert_eq!(read_dated_log(&current, Some("")).unwrap(), "today\n");
+        assert_eq!(read_dated_log(&current, None, 50).unwrap(), "today\n");
+        assert_eq!(read_dated_log(&current, Some(""), 50).unwrap(), "today\n");
         assert_eq!(
-            read_dated_log(&current, Some("2026-12-17")).unwrap(),
+            read_dated_log(&current, Some("2026-12-17"), 50).unwrap(),
             "yesterday\n"
         );
-        assert_eq!(read_dated_log(&current, Some("2026-01-01")).unwrap(), "");
+        assert_eq!(
+            read_dated_log(&current, Some("2026-01-01"), 50).unwrap(),
+            ""
+        );
         for hostile in [
             "../../etc/passwd",
             "2026-12-17/../x",
@@ -539,7 +692,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    read_dated_log(&current, Some(hostile)),
+                    read_dated_log(&current, Some(hostile), 50),
                     Err(AppError::Validation(_))
                 ),
                 "{hostile:?} must be rejected"

@@ -57,6 +57,49 @@ function Report([string]$State, [int]$Progress, [string]$Message) {
     Invoke-RestMethod -Uri "$Base/report" -Method Post -ContentType 'application/json' -Body (@{state=$State;progress=$Progress;message=$Message} | ConvertTo-Json -Compress) | Out-Null
     if ($OperatorGui) { Write-Output "DISKLESS_GUI_STATUS $Message" }
 }
+# Map one long step onto the session progress between $From and $To. Each whole
+# percent is sent once. A lost report never stops the installation.
+$LastProgress = 0
+function Update-InstallProgress([int]$From, [int]$To, [double]$Fraction, [string]$Message) {
+    # Doubles only: PowerShell 5.1 picks [Math] overloads from the first argument,
+    # so an integer there fails on sizes above 2 GiB.
+    $Percent = $From + [int][Math]::Floor([double]($To - $From) * [Math]::Min([double]1, $Fraction))
+    if ($Percent -le $script:LastProgress) { return }
+    $script:LastProgress = $Percent
+    try { Report 'installing' $Percent $Message } catch { Write-Warning "Could not report progress: $($_.Exception.Message)" }
+}
+function Receive-WindowsImage([string]$Uri, [string]$Destination, [UInt64]$ExpectedLength) {
+    # Stream straight to disk; Invoke-WebRequest buffers the whole image in memory.
+    $Client = New-Object System.Net.WebClient
+    $Source = $null
+    $Target = $null
+    try {
+        $Source = $Client.OpenRead($Uri)
+        $Target = [IO.File]::Create($Destination)
+        $Buffer = New-Object byte[] 1048576
+        [UInt64]$Copied = 0
+        while (($Count = $Source.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+            $Target.Write($Buffer, 0, $Count)
+            $Copied += $Count
+            Update-InstallProgress 35 55 ([double]$Copied / [double]$ExpectedLength) 'Downloading the Windows image'
+        }
+    } finally {
+        if ($Target) { $Target.Dispose() }
+        if ($Source) { $Source.Dispose() }
+        $Client.Dispose()
+    }
+}
+function Invoke-DismWithProgress([string[]]$Arguments, [int]$From, [int]$To, [string]$Message) {
+    # DISM redraws one line such as "[=====  58.0%  ]"; each redraw arrives as a line here.
+    & 'dism.exe' @Arguments | ForEach-Object {
+        if ($_ -match '^\s*\[[=\s]*(\d{1,3})[.,]?\d*%') {
+            $Fraction = [int]$Matches[1] / 100
+            Write-Host -NoNewline "`r$_"
+            Update-InstallProgress $From $To $Fraction $Message
+        } elseif ($_) { Write-Host $_ }
+    }
+    if ($LASTEXITCODE -ne 0) { throw "dism.exe failed with exit code $LASTEXITCODE" }
+}
 function Receive-WinPeFile([string]$Uri, [string]$Destination, [string]$Description) {
     for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
         try {
@@ -503,7 +546,18 @@ function Invoke-OfflineAdaptation($BootArm, $Reporter, [bool]$PreferInstalledDri
 # in the image it was saved from. The administrator asked for it, so a card that
 # cannot be added fails the session.
 function Add-SavedNetworkCard($Card) {
-    Receive-DriverBundle $Card
+    # The card's entries belong to one exact driver. An image that brings it
+    # must not get the catalog's versions, which may even exclude each other.
+    # Windows publishes an added driver as oemN.inf, only from its driver store.
+    $Store = Join-Path $WindowsRoot 'Windows\System32\DriverStore\FileRepository'
+    $InImage = @(Get-ChildItem -LiteralPath (Join-Path $WindowsRoot 'Windows\INF') -Filter '*.inf' -File |
+        Where-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash -eq $Card.inf_sha256 } |
+        Where-Object { $_.Name -like 'oem*.inf' -or (Test-Path -Path (Join-Path $Store "$($_.Name)_*\$($_.Name)") -PathType Leaf) })
+    if ($InImage.Count -gt 0) {
+        Receive-DriverBundle @{ driver_bundle_url = $null }
+    } else {
+        Receive-DriverBundle $Card
+    }
     Invoke-OfflineAdaptation $Card.boot_arm $null $true | Out-Null
     Remove-Item "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\DisklessSavedNic" -Recurse -Force -ErrorAction SilentlyContinue
     [IO.File]::WriteAllText('X:\saved-nic.reg', ($Card.registry -replace "`r?`n", "`r`n"), [Text.Encoding]::Unicode)
@@ -994,6 +1048,7 @@ try {
         $ImageBytes = [Int64]([string]@($Available.Headers['Content-Length'])[0])
         if ($ImageBytes -le 0) { throw 'install.wim has no size, refusing to repartition the target' }
     }
+@@ANSWER_FILE_DOWNLOAD@@
     $UsedLetters = @(
         Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name }
         Get-Volume | ForEach-Object { [string]$_.DriveLetter }
@@ -1045,20 +1100,19 @@ try {
         $ImagePath = Join-Path $Scratch 'capture.wim'
         New-Item -ItemType Directory -Path $Scratch | Out-Null
         Report 'installing' 35 'Capturing the local Windows volume into the private draft'
-        Run 'dism.exe' @('/Capture-Image',"/ImageFile:$ImagePath","/CaptureDir:$($CaptureSource.Root)",'/Name:Captured Windows','/Compress:fast',"/ScratchDir:$Scratch",'/Verify')
+        Invoke-DismWithProgress @('/Capture-Image',"/ImageFile:$ImagePath","/CaptureDir:$($CaptureSource.Root)",'/Name:Captured Windows','/Compress:fast',"/ScratchDir:$Scratch",'/Verify') 35 49 'Capturing the local Windows volume'
         Report 'installing' 50 'Applying the captured Windows volume to the private draft'
     } else {
         Report 'installing' 35 ('Assigned target partitioned; downloading and applying Windows image index ' + $ImageIndex)
         $ImagePath = Join-Path $WindowsRoot 'install.wim'
         $Scratch = Join-Path $WindowsRoot 'dism-scratch'
         New-Item -ItemType Directory -Path $Scratch -Force | Out-Null
-        # WebClient streams straight to disk; Invoke-WebRequest buffers the whole image in memory.
-        $Client = New-Object System.Net.WebClient
-        try { $Client.DownloadFile("$Base/install.wim", $ImagePath) } finally { $Client.Dispose() }
+        Receive-WindowsImage "$Base/install.wim" $ImagePath $ImageBytes
         $Received = (Get-Item -LiteralPath $ImagePath).Length
         if ($Received -ne $ImageBytes) { throw "install.wim download is incomplete: $Received of $ImageBytes bytes" }
     }
-    Run 'dism.exe' @('/Apply-Image',"/ImageFile:$ImagePath","/Index:$ImageIndex","/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch",'/Verify')
+    $ApplyFrom = if ($CaptureWindows) { 50 } else { 55 }
+    Invoke-DismWithProgress @('/Apply-Image',"/ImageFile:$ImagePath","/Index:$ImageIndex","/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch",'/Verify') $ApplyFrom 77 'Copying Windows to the disk'
     # The staged image and DISM scratch are not part of the installed system.
     Remove-Item $ImagePath -Force
     Remove-Item $Scratch -Recurse -Force
@@ -1204,6 +1258,7 @@ try {
         try { Add-SavedNetworkCard $Card }
         catch { throw "The saved network card '$($Card.name)' was not added: $($_.Exception.Message)" }
     }
+@@ANSWER_FILE_INSTALL@@
     Remove-Item 'X:\drivers' -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($Mount in $TemporaryMounts) { Remove-PartitionAccessPath @Mount }
     $TemporaryMounts = @()

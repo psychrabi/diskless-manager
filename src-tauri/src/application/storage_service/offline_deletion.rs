@@ -20,7 +20,7 @@ impl DeletionSafety for SystemDeletionSafety<'_> {
         if !self.0.iscsi.target_exists(target_iqn)? {
             return Ok(false);
         }
-        crate::infrastructure::iscsi::reconcile::confirmed_target_connected(target_iqn)
+        self.0.iscsi.target_connected(target_iqn)
     }
 
     fn device_exported(&self, device: &std::path::Path) -> Result<bool> {

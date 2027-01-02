@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { getClientIoMetrics } from "@/api/modules/dashboard";
 import { MetricsContext } from "@/contexts/metrics-context";
@@ -35,5 +35,27 @@ it("updates both status transitions when the metrics socket is disconnected", as
     view.unmount();
     useAppStore.setState({ clients: previousClients });
     vi.useRealTimers();
+  }
+});
+
+it("keeps an online client's row when the list reloads with its stored status", async () => {
+  const previousClients = useAppStore.getState().clients;
+  const client = { id: "1", name: "PC001", ip: "192.0.2.1", status: "ready" };
+  useAppStore.setState({ clients: [client] });
+  const view = render(
+    <MetricsContext.Provider value={{ isConnected: true, metrics: { clients: [{ ip: client.ip, status: "Online" }] } }}>
+      <div id="main-content" />
+      <ClientTable />
+    </MetricsContext.Provider>,
+  );
+  try {
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Online" }));
+    const row = screen.getByText("PC001: Online");
+    act(() => useAppStore.setState({ clients: [{ ...client }] }));
+    expect(row).toBeInTheDocument();
+  } finally {
+    view.unmount();
+    useAppStore.setState({ clients: previousClients });
   }
 });

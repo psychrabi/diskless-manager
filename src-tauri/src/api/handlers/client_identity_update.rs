@@ -54,7 +54,11 @@ pub async fn update_client(
         .await;
     }
 
-    let _client_guard = state.client_mutations.lock_client(&id).await;
+    let _client_guard = if request.ip.is_some() {
+        state.client_mutations.lock_client_and_addresses(&id).await
+    } else {
+        state.client_mutations.lock_client(&id).await
+    };
 
     if let Some(ip) = &request.ip {
         if validate_ip_address(ip).is_err() {
@@ -96,9 +100,24 @@ pub async fn update_client(
         ));
     }
 
+    let stops_keeping = request.keep_writeback == Some(false) && current.keep_writeback;
+    let update = save_update(&state, &id, &current, request);
+    if stops_keeping {
+        super::clients::update_stopping_persistence(&state, &id, update).await
+    } else {
+        update.await
+    }
+}
+
+async fn save_update(
+    state: &AppState,
+    id: &str,
+    current: &crate::domain::Client,
+    request: UpdateClientRequest,
+) -> ApiResult<Json<Client>> {
     super::nvmeof::release_for_identity_change(
-        &state,
-        &id,
+        state,
+        id,
         (&current.name, &current.ip.to_string()),
         None,
         request.ip.as_deref(),
@@ -117,14 +136,14 @@ pub async fn update_client(
     let client = state
         .application
         .clients
-        .update_by_string(&id, update)
+        .update_by_string(id, update)
         .await
-        .map_err(|error| client_internal_error(&id, "Failed to update client", error))?;
+        .map_err(|error| client_internal_error(id, "Failed to update client", error))?;
 
     if let Err(error) = state.refresh_client_ips().await {
         tracing::warn!(%error, "failed to refresh client IP cache after update");
     }
-    super::clients::refresh_dhcp(&state, &settings, "updating client").await;
+    super::clients::refresh_dhcp(state, &settings, "updating client").await;
 
     Ok(Json(domain_to_legacy(client)))
 }

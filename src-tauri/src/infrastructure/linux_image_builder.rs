@@ -1,3 +1,4 @@
+use super::linux_image_progress::{report, LinuxImageStep, RsyncProgress};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use std::{
@@ -302,6 +303,7 @@ fn run_check(iso: &Path, size_gb: Option<u64>, volume: Option<&str>) -> Result<(
 }
 
 fn run_build(iso: &Path, volume: &str, account: LinuxImageAccount) -> Result<()> {
+    report(LinuxImageStep::PreparingDisk, None);
     let device = validate_target_volume(volume)?;
     let size = output_text("blockdev", [OsStr::new("--getsize64"), device.as_os_str()])?
         .trim()
@@ -557,7 +559,7 @@ impl Workspace {
         }
         let mut cleanup_error = None;
         for mount in self.mounts.iter().rev() {
-            if let Err(error) = run("umount", [OsStr::new("-R"), mount.as_os_str()]) {
+            if let Err(error) = unmount(mount) {
                 cleanup_error.get_or_insert_with(|| {
                     anyhow::anyhow!("could not unmount {}: {error:#}", mount.display())
                 });
@@ -757,6 +759,7 @@ fn build_image(
     let efi_mount = workspace.root_mount.join("boot/efi");
     fs::create_dir_all(&efi_mount)?;
     workspace.mount(efi.as_os_str(), &efi_mount, &[])?;
+    report(LinuxImageStep::CopyingFiles, None);
     copy_rootfs(
         workspace
             .source
@@ -764,34 +767,65 @@ fn build_image(
             .context("missing ISO root filesystem")?,
         &workspace.root_mount,
     )?;
+    report(LinuxImageStep::InstallingPackages, None);
     prepare_chroot(workspace)?;
     install_boot_packages(workspace, distro)?;
+    report(LinuxImageStep::ConfiguringBoot, None);
     configure_boot(workspace, distro, volume, &root, &efi, account)?;
     Ok(())
 }
 
 fn copy_rootfs(source: &Path, destination: &Path) -> Result<()> {
-    run(
-        "rsync",
-        [
-            OsStr::new("-aHAXx"),
-            OsStr::new("--numeric-ids"),
-            OsStr::new("--info=progress2"),
-            OsStr::new("--exclude=/dev/*"),
-            OsStr::new("--exclude=/proc/*"),
-            OsStr::new("--exclude=/sys/*"),
-            OsStr::new("--exclude=/run/*"),
-            OsStr::new("--exclude=/tmp/*"),
-            OsStr::new("--exclude=/boot/efi/***"),
-            OsStr::new("--exclude=/etc/machine-id"),
-            OsStr::new("--exclude=/var/lib/dbus/machine-id"),
-            OsStr::new("--exclude=/etc/ssh/ssh_host_*"),
-            OsStr::new("--"),
-            OsStr::new(&format!("{}/", source.display())),
-            OsStr::new(&format!("{}/", destination.display())),
-        ],
-    )
+    let mut command = Command::new("rsync");
+    command.env("LC_ALL", "C").args([
+        OsStr::new("-aHAXx"),
+        OsStr::new("--numeric-ids"),
+        OsStr::new("--info=progress2"),
+        // List every file first; otherwise the total keeps growing and the
+        // percentage of it is misleading.
+        OsStr::new("--no-inc-recursive"),
+        OsStr::new("--exclude=/dev/*"),
+        OsStr::new("--exclude=/proc/*"),
+        OsStr::new("--exclude=/sys/*"),
+        OsStr::new("--exclude=/run/*"),
+        OsStr::new("--exclude=/tmp/*"),
+        OsStr::new("--exclude=/boot/efi/***"),
+        OsStr::new("--exclude=/etc/machine-id"),
+        OsStr::new("--exclude=/var/lib/dbus/machine-id"),
+        OsStr::new("--exclude=/etc/ssh/ssh_host_*"),
+        OsStr::new("--"),
+        OsStr::new(&format!("{}/", source.display())),
+        OsStr::new(&format!("{}/", destination.display())),
+    ]);
+    run_rsync(command, |percent| {
+        report(LinuxImageStep::CopyingFiles, Some(percent));
+    })
     .context("copy live root filesystem")
+}
+
+/// Run rsync with `--info=progress2` and report its growing percentage.
+fn run_rsync(mut command: Command, mut on_percent: impl FnMut(u8)) -> Result<()> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start rsync")?;
+    let mut stdout = child.stdout.take().context("rsync stdout unavailable")?;
+    let mut progress = RsyncProgress::default();
+    let mut buffer = [0u8; 8192];
+    let read_result = loop {
+        match stdout.read(&mut buffer) {
+            Ok(0) => break Ok(()),
+            Ok(read) => progress.push(&buffer[..read], &mut on_percent),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(error),
+        }
+    };
+    drop(stdout);
+    // Always reap rsync: it must not keep writing while the mounts are removed.
+    let status = child.wait().context("wait for rsync")?;
+    read_result.context("read rsync progress")?;
+    ensure!(status.success(), "rsync failed ({status})");
+    Ok(())
 }
 
 fn prepare_chroot(workspace: &mut Workspace) -> Result<()> {
@@ -1334,6 +1368,7 @@ fn configure_boot(
         }
     }
     write_file_under(mount, Path::new("etc/machine-id"), b"")?;
+    report(LinuxImageStep::Finishing, None);
     run("sync", std::iter::empty::<&OsStr>())?;
     Ok(())
 }
@@ -1435,8 +1470,10 @@ fn chpasswd(root: &Path, input: &str) -> Result<()> {
         .arg(root)
         .args(["chpasswd"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        // The image's own program gets the password; nothing it prints may
+        // reach the log or the page.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .context("start chpasswd in image root")?;
     child
@@ -1473,6 +1510,39 @@ fn chroot_args(root: &Path, arguments: Vec<String>) -> Result<()> {
     let mut command = Command::new("chroot");
     command.arg(root).args(arguments);
     run_command(command).context("run command in Linux image root")
+}
+
+/// The loop device of a mount inside this one is released a little later than
+/// that mount, and much later on a busy disk, which keeps this one busy.
+fn unmount(mount: &Path) -> Result<()> {
+    retry(60, std::time::Duration::from_millis(500), || {
+        let output = Command::new("umount")
+            .env("LC_ALL", "C")
+            .arg("-R")
+            .arg(mount)
+            .output()
+            .context("start umount")?;
+        ensure_command_success("umount", &output)
+            .with_context(|| format!("unmount {}", mount.display()))
+    })
+}
+
+/// Repeat an action that fails because its target is busy. Any other error
+/// will not pass by waiting, so it is returned at once.
+fn retry(
+    attempts: u32,
+    pause: std::time::Duration,
+    mut action: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    for _ in 1..attempts {
+        match action() {
+            Err(error) if format!("{error:#}").contains("target is busy") => {
+                std::thread::sleep(pause);
+            }
+            result => return result,
+        }
+    }
+    action()
 }
 
 /// Wait for these devices only: unrelated device events can keep the server's
@@ -1536,10 +1606,52 @@ fn ensure_command_success(program: &str, output: &Output) -> Result<()> {
 mod tests {
     use super::{
         detect_payload, disable_cdrom_deb822, disable_cdrom_legacy, natural_version_cmp,
-        parse_request, payload_matches, validate_account, write_file_under, Distro,
-        LinuxImageAccount, Request,
+        parse_request, payload_matches, retry, run_rsync, validate_account, write_file_under,
+        Distro, LinuxImageAccount, Request,
     };
-    use std::{cmp::Ordering, fs, path::Path};
+    use std::{cmp::Ordering, fs, path::Path, process::Command};
+
+    #[test]
+    fn a_busy_mount_is_retried_and_a_lasting_error_is_reported() {
+        let attempt = |succeeds_at: u32| {
+            let mut calls = 0;
+            let result = retry(3, std::time::Duration::ZERO, || {
+                calls += 1;
+                anyhow::ensure!(calls >= succeeds_at, "target is busy");
+                Ok(())
+            });
+            (calls, result.is_ok())
+        };
+        assert_eq!(attempt(1), (1, true));
+        assert_eq!(attempt(3), (3, true));
+        assert_eq!(attempt(4), (3, false));
+
+        let mut calls = 0;
+        let denied = retry(3, std::time::Duration::ZERO, || {
+            calls += 1;
+            anyhow::bail!("must be superuser to unmount")
+        });
+        assert!(denied.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn rsync_progress_is_reported_and_its_failure_is_kept() {
+        let rsync = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let mut percentages = Vec::new();
+            let result = run_rsync(command, |percent| percentages.push(percent));
+            (percentages, result.map_err(|error| error.to_string()))
+        };
+        let (percentages, result) =
+            rsync(r"printf '\r 10 5%% 1.0MB/s 0:00:01\r 90 90%% 1.0MB/s 0:00:00 (xfr#1)\n'");
+        assert_eq!(percentages, [5, 90]);
+        assert!(result.is_ok());
+        let (percentages, result) = rsync(r"printf '\r 10 5%% 1.0MB/s 0:00:01\r'; exit 23");
+        assert_eq!(percentages, [5]);
+        assert_eq!(result.unwrap_err(), "rsync failed (exit status: 23)");
+    }
 
     #[test]
     fn preflight_only_accepts_supported_size_and_required_iso() {

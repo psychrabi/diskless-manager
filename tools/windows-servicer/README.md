@@ -159,6 +159,9 @@ path can shut the machine down. Keep verification on the one-shot
 On a diskless client, the boot reporter starts the `DisklessClientScreen`
 service, which shows the screen on the server's Remote page, including the
 sign-in screen. It works only from the installed location under Program Files.
+The service also reports the computer's details and processor use, and shows
+short messages from an administrator in a message box. Windows has no dependable
+way to read the temperature without a vendor's driver, so it is not reported.
 See [remote consoles](../../docs/architecture/REMOTE-CONSOLE.md#windows-client-console).
 
 ## Boot-stage program
@@ -186,6 +189,18 @@ The console executable can run directly; the GUI executable opens the worker
 window without exposing the CLI. The default build's GUI uses GPUI and needs a
 full Windows desktop with D3D11 and DirectComposition. The `winpe` feature
 builds the native WinPE dialog; use that binary in WinPE images.
+
+The server hands `/srv/tftp/tools/windows-servicer/diskless-windows-servicer.exe`
+to WinPE and to installed clients. WinPE has no Visual C++ runtime and no
+graphics libraries, so the default build stops there with exit code
+`-1073741515` (0xC0000135). Build that file with the WinPE dialog instead, as the
+release does:
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release --locked --manifest-path tools\windows-servicer\Cargo.toml --no-default-features --features service,winpe --target-dir tools\windows-servicer\target\winpe
+```
+
 `install-client.ps1` installs the console executable and configures optional
 reporting to Diskless Manager; see
 [reporter procedures](client-report/TESTING.md).

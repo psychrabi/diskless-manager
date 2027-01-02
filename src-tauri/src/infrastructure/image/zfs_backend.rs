@@ -183,7 +183,7 @@ impl ZfsImageBackend {
         let device = format!("/dev/zvol/{destination}");
         let result = self.settle_device_changes(&[destination]).and_then(|()| {
             if format != ImageFormat::Raw {
-                return QemuImgBackend::new().convert_to_raw(source, Path::new(&device));
+                return QemuImgBackend::new().convert_to_raw(source, format, Path::new(&device));
             }
             let source = source.to_str().context("source path is not valid UTF-8")?;
             let output = std::process::Command::new("dd")
@@ -300,6 +300,22 @@ impl ImageBackend for ZfsImageBackend {
             .context("volume GUID is unavailable")
     }
 
+    fn flush(&self, name: &str) -> Result<()> {
+        let pool = name.split('/').next().unwrap_or(name);
+        self.command.execute(["zpool", "sync", pool])
+    }
+
+    fn written(&self, name: &str) -> Result<u64> {
+        self.command.written(name)
+    }
+
+    fn has_snapshots(&self, name: &str) -> Result<bool> {
+        let snapshots = self.command.execute_output([
+            "zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-o", "name", name,
+        ])?;
+        Ok(!snapshots.trim().is_empty())
+    }
+
     fn create_volume(&self, name: &str, size_gb: u64) -> Result<()> {
         self.volumes
             .create(name, &format!("{}G", size_gb), IMAGE_BLOCK_SIZE)
@@ -336,9 +352,15 @@ impl ImageBackend for ZfsImageBackend {
             .context("failed to destroy ZFS image")
     }
 
-    fn adopt_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+    fn adopt_clone_release(
+        &self,
+        origin: &str,
+        source: &str,
+        destination: &str,
+        retired_guid: Option<&str>,
+    ) -> Result<()> {
         self.command
-            .adopt_clone_release(origin, source, destination)
+            .adopt_clone_release(origin, source, destination, retired_guid)
     }
 
     fn finish_interrupted_release(
@@ -346,9 +368,10 @@ impl ImageBackend for ZfsImageBackend {
         origin: &str,
         source: &str,
         destination: &str,
+        retired_guid: Option<&str>,
     ) -> Result<()> {
         self.command
-            .finish_interrupted_release(origin, source, destination)
+            .finish_interrupted_release(origin, source, destination, retired_guid)
     }
 
     fn rename(&self, old_name: &str, new_name: &str) -> Result<()> {
@@ -400,6 +423,18 @@ impl ImageBackend for ZfsImageBackend {
         Ok(snapshots.lines().last().map(str::trim) == Some(snapshot))
     }
 
+    fn retired_volume(&self, image: &str, release: &str) -> Result<String> {
+        Ok(crate::infrastructure::zfs::retired_name(image, release))
+    }
+
+    fn discard_retired_volume(&self, image: &str, retired: &str, guid: &str) -> Result<()> {
+        self.command.discard_retired(image, retired, Some(guid))
+    }
+
+    fn verify_first_boot(&self, volume: &str) -> Result<()> {
+        crate::infrastructure::pxe::windows_first_boot::verify_first_boot_disk(self, volume)
+    }
+
     fn is_same_snapshot(&self, first: &str, second: &str) -> Result<bool> {
         let guid = self.command.get_property("guid", first)?;
         Ok(guid.is_some() && guid == self.command.get_property("guid", second)?)
@@ -436,7 +471,13 @@ impl ImageBackend for ZfsImageBackend {
     }
 
     fn import_converted(&self, source: &Path, destination: &str, size_bytes: u64) -> Result<()> {
-        self.import_to_volume(source, ImageFormat::Qcow2, destination, size_bytes, None)
+        {
+            use crate::infrastructure::image::conversion::{
+                ImageConversionBackend, QemuImgBackend,
+            };
+            let format = QemuImgBackend::new().info(source)?.format;
+            self.import_to_volume(source, format, destination, size_bytes, None)
+        }
     }
 
     fn import_recoverable(

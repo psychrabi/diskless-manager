@@ -13,11 +13,21 @@ pub struct SambaService {
 }
 
 impl SambaService {
+    async fn create_share(&self) -> anyhow::Result<()> {
+        let path = self.settings.samba.share_path.to_string_lossy();
+        // The mode applies only to a folder made here, never an existing one.
+        // Clients act as `nobody`, which must be able to add files.
+        let mode = if self.settings.samba.read_only {
+            "0755"
+        } else {
+            "1777"
+        };
+        run_sudo_command(["mkdir", "-p", "-m", mode, "--", &path]).await?;
+        Ok(())
+    }
+
     pub async fn start(&self) -> anyhow::Result<()> {
-        // Create share directory if it doesn't exist using elevated privileges
-        let share_path = &self.settings.samba.share_path;
-        let share_path_str = share_path.to_string_lossy();
-        run_sudo_command(["mkdir", "-p", &share_path_str]).await?;
+        self.create_share().await?;
 
         // Generate and write Samba configuration
         self.generate_config().await?;
@@ -41,10 +51,14 @@ impl SambaService {
     }
 
     pub async fn reload(&self) -> anyhow::Result<()> {
+        self.create_share().await?;
         self.generate_config().await?;
 
-        let samba_services = crate::platform::detect().samba_services();
-        run_sudo_command(["systemctl", "restart", samba_services[0]]).await?;
+        // Both: on a fresh Debian or Ubuntu, nmbd is skipped until Samba has a
+        // configuration, and the service only counts as running with both.
+        for service in crate::platform::detect().samba_services() {
+            run_sudo_command(["systemctl", "restart", service]).await?;
+        }
 
         info!("Samba service reloaded");
         Ok(())

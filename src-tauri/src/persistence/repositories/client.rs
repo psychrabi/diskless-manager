@@ -1,3 +1,4 @@
+use crate::domain::storage::CloneBaseline;
 use crate::domain::{BootMode, Client, ClientId, ClientStatus, MacAddress, PxeMode};
 use crate::infrastructure::nvmeof::HostId;
 use anyhow::{Context, Result};
@@ -354,6 +355,15 @@ impl ClientRepository {
     }
 
     pub async fn insert(&self, client: &Client) -> Result<()> {
+        self.insert_measured(client, None).await
+    }
+
+    /// Insert a client together with the baseline of its new disk.
+    pub async fn insert_measured(
+        &self,
+        client: &Client,
+        baseline: Option<&CloneBaseline>,
+    ) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             r#"
@@ -424,6 +434,9 @@ impl ClientRepository {
                 .await
                 .context("failed to insert client game selection")?;
         }
+        if baseline.is_some() {
+            store_baseline(&mut transaction, client.id.as_str(), baseline).await?;
+        }
         transaction.commit().await?;
         Ok(())
     }
@@ -473,16 +486,9 @@ impl ClientRepository {
 
     pub async fn update(&self, client: &Client) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
-        sqlx::query(
-            "DELETE FROM client_offline_resets WHERE client_id = ? AND operation IS NULL
-             AND ? <> (SELECT keep_writeback FROM clients WHERE id = ?)",
-        )
-        .bind(client.id.as_str())
-        .bind(client.keep_writeback)
-        .bind(client.id.as_str())
-        .execute(&mut *transaction)
-        .await
-        .context("failed to clear idle reset tracking")?;
+        prepare_policy_change(&mut transaction, client.id.as_str(), client.keep_writeback)
+            .await
+            .context("failed to clear idle reset tracking")?;
 
         sqlx::query(
             r#"
@@ -638,6 +644,20 @@ impl ClientRepository {
         Ok(exists != 0)
     }
 
+    /// The name of a client that boots `dataset` itself instead of a clone.
+    pub async fn direct_image_user(&self, dataset: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT name FROM clients
+             WHERE block_device = '/dev/zvol/' || ?1
+                OR (master = ?1 AND TRIM(COALESCE(snapshot, '')) = '')
+             ORDER BY name LIMIT 1",
+        )
+        .bind(dataset)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to check which client uses the image")
+    }
+
     fn row_to_domain(row: ClientRow) -> Result<Client> {
         let id = ClientId::from_string(row.id).map_err(|error| anyhow::anyhow!(error))?;
 
@@ -787,21 +807,91 @@ pub(crate) async fn deletion_blocker(
     })
 }
 
-/// Discards idle reset tracking after a writeback policy change.
-pub(crate) async fn clear_idle_reset_on_policy_change(
-    pool: &SqlitePool,
+/// Discards the idle reset deadline of a client whose writeback policy is about
+/// to change to `keep_writeback`. Call it before storing the policy, in the same
+/// transaction. A pending storage operation is kept.
+///
+/// Persistence that is turned off is marked as unverified. Whoever turns it off
+/// must measure the disks once more and then call [`confirm_policy`]; otherwise
+/// [`restore_unverified_policy`] turns it back on.
+pub(crate) async fn prepare_policy_change(
+    connection: &mut sqlx::SqliteConnection,
     client_id: &str,
-    keep_writeback: Option<bool>,
-    previous_keep_writeback: Option<bool>,
+    keep_writeback: bool,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "DELETE FROM client_offline_resets WHERE client_id = ? AND operation IS NULL AND ? <> ?",
+    const CHANGES: &str =
+        "client_id = ?1 AND ?2 <> (SELECT keep_writeback FROM clients WHERE id = ?1)";
+    for statement in [
+        format!("DELETE FROM client_offline_resets WHERE operation IS NULL AND {CHANGES}"),
+        format!(
+            "UPDATE client_offline_resets SET offline_since = NULL, completed = 0 WHERE {CHANGES}"
+        ),
+        "UPDATE clients SET policy_unverified = NOT ?2 WHERE id = ?1 AND ?2 <> keep_writeback"
+            .to_owned(),
+    ] {
+        sqlx::query(&statement)
+            .bind(client_id)
+            .bind(keep_writeback)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Accept that persistence was turned off, once the disks proved unchanged.
+pub(crate) async fn confirm_policy(
+    connection: &mut sqlx::SqliteConnection,
+    client_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clients SET policy_unverified = 0 WHERE id = ?")
+        .bind(client_id)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Turn persistence back on for `client_id`, or for every client, where turning
+/// it off was never confirmed. Returns whether there was such a client.
+///
+/// The caller holds the client's mutation lock, or runs before anything else.
+pub(crate) async fn restore_unverified_policy(
+    executor: impl sqlx::SqliteExecutor<'_>,
+    client_id: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let restored = sqlx::query(
+        "UPDATE clients SET keep_writeback = 1, policy_unverified = 0
+         WHERE policy_unverified <> 0 AND (?1 IS NULL OR id = ?1)",
     )
     .bind(client_id)
-    .bind(keep_writeback)
-    .bind(previous_keep_writeback)
-    .execute(pool)
-    .await?;
+    .execute(executor)
+    .await?
+    .rows_affected();
+    if restored > 0 {
+        tracing::warn!(
+            client_id,
+            clients = restored,
+            "turned persistence back on: turning it off was interrupted before the disks were measured again"
+        );
+    }
+    Ok(restored > 0)
+}
+
+/// Store the measurement of a client's new disk. Without one, the client counts
+/// as having saved changes.
+pub(crate) async fn store_baseline(
+    connection: &mut sqlx::SqliteConnection,
+    client_id: &str,
+    baseline: Option<&CloneBaseline>,
+) -> Result<()> {
+    let written = baseline
+        .map(|baseline| i64::try_from(baseline.written))
+        .transpose()?;
+    sqlx::query("UPDATE clients SET reset_clone_guid = ?, reset_clone_written = ? WHERE id = ?")
+        .bind(baseline.map(|baseline| &baseline.guid))
+        .bind(written)
+        .bind(client_id)
+        .execute(connection)
+        .await?;
     Ok(())
 }
 

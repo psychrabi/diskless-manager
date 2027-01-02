@@ -9,6 +9,7 @@ import { useAppStore } from "../../store/useAppStore";
 import { Button, PageHeader } from "@/components/ui";
 import { scanAndImportImages } from "@/api/modules/images";
 import { useToastStore } from "@/store/useToastStore";
+import UploadImageDialog from "./UploadImageDialog";
 import CreateImageModal from "./CreateImageModal";
 import { ImagesList } from "./ImagesList";
 import WindowsServicingModal from "./WindowsServicingModal";
@@ -121,6 +122,16 @@ const ImageManagement = () => {
             >
               {importing ? "Scanning..." : "Import Existing"}
             </Button>
+            {isAdmin && (
+              <Button
+                variant="outline"
+                disabled={!hasImageDisk}
+                title={hasImageDisk ? undefined : "Create an image disk first"}
+                onClick={() => setActiveTool("upload")}
+              >
+                Upload image
+              </Button>
+            )}
             {imageCatalog.length > 0 && (
               <Button
                 className="w-full sm:w-auto"
@@ -188,6 +199,9 @@ const ImageManagement = () => {
         ) : null}
         {imageCatalog.length > 0 && <ImagesList masters={imageCatalog} canManageSsh={isAdmin} />}
       </div>
+      {isAdmin && activeTool === "upload" && (
+        <UploadImageDialog onClose={() => closeTool("upload")} onUploaded={refreshCatalog} />
+      )}
       {activeTool === "create" && (
         <CreateImageModal
           openImageCreateModal

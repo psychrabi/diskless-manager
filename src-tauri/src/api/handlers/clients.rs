@@ -340,6 +340,10 @@ pub(super) fn resolve_effective_game_selection(
     use_game_disk: bool,
     stored_or_requested: &[String],
 ) -> anyhow::Result<Vec<String>> {
+    // Without game disks the answer does not depend on the pool.
+    if !use_game_disk && stored_or_requested.is_empty() {
+        return Ok(Vec::new());
+    }
     let discovered = state
         .application
         .storage
@@ -432,10 +436,7 @@ pub async fn create_client(
     Json(request): Json<CreateClientRequest>,
 ) -> ApiResult<Json<crate::domain::Client>> {
     // Serialize uniqueness checks and same-name storage provisioning without pausing existing clients.
-    let _client_guard = state
-        .client_mutations
-        .lock_resource("client-creation")
-        .await;
+    let _client_guard = state.client_mutations.lock_client_addresses().await;
     if validate_ip_address(&request.ip).is_err() || validate_mac_address(&request.mac).is_err() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -570,7 +571,9 @@ pub async fn create_client(
             if error.is::<SuperMasterAssignmentReserved>() {
                 return client_master_reservation_conflict();
             }
-            if error.is::<crate::application::provisioning_service::ClientIdentityTaken>() {
+            if error.is::<crate::application::provisioning_service::ClientIdentityTaken>()
+                || error.is::<crate::application::provisioning_service::DirectImageInUse>()
+            {
                 return api_error(StatusCode::CONFLICT, error.to_string(), Value::Null);
             }
             error!("Failed to create client '{}': {:#}", request.name, error);
@@ -617,7 +620,11 @@ pub async fn update_client(
         .map_err(|error| client_internal_error(&requested, "Failed to load client", error))?
         .ok_or_else(not_found)?
         .id;
-    let _client_guard = state.client_mutations.lock_client(&id).await;
+    let _client_guard = if request.ip.is_some() {
+        state.client_mutations.lock_client_and_addresses(&id).await
+    } else {
+        state.client_mutations.lock_client(&id).await
+    };
 
     // ------------------------------------------------------------------------
     // Validate request.
@@ -769,13 +776,22 @@ pub async fn update_client(
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _client_guard = _client_guard;
-        runtime.block_on(update_client_assignment(
-            state,
-            manager,
-            id,
-            existing_client,
-            request,
-        ))
+        runtime.block_on(async move {
+            let stops_keeping = request.keep_writeback == Some(false)
+                && existing_client.keep_writeback != Some(false);
+            let update = update_client_assignment(
+                state.clone(),
+                manager,
+                id.clone(),
+                existing_client,
+                request,
+            );
+            if stops_keeping {
+                update_stopping_persistence(&state, &id, update).await
+            } else {
+                update.await
+            }
+        })
     })
     .await
     .map_err(|error| {
@@ -786,6 +802,39 @@ pub async fn update_client(
             Value::Null,
         )
     })?
+}
+
+/// Run an update that turns a client's persistence off. Refused when the client
+/// has saved changes; when it turns out to have written until the update was
+/// stored, persistence is turned back on. The caller holds the client's
+/// mutation lock.
+pub(super) async fn update_stopping_persistence(
+    state: &AppState,
+    id: &str,
+    update: impl std::future::Future<Output = ApiResult<Json<Client>>>,
+) -> ApiResult<Json<Client>> {
+    use crate::application::client_groups::{refuse_saved_changes, verify_stopped, GroupError};
+    let group_error = super::client_groups::group_error;
+    refuse_saved_changes(state, id).await.map_err(group_error)?;
+    let result = update.await;
+    if result.is_err() {
+        if let Err(error) = client::restore_unverified_policy(&state.db_pool, Some(id)).await {
+            tracing::error!(client_id = %id, %error, "could not turn persistence back on after a failed update; the next lifecycle check does");
+        }
+        return result;
+    }
+    verify_stopped(state, id).await.map_err(|error| {
+        let refused = matches!(error, GroupError::SavedChanges(_));
+        let (status, Json(mut body)) = group_error(error);
+        if refused {
+            let message = body["message"].as_str().unwrap_or_default();
+            body["message"] = Value::from(format!(
+                "{message} Persistence stays on; any other changes in this request were saved."
+            ));
+        }
+        (status, Json(body))
+    })?;
+    result
 }
 
 fn client_master_reservation_conflict() -> (StatusCode, Json<Value>) {
@@ -988,6 +1037,7 @@ mod error_contract_tests {
         }
         super::AppState {
             server_builds: Default::default(),
+            health_cache: Default::default(),
             config: crate::config::RuntimeConfig::default(),
             client_mutations: crate::state::ClientMutationLocks::default(),
             settings: std::sync::Arc::new(tokio::sync::RwLock::new(

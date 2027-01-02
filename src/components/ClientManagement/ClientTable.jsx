@@ -3,6 +3,10 @@ import { TableVirtuoso } from "react-virtuoso";
 import { Search } from "lucide-react";
 import { useAppStore } from "../../store/useAppStore";
 import { useClientMetrics } from "@/hooks/useClientMetrics";
+import { Checkbox } from "@/components/ui/checkbox";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { clientGroupMap } from "@/lib/clientCsv";
+import ClientBulkActions from "./ClientBulkActions";
 import { Input } from "@/components/ui/input";
 import { FilterToggleGroup, NoMatchesState } from "@/components/ui/FilterToolbar";
 import { isOnlineStatus } from "@/lib/clientStatus";
@@ -63,24 +67,36 @@ const FILTERS = [
   { id: "offline", label: "Offline" },
 ];
 
-const ClientTable = ({ handleClientContextMenu, focusClient }) => {
-  const clients = useAppStore((state) => state.clients);
+const ClientTable = ({ handleClientContextMenu, focusClient, groups, refresh }) => {
+  const storedClients = useAppStore((state) => state.clients);
   const setClients = useAppStore((state) => state.setClients);
   const metricsMap = useClientMetrics();
+  // A reloaded list carries stored statuses. Showing those even once would
+  // drop a running client from the Online filter and close its open dialog.
+  const clients = useMemo(
+    () => (metricsMap ? syncClientStatuses(storedClients, metricsMap) : storedClients),
+    [storedClients, metricsMap],
+  );
   // The deep-linked client seeds the search box. The caller keys this
   // component on the focused client so a new link restarts from a clean view.
   const [query, setQuery] = useState(focusClient?.name ?? "");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [groupFilter, setGroupFilter] = useState("");
+  const [selected, setSelected] = useState(() => new Set());
+  const [previousClients, setPreviousClients] = useState(clients);
+  if (clients !== previousClients) {
+    setPreviousClients(clients);
+    if (selected.size) {
+      const remaining = new Set(clients.filter(({ id }) => selected.has(id)).map(({ id }) => id));
+      if (remaining.size !== selected.size) setSelected(remaining);
+    }
+  }
+  const memberships = useMemo(() => clientGroupMap(groups ?? []), [groups]);
   const scrollParent = document.getElementById("main-content");
 
   useEffect(() => {
-    if (!metricsMap) return;
-
-    const updatedClients = syncClientStatuses(clients, metricsMap);
-    if (updatedClients !== clients) {
-      setClients(updatedClients);
-    }
-  }, [clients, metricsMap, setClients]);
+    if (clients !== storedClients) setClients(clients);
+  }, [clients, storedClients, setClients]);
 
   const shownClients = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -88,11 +104,30 @@ const ClientTable = ({ handleClientContextMenu, focusClient }) => {
       const online = isOnlineStatus(client.status);
       if (statusFilter === "online" && !online) return false;
       if (statusFilter === "offline" && online) return false;
+      if (groups && groupFilter && (memberships.get(client.id)?.id ?? "none") !== groupFilter) return false;
       if (!needle) return true;
       return [client.name, client.mac, client.ip, client.master]
         .some((value) => String(value ?? "").toLowerCase().includes(needle));
     });
-  }, [clients, query, statusFilter]);
+  }, [clients, query, statusFilter, groups, groupFilter, memberships]);
+
+  const selection = shownClients.filter(({ id }) => selected.has(id));
+  const allShown = shownClients.length > 0 && selection.length === shownClients.length;
+  const setChecked = (items, checked) => setSelected((previous) => {
+    const next = new Set(previous);
+    for (const { id } of items) {
+      if (checked) next.add(id);
+      else next.delete(id);
+    }
+    return next;
+  });
+  const selectAll = {
+    checked: allShown,
+    indeterminate: !allShown && selection.length > 0,
+    disabled: !shownClients.length,
+    onCheckedChange: () => setChecked(shownClients, !allShown),
+    "aria-label": "Select all shown clients",
+  };
 
   return (
     <div className="table-panel">
@@ -107,6 +142,15 @@ const ClientTable = ({ handleClientContextMenu, focusClient }) => {
             className="h-11 rounded-lg border-border/80 bg-background pl-9 text-[12px] shadow-none xl:h-9"
           />
         </div>
+        {groups && (
+          <div className="sm:w-48">
+            <NativeSelect aria-label="Filter clients by group" value={groupFilter} onChange={(event) => setGroupFilter(event.target.value)}>
+              <NativeSelectOption value="">All groups</NativeSelectOption>
+              <NativeSelectOption value="none">No group</NativeSelectOption>
+              {groups.map(({ id, name }) => <NativeSelectOption key={id} value={id}>{name}</NativeSelectOption>)}
+            </NativeSelect>
+          </div>
+        )}
         <FilterToggleGroup
           label="Client status"
           options={FILTERS}
@@ -115,6 +159,12 @@ const ClientTable = ({ handleClientContextMenu, focusClient }) => {
           count={{ shown: shownClients.length, total: clients.length }}
         />
       </div>
+
+      <label className="flex min-h-11 cursor-pointer items-center gap-3 border-b px-4 text-sm xl:hidden">
+        <Checkbox {...selectAll} /> Select all shown clients
+      </label>
+      <ClientBulkActions selection={selection} hiddenCount={selected.size - selection.length}
+        groups={groups} memberships={memberships} onClear={() => setSelected(new Set())} refresh={refresh} />
 
       {/* The table keeps a minimum width on wide layouts; scroll it sideways
           instead of letting the panel clip the actions column. */}
@@ -125,20 +175,23 @@ const ClientTable = ({ handleClientContextMenu, focusClient }) => {
           <NoMatchesState
             className="h-full p-8"
             title="No clients match this view"
-            hint="Try a different status filter or clear the search term."
+            hint="Change the filters or clear the search term."
           />
         ) : (
           scrollParent && (
             <TableVirtuoso
               customScrollParent={scrollParent}
               data={shownClients}
+              computeItemKey={(_, client) => client.id}
               context={{ handleClientContextMenu }}
               components={VirtuosoTableComponents}
-              fixedHeaderContent={() => <ClientTableHeader fixed />}
+              fixedHeaderContent={() => <ClientTableHeader fixed selectAll={selectAll} />}
               itemContent={(_, client) => (
                 <ClientTableRow
                   client={client}
                   clientMetrics={metricsMap?.[client.ip] || null}
+                  selected={selected.has(client.id)}
+                  onSelectedChange={(checked) => setChecked([client], checked)}
                   onMoreActions={handleClientContextMenu}
                 />
               )}

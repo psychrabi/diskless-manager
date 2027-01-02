@@ -40,6 +40,15 @@ fn boot_reservation(
 #[error("{0}")]
 pub struct ClientIdentityTaken(String);
 
+/// Another client already boots the image itself. Two machines cannot write to
+/// one disk, so the image has to be assigned through a snapshot.
+#[derive(Debug, thiserror::Error)]
+#[error("Image '{image}' is already used without a snapshot by client '{client}'. Only one client can use an image directly; choose a snapshot of it instead.")]
+pub struct DirectImageInUse {
+    image: String,
+    client: String,
+}
+
 fn pending_test_client_is_unprovisioned(client: &Client) -> bool {
     client.master == "pending"
         && client.snapshot.is_none()
@@ -265,14 +274,22 @@ impl ProvisioningService {
 
         let _master_guard = match &storage_spec.source {
             StorageSource::ExistingVolume(dataset) => {
-                Some(self.images.lock_direct_assignment(dataset).await?)
+                let guard = self.images.lock_direct_assignment(dataset).await?;
+                if let Some(client) = self.clients.direct_image_user(dataset).await? {
+                    return Err(DirectImageInUse {
+                        image: dataset.clone(),
+                        client,
+                    }
+                    .into());
+                }
+                Some(guard)
             }
             _ => None,
         };
         storage_spec.client_id = client.id.to_string();
-        let storage = self
+        let (storage, baseline) = self
             .storage
-            .create_client_storage(&storage_spec)
+            .create_measured_client_storage(&storage_spec, client.keep_writeback)
             .with_context(|| format!("failed to provision storage for client '{}'", client.name))?;
 
         client.block_store = Some(storage.backstore().to_string());
@@ -320,7 +337,11 @@ impl ProvisioningService {
             };
         }
 
-        if let Err(error) = self.clients.insert(&client).await {
+        if let Err(error) = self
+            .clients
+            .insert_measured(&client, baseline.as_ref())
+            .await
+        {
             let boot_rollback = self.boot.remove(&reservation).await.err();
             let storage_rollback = self.storage.destroy_client_storage(&storage).err();
             let mut message = format!("failed to persist provisioned client: {error}");
@@ -710,6 +731,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn an_image_another_client_boots_directly_is_refused_with_the_reason() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, enabled, created_at, updated_at) VALUES ('a', 'OTHER-PC', '02:00:00:00:00:01', '192.0.2.9', 'tank/win11', 1, '', '')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The fakes fail the test when any storage is touched.
+        let service = ProvisioningService::new(
+            Arc::new(StorageService::new(
+                Arc::new(UnexpectedImageBackend),
+                Arc::new(UnexpectedIscsi),
+            )),
+            ClientRepository::new(pool.clone()),
+            ImageService::new(
+                crate::persistence::repositories::image::ImageRepository::new(pool.clone()),
+            ),
+            Arc::new(UnexpectedBootPublisher),
+        );
+        let (request, spec) = request_and_spec();
+        let error = service
+            .create_client(request, spec, "192.168.1.250")
+            .await
+            .unwrap_err();
+        assert!(error.is::<DirectImageInUse>(), "{error:#}");
+        let message = error.to_string();
+        assert!(
+            message.contains("tank/win11") && message.contains("OTHER-PC"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

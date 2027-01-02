@@ -74,9 +74,16 @@ pub async fn run() -> anyhow::Result<()> {
     let api_server = crate::api::server::ApiServer::new(api_state, addr)
         .bind()
         .await?;
+    let (background_shutdown_tx, background_shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_ip = state.settings.read().await.server.ip_address.clone();
+    let https_task = tokio::spawn(crate::api::tls::run(
+        api_server.router(),
+        state.data_dir.clone(),
+        server_ip,
+        background_shutdown_rx.clone(),
+    ));
     let (api_shutdown_tx, api_shutdown_rx) = tokio::sync::oneshot::channel();
     let api_task = tokio::spawn(api_server.serve_with_shutdown(api_shutdown_rx));
-    let (background_shutdown_tx, background_shutdown_rx) = tokio::sync::watch::channel(false);
     let lifecycle_task = tokio::spawn(crate::application::client_lifecycle::run(
         state.clone(),
         background_shutdown_rx.clone(),
@@ -148,8 +155,12 @@ pub async fn run() -> anyhow::Result<()> {
 
     // Open WebSocket dashboards can delay hyper's graceful shutdown. Bound the
     // wait so a slow client cannot keep the process alive indefinitely.
-    match tokio::time::timeout(Duration::from_secs(30), api_task).await {
-        Ok(result) => {
+    let listeners = async { tokio::join!(api_task, https_task) };
+    match tokio::time::timeout(Duration::from_secs(30), listeners).await {
+        Ok((result, https_result)) => {
+            if let Err(error) = https_result {
+                tracing::error!("HTTPS server task failed: {error}");
+            }
             result.map_err(|error| anyhow::anyhow!("API server task failed: {error}"))??;
         }
         Err(_) => warn!("API server did not stop within 30s; exiting"),

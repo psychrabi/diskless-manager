@@ -2,7 +2,7 @@
 use crate::{
     application::{image_service::Publication, saved_network_cards},
     core::image::CreateImageRequest,
-    domain::{Client, InstallerProfile},
+    domain::{Client, InstallerProfile, WindowsProfile},
     infrastructure::iscsi::{ChapCredentials, IscsiLunSpec, IscsiTargetSpec},
     infrastructure::pxe::{
         installation::{self, RenderContext},
@@ -20,7 +20,10 @@ use sha2::{Digest, Sha256};
 use std::{net::IpAddr, path::PathBuf};
 use uuid::Uuid;
 
+mod windows_profiles;
 mod winpe_assets;
+
+pub(crate) use windows_profiles::WindowsProfiles;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +63,9 @@ pub struct CreateInstallation {
     pub password_hash: Option<String>,
     #[serde(default)]
     pub profile: Option<InstallerProfile>,
+    /// A new Windows installation only: answers to its first-run questions.
+    #[serde(default)]
+    pub windows_profile: Option<WindowsProfile>,
     /// Nobody sits at the client, so WinPE starts without its operator window.
     #[serde(skip)]
     pub unattended: bool,
@@ -175,6 +181,8 @@ fn shared_driver_revision_id(session_config: &str) -> Result<Option<String>> {
 
 /// Snapshot an automatically assigned image gets when it has none to boot from.
 const PUBLISHED_SNAPSHOT: &str = "installed";
+/// Time for the client monitor to notice, after a server restart, that a client is off.
+const FIRST_BOOT_STATUS_DELAY: Duration = Duration::minutes(2);
 
 fn serviced_snapshot_name(revision_id: &str) -> Result<String> {
     let compact_id = revision_id.replace('-', "");
@@ -214,13 +222,14 @@ fn saved_card_manifest(
         .into_iter()
         .map(|selected| selected.driver_id)
         .collect::<Vec<_>>();
-    let boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
+    let mut boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
         catalog,
         &packages,
         &[card.nic.hardware_ids],
         std::slice::from_ref(&card.nic.instance_id),
         crate::infrastructure::pxe::BootNicIdentitySource::LiveWinPe,
     )?;
+    boot_arm.boot_driver_inf_sha256 = Some(card.nic.inf_sha256.clone());
     let bundle = if packages.is_empty() {
         None
     } else {
@@ -337,7 +346,17 @@ impl InstallationService {
                 }
             }
         }
-        Ok(())
+        // Normally its own task ends such a session. This one waits for it, and
+        // takes over if a storage query failed in between.
+        for id in self.repository.expired_first_boots().await? {
+            self.resume_saving(id);
+        }
+        // Covers every other way a session can stop needing its password.
+        self.state
+            .application
+            .windows_profiles
+            .forget_finished(&self.repository)
+            .await
     }
     async fn cleanup_published(&self, id: &str) -> Result<()> {
         let initial = self
@@ -494,6 +513,182 @@ impl InstallationService {
         if let Err(error) = saved {
             tracing::warn!(session_id = %session.id, error = %format_args!("{error:#}"), "could not save the network cards of the image");
         }
+    }
+
+    /// Make the disk of a verified first boot the image, and only then publish it.
+    ///
+    /// The draft was saved before that boot and still holds the answer file
+    /// with the account password. Every step is recorded, and the image stays a
+    /// private draft until the old draft is gone, so a stopped server or a failed
+    /// step never exposes it. The caller holds the client's mutation lock.
+    async fn finish_first_boot(&self, id: &str) -> Result<()> {
+        let result = async {
+            let session = self
+                .repository
+                .get(id)
+                .await?
+                .context("installation session does not exist")?;
+            if session.first_boot_state.is_none() {
+                // Finished while this task waited for the lock.
+                return Ok(());
+            }
+            if session.first_boot_state.as_deref() == Some("shutting_down")
+                && !self
+                    .detach_first_boot(&session, FIRST_BOOT_STATUS_DELAY)
+                    .await?
+            {
+                return Ok(());
+            }
+            self.take_over_first_boot(id).await
+        }
+        .await;
+        if let Err(error) = &result {
+            tracing::warn!(session_id = %id, error = %format_args!("{error:#}"), "the first boot is not published yet");
+            self.repository
+                .record_save_error(id, "The verified Windows disk could not replace the draft yet, so the image stays private. Retry continues where it stopped.")
+                .await?;
+        }
+        result
+    }
+
+    /// Wait for Windows to shut down by itself and remove its targets. Returns
+    /// false after recording a failure when it is still running at the deadline.
+    /// A client found off later still passes: the offline check of the disk, not
+    /// the deadline, keeps an unclean one from being published. `status_delay` allows for a client status that is
+    /// older than this server process.
+    async fn detach_first_boot(
+        &self,
+        session: &InstallationSession,
+        status_delay: Duration,
+    ) -> Result<bool> {
+        let deadline = session
+            .phase_deadline
+            .as_deref()
+            .context("shutdown deadline is missing")?
+            .parse::<chrono::DateTime<Utc>>()?
+            .max(Utc::now() + status_delay);
+        let mut targets = vec![session.target_iqn.clone()];
+        targets.extend(session.verification_target_iqn.clone());
+        loop {
+            let mut active = false;
+            for target in targets.clone() {
+                active |= tokio::task::spawn_blocking(move || {
+                    crate::infrastructure::iscsi::target_has_active_sessions(&target)
+                })
+                .await??;
+            }
+            if !active && !self.client(&session.client_id).await?.is_online() {
+                break;
+            }
+            if Utc::now() >= deadline {
+                // Recorded before the build machine is switched off.
+                self.repository
+                    .fail_first_boot(session, "Windows did not shut down after its first boot, so its disk is not published. Power the client off, then retry: the first boot starts again from the saved draft.")
+                    .await?;
+                return Ok(false);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        for target in targets {
+            let storage = self.state.application.storage.clone();
+            tokio::task::spawn_blocking(move || storage.remove_owned_session_target(&target))
+                .await?
+                .context("failed to remove a target of the first boot")?;
+        }
+        Ok(true)
+    }
+
+    /// The steps of [`Self::finish_first_boot`] after the client is detached.
+    async fn take_over_first_boot(&self, id: &str) -> Result<()> {
+        let images = &self.state.application.images;
+        let load = || async {
+            self.repository
+                .get(id)
+                .await?
+                .context("installation session does not exist")
+        };
+        let mut session = load().await?;
+        let draft_id = session
+            .draft_image_id
+            .clone()
+            .context("draft image is missing")?;
+        let draft = images.get(&draft_id).await?;
+        let origin = session
+            .verification_snapshot
+            .clone()
+            .context("verification snapshot is missing")?;
+        if session.first_boot_state.as_deref() == Some("shutting_down") {
+            let candidate = session
+                .verification_image_id
+                .as_deref()
+                .context("the verified Windows disk is missing")?;
+            let candidate = images.get(candidate).await?;
+            if let Err(error) = images.verify_first_boot(&candidate.name).await {
+                tracing::warn!(session_id = %id, error = %format_args!("{error:#}"), "the disk of the first boot cannot be published");
+                let message = if error
+                    .is::<crate::infrastructure::pxe::windows_first_boot::AnswerFileLeftAlone>(
+                ) {
+                    "Windows has or used an answer file in a place that the cleanup does not touch, probably from the installation media. It could hold the account password, so the disk is not published. Retrying this draft fails again: clear the recovery and start a new installation from different media."
+                } else {
+                    "The disk of the first boot was not shut down cleanly, still holds its answer file, or could not be checked, so it is not published. Retry starts the first boot again from the saved draft."
+                };
+                return self.repository.fail_first_boot(&session, message).await;
+            }
+            let (retired, guid) = images
+                .plan_retirement(&draft.name, PUBLISHED_SNAPSHOT)
+                .await?;
+            self.repository
+                .begin_first_boot_adoption(id, &retired, &guid)
+                .await?;
+            session = load().await?;
+        }
+        let (retired, guid) = session
+            .retired_volume
+            .clone()
+            .zip(session.retired_volume_guid.clone())
+            .context("the identity of the replaced draft is missing")?;
+        if session.first_boot_state.as_deref() == Some("adopting") {
+            // Without a candidate, an earlier attempt completed the adoption.
+            if let Some(candidate_id) = session.verification_image_id.as_deref() {
+                let candidate = images.get(candidate_id).await?;
+                if let Publication::Refused(reason) = images
+                    .publish_replacing(
+                        &draft_id,
+                        &origin,
+                        &candidate.name,
+                        PUBLISHED_SNAPSHOT,
+                        Some(&guid),
+                    )
+                    .await?
+                {
+                    let unchanged = images
+                        .is_clone_of(&candidate.name, &format!("{}@{origin}", draft.name))
+                        .await?
+                        && !images.retired_volume_remains(&retired, &guid).await?;
+                    ensure!(
+                        unchanged,
+                        "the image could not take over the verified Windows disk: {reason}"
+                    );
+                    tracing::warn!(session_id = %id, "the draft could not take over the verified disk: {reason}");
+                    return self
+                        .repository
+                        .fail_first_boot(&session, "The image could not take over the verified Windows disk. Retry starts the first boot again from the saved draft.")
+                        .await;
+                }
+                images
+                    .delete_published_cleanup_image(id, candidate_id, "verifying")
+                    .await?;
+            }
+            self.repository.record_first_boot_adopted(id).await?;
+        }
+        images
+            .discard_replaced_draft(&draft, &origin, &retired, &guid)
+            .await?;
+        images
+            .publish_first_boot(id, &draft_id, PUBLISHED_SNAPSHOT)
+            .await?;
+        self.resume_published_cleanup(id.to_owned());
+        Ok(())
     }
 
     /// Add a verified adaptation to its source image and drop the draft. When
@@ -663,6 +858,9 @@ impl InstallationService {
     ) -> Result<serde_json::Value> {
         validate_request(&request)?;
         let client = self.client(client_id).await?;
+        if let Some(profile) = &request.windows_profile {
+            return Ok(json!({ "files": { "unattend.xml": profile.answer_file_preview() } }));
+        }
         let settings = self.state.settings.read().await.clone();
         let session = InstallationSession {
             id: "preview".into(),
@@ -683,7 +881,9 @@ impl InstallationService {
             "ubuntu" => &["user-data", "meta-data"],
             "rhel" | "fedora" => &["ks.cfg"],
             "debian" => &["preseed.cfg"],
-            _ => anyhow::bail!("preview is available only for unattended Linux recipes"),
+            _ => anyhow::bail!(
+                "preview is available only for unattended Linux recipes and Windows profiles"
+            ),
         };
         let mut files = serde_json::Map::new();
         for asset in assets {
@@ -955,6 +1155,7 @@ impl InstallationService {
             token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             config_json: json!({"username":request.username,"password_hash":request.password_hash,
                 "profile":request.profile.as_ref(),
+                "windows_profile":request.windows_profile.as_ref(),
                 "windows_image_index":request.windows_image_index,
                 "capture_windows":request.capture_windows, "raw_capture_source":request.raw_capture_source, "raw_capture_sparse":request.raw_capture_sparse, "adapt_existing":source.is_some() || super_session.is_some(), "super_client_id":request.super_client_id, "super_verify_only":request.super_verify_only, "super_session_id":super_session.as_ref().map(|s| &s.id), "super_image_id":super_image.as_ref().map(|image| &image.id), "source_image_id":source.as_ref().map(|image| &image.id),
                 "source_image_name":source.as_ref().map(|image| &image.name), "source_snapshot":request.source_snapshot,
@@ -1186,6 +1387,12 @@ impl InstallationService {
                 )
                 .await?;
             return Err(error).context("failed to create verified installer target");
+        }
+        if let Some(profile) = request.windows_profile {
+            self.state
+                .application
+                .windows_profiles
+                .remember(&id_value, profile);
         }
         let state = if kind == "manual" {
             "manual"
@@ -1621,6 +1828,7 @@ impl InstallationService {
                     "Installer acknowledged completed installation and adaptation",
                 )
                 .await?;
+            self.state.application.windows_profiles.forget(id);
             let service = self.clone();
             let session_id = id.to_owned();
             tokio::spawn(async move {
@@ -1649,7 +1857,11 @@ impl InstallationService {
                 },
                 &r.message,
             )
-            .await
+            .await?;
+        if r.state == "failed" {
+            self.state.application.windows_profiles.forget(id);
+        }
+        Ok(())
     }
 
     async fn save_after_installer(&self, id: &str) -> Result<()> {
@@ -1663,6 +1875,9 @@ impl InstallationService {
             .client_mutations
             .lock_client_and_resource(&initial.client_id, "verified-image-factory")
             .await;
+        if initial.first_boot_state.is_some() {
+            return self.finish_first_boot(id).await;
+        }
         let result = self.save_after_installer_locked(id).await;
         if result.is_err() {
             self.repository.record_save_error(id, "Draft save or verification-target preparation failed; resources remain reserved").await?;
@@ -1919,7 +2134,9 @@ impl InstallationService {
                 )
                 .await;
         }
-        self.repository.transition(&s,"cancelled",s.progress,"Boot credentials revoked; power off client before closing recovery. A running installer cannot be remotely stopped.").await
+        self.repository.transition(&s,"cancelled",s.progress,"Boot credentials revoked; power off client before closing recovery. A running installer cannot be remotely stopped.").await?;
+        self.state.application.windows_profiles.forget(id);
+        Ok(())
     }
     pub async fn retry(&self, id: &str) -> Result<()> {
         let s = self
@@ -1942,7 +2159,9 @@ impl InstallationService {
         if s.legacy || s.kind != "factory" {
             self.ensure_assigned_volume_unmounted(&client).await?;
         }
-        if s.state == "saving" {
+        if s.first_boot_state.is_some() {
+            // Continues where it stopped, with its own deadline.
+        } else if s.state == "saving" {
             self.repository.refresh_save_deadline(id).await?;
         } else {
             ensure!(
@@ -2104,6 +2323,13 @@ impl InstallationService {
             "install.ps1" if s.recipe == "windows" && !s.raw_capture_pending() => {
                 context.windows_script()
             }
+            // The only response that carries the account password.
+            "unattend.xml" if s.recipe == "windows" && s.has_windows_profile() => self
+                .state
+                .application
+                .windows_profiles
+                .answer_file(&s.id)
+                .context("the Windows profile is no longer available")?,
             "linux-finalize.sh"
                 if matches!(s.recipe.as_str(), "ubuntu" | "rhel" | "fedora" | "debian") =>
             {
@@ -2236,13 +2462,16 @@ impl InstallationService {
                     .map(|selected| selected.driver_id)
                     .collect::<Vec<_>>()
             };
-            let boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
+            let mut boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
                 &catalog,
                 &package_ids,
                 &boot_nic_groups,
                 &boot_nic_instances,
                 crate::infrastructure::pxe::BootNicIdentitySource::LiveWinPe,
             )?;
+            // Windows cannot read back paged-out memory while the network disk
+            // is not reachable, and stops with a blue screen.
+            boot_arm.clear_paging_files = true;
             let bundle = if package_ids.is_empty() {
                 None
             } else {
@@ -2531,6 +2760,18 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
                 && r.super_client_id.is_none()),
         "a Windows edition can be chosen only for a new Windows installation"
     );
+    if let Some(profile) = &r.windows_profile {
+        ensure!(
+            r.recipe == "windows"
+                && !r.capture_windows
+                && r.raw_capture_source.is_none()
+                && r.source_image_id.is_none()
+                && r.source_snapshot.is_none()
+                && r.super_client_id.is_none(),
+            "a Windows profile can be used only for a new Windows installation"
+        );
+        profile.validate()?;
+    }
     if r.capture_windows {
         ensure!(
             r.recipe == "windows" && r.media_id.is_empty()
@@ -2696,6 +2937,9 @@ fn validate_request(r: &CreateInstallation) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        application::image_service::publication_tests::FakeZfs, infrastructure::image::ImageBackend,
+    };
 
     #[test]
     fn revision_requires_the_inventory_pci_location_even_for_identical_nics() {
@@ -2906,6 +3150,7 @@ mod tests {
             username: Some("operator".into()),
             password_hash: Some(format!("$6$salt${}", "a".repeat(86))),
             profile: None,
+            windows_profile: None,
             shared_boot_nic_groups: None,
             expected_boot_nic_instance: None,
             shared_boot_driver_ids: None,
@@ -3105,12 +3350,21 @@ mod tests {
 
     /// A published adaptation whose draft still has to reach its source image.
     async fn published_adaptation() -> (InstallationService, InstallationSession) {
+        let (service, session, _) = published_adaptation_on().await;
+        (service, session)
+    }
+
+    async fn published_adaptation_on() -> (
+        InstallationService,
+        InstallationSession,
+        std::sync::Arc<FakeZfs>,
+    ) {
         let mut state = test_state().await;
         let mut application = crate::application::ApplicationServices::new(state.db_pool.clone());
-        application.images =
+        let (images, zfs) =
             crate::application::image_service::publication_tests::fixture(state.db_pool.clone())
-                .await
-                .0;
+                .await;
+        application.images = images;
         state.application = std::sync::Arc::new(application);
         session_row(&state, "verifying", "2999-01-01T00:00:00Z").await;
         // Listing the catalog parses every image, so the shared row needs real times.
@@ -3125,7 +3379,7 @@ mod tests {
             .unwrap();
         let service = InstallationService::new(state);
         let session = service.repository.get("session-a").await.unwrap().unwrap();
-        (service, session)
+        (service, session, zfs)
     }
 
     #[tokio::test]
@@ -3162,5 +3416,640 @@ mod tests {
         assert_eq!(stored.published_image_id.as_deref(), Some("draft"));
         assert_eq!(stored.image_name.as_deref(), Some("pool/draft"));
         assert_eq!(session.published_image_id.as_deref(), Some("draft"));
+    }
+
+    const PROFILE_PASSWORD: &str = "synthetic<&>password";
+
+    fn windows_request(changes: serde_json::Value) -> CreateInstallation {
+        let mut request = json!({"recipe":"windows", "media_id":"windows-iso",
+            "image_name":"image", "size_gb":64, "confirm_erase":true,
+            "windows_profile": {"username":"lab", "password":PROFILE_PASSWORD,
+                "locale":"en-US", "input_locale":"en-US", "timezone":"UTC"}});
+        for (key, value) in changes.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        serde_json::from_value(request).unwrap()
+    }
+
+    #[test]
+    fn a_windows_profile_is_accepted_only_for_a_new_windows_installation() {
+        validate_request(&windows_request(json!({}))).unwrap();
+        for changes in [
+            json!({"recipe":"interactive", "image_name":null}),
+            json!({"recipe":"ubuntu"}),
+            json!({"recipe":"rhel"}),
+            json!({"capture_windows":true, "media_id":""}),
+            json!({"raw_capture_source":"nvme-eui.0025380000000000"}),
+            json!({"source_image_id":"image", "source_snapshot":"gold",
+                "publish_snapshot":"next", "image_name":null, "size_gb":null}),
+            json!({"super_client_id":"owner", "image_name":null, "size_gb":null}),
+            json!({"super_client_id":"owner", "super_verify_only":true, "media_id":"",
+                "image_name":null, "size_gb":null}),
+        ] {
+            let error = validate_request(&windows_request(changes.clone())).unwrap_err();
+            assert!(
+                error.to_string().contains("only for a new Windows"),
+                "{changes}: {error}"
+            );
+        }
+        let mut invalid = windows_request(json!({}));
+        invalid.windows_profile.as_mut().unwrap().locale = "english".into();
+        assert!(validate_request(&invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_windows_preview_hides_the_password() {
+        let state = test_state().await;
+        sqlx::query("UPDATE clients SET created_at=?1, updated_at=?1")
+            .bind(Utc::now().to_rfc3339())
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let service = InstallationService::new(state);
+        let preview = service
+            .preview("client-a", windows_request(json!({})))
+            .await
+            .unwrap();
+        let file = preview["files"]["unattend.xml"].as_str().unwrap();
+        assert!(file.contains("<Value>[password hidden]</Value>"));
+        assert!(!preview.to_string().contains("synthetic"));
+        assert!(service
+            .preview("client-a", windows_request(json!({"windows_profile":null})))
+            .await
+            .is_err());
+    }
+
+    /// An installing session with a profile, whose draft `pool/windows` was
+    /// saved as snapshot `installed`.
+    async fn profile_session() -> InstallationService {
+        profile_session_on().await.0
+    }
+
+    async fn profile_session_on() -> (InstallationService, std::sync::Arc<FakeZfs>) {
+        let (service, _, zfs) = published_adaptation_on().await;
+        let token = "a".repeat(64);
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE clients SET created_at=?1, updated_at=?1, pxe_mode='uefi'")
+            .bind(&now)
+            .execute(&service.state.db_pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE installer_media SET created_at=?1, updated_at=?1")
+            .bind(&now)
+            .execute(&service.state.db_pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE installation_sessions SET state='installing', token=?, updated_at=?, draft_image_id='source', published_image_id=NULL, expected_bytes=21474836480, config_json=?")
+            .bind(&token)
+            .bind(&now)
+            .bind(json!({"windows_profile": windows_request(json!({})).windows_profile}).to_string())
+            .execute(&service.state.db_pool)
+            .await
+            .unwrap();
+        service.state.application.windows_profiles.remember(
+            "session-a",
+            windows_request(json!({})).windows_profile.unwrap(),
+        );
+        (service, zfs)
+    }
+
+    async fn answer_file(service: &InstallationService) -> Result<String> {
+        let (body, _) = service
+            .payload(
+                "session-a",
+                &"a".repeat(64),
+                "192.0.2.10".parse().unwrap(),
+                "unattend.xml",
+            )
+            .await?;
+        let bytes = axum::body::to_bytes(body, 64 * 1024).await?;
+        Ok(String::from_utf8(bytes.to_vec())?)
+    }
+
+    fn holds_password(service: &InstallationService) -> bool {
+        service
+            .state
+            .application
+            .windows_profiles
+            .answer_file("session-a")
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn only_the_running_installer_can_read_the_answer_file() {
+        let service = profile_session().await;
+        let file = answer_file(&service).await.unwrap();
+        assert!(file.contains("<Value>synthetic&lt;&amp;&gt;password</Value>"));
+        // WinPE may restart and ask again.
+        answer_file(&service).await.unwrap();
+        for (token, ip) in [
+            ("b".repeat(64), "192.0.2.10"),
+            ("a".repeat(64), "192.0.2.99"),
+        ] {
+            assert!(service
+                .payload("session-a", &token, ip.parse().unwrap(), "unattend.xml")
+                .await
+                .is_err());
+        }
+
+        let session = service.repository.get("session-a").await.unwrap().unwrap();
+        assert!(session.has_windows_profile());
+        assert!(!session.config_json.contains("synthetic"));
+        let listed = serde_json::to_string(&session).unwrap();
+        assert!(!listed.contains("synthetic"), "{listed}");
+
+        service
+            .state
+            .application
+            .windows_profiles
+            .forget("session-a");
+        let error = answer_file(&service).await.unwrap_err();
+        assert!(error.to_string().contains("no longer available"));
+    }
+
+    #[tokio::test]
+    async fn the_password_is_forgotten_when_the_installer_stops() {
+        let service = profile_session().await;
+        service.cancel("session-a").await.unwrap();
+        assert!(!holds_password(&service), "cancel");
+
+        for state in ["installing", "failed", "installed"] {
+            let service = profile_session().await;
+            service
+                .report(
+                    "session-a",
+                    &"a".repeat(64),
+                    "192.0.2.10".parse().unwrap(),
+                    InstallationReport {
+                        state: state.into(),
+                        progress: 50,
+                        message: "report".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(holds_password(&service), state == "installing", "{state}");
+        }
+
+        let service = profile_session().await;
+        service.sweep_deadlines().await.unwrap();
+        assert!(holds_password(&service), "a running installer keeps it");
+        sqlx::query("UPDATE installation_sessions SET phase_deadline='2000-01-01T00:00:00Z'")
+            .execute(&service.state.db_pool)
+            .await
+            .unwrap();
+        service.sweep_deadlines().await.unwrap();
+        assert!(!holds_password(&service), "expiry");
+    }
+
+    /// `pool/windows` is the private draft, saved as `factory-1` before the
+    /// first boot, and `pool/draft` the disk that is booting.
+    async fn booting_first_time() -> (InstallationService, std::sync::Arc<FakeZfs>) {
+        let (service, backend) = profile_session_on().await;
+        let pool = &service.state.db_pool;
+        let images = &service.state.application.images;
+        images.create_snapshot("source", "factory-1").await.unwrap();
+        sqlx::query("DELETE FROM images WHERE id = 'installed'")
+            .execute(pool)
+            .await
+            .unwrap();
+        backend
+            .destroy_snapshot("pool/windows", "installed")
+            .unwrap();
+        backend
+            .clone_image("pool/windows@factory-1", "pool/draft")
+            .unwrap();
+        sqlx::query("UPDATE images SET status=CASE WHEN id='source' THEN 'draft' ELSE 'verifying' END WHERE id IN ('source','draft') OR name='factory-1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE installation_sessions SET state='verifying', verification_image_id='draft', verification_snapshot='factory-1', verification_target_iqn='iqn.test:verify'")
+            .execute(pool)
+            .await
+            .unwrap();
+        (service, backend)
+    }
+
+    /// The boot was reported, and Windows is shutting down.
+    async fn finished_first_boot() -> (InstallationService, std::sync::Arc<FakeZfs>) {
+        let (service, backend) = booting_first_time().await;
+        let session = stored(&service).await;
+        service
+            .repository
+            .begin_first_boot_takeover(&session, &json!({"client_id":"client-a"}), "Booted")
+            .await
+            .unwrap();
+        (service, backend)
+    }
+
+    async fn stored(service: &InstallationService) -> InstallationSession {
+        service.repository.get("session-a").await.unwrap().unwrap()
+    }
+
+    async fn assert_private(service: &InstallationService, when: &str) {
+        let images = &service.state.application.images;
+        assert_eq!(
+            images.get("source").await.unwrap().status,
+            "draft",
+            "{when}"
+        );
+        let listed = images.list().await.unwrap();
+        assert!(
+            listed
+                .iter()
+                .all(|image| image.id == "image-a" && image.parent_id.is_none()),
+            "{when}: {:?}",
+            listed.iter().map(|image| &image.name).collect::<Vec<_>>()
+        );
+        assert!(
+            images.create_snapshot("source", "early").await.is_err(),
+            "{when}"
+        );
+        let session = stored(service).await;
+        assert_eq!(session.state, "saving", "{when}");
+        assert_eq!(session.published_image_id, None, "{when}");
+        assert!(session.closed_at.is_none(), "{when}");
+    }
+
+    async fn assert_published(service: &InstallationService, zfs: &FakeZfs, when: &str) {
+        let images = &service.state.application.images;
+        assert_eq!(
+            images.get("source").await.unwrap().status,
+            "ready",
+            "{when}"
+        );
+        let snapshots = images.snapshots("source").await.unwrap();
+        let snapshots: Vec<_> = snapshots
+            .iter()
+            .map(|s| (s.name.as_str(), s.status.as_str()))
+            .collect();
+        assert_eq!(snapshots, [(PUBLISHED_SNAPSHOT, "ready")], "{when}");
+        for gone in [
+            "pool/draft",
+            "pool/windows-retired-installed",
+            "pool/windows@factory-1",
+        ] {
+            assert!(!zfs.exists(gone).unwrap(), "{when}: {gone}");
+        }
+        assert_eq!(zfs.receives(), 1, "{when}");
+        let session = stored(service).await;
+        assert_eq!(session.state, "published", "{when}");
+        assert_eq!(
+            session.published_image_id.as_deref(),
+            Some("source"),
+            "{when}"
+        );
+        assert_eq!(session.first_boot_state, None, "{when}");
+        assert_eq!(session.retired_volume, None, "{when}");
+    }
+
+    #[tokio::test]
+    async fn a_first_boot_taken_over_after_any_interruption_is_published_once() {
+        for done in 0..=7 {
+            let when = format!("stopped after step {done}");
+            let (service, zfs) = finished_first_boot().await;
+            let images = &service.state.application.images;
+            let (retired, guid) = images
+                .plan_retirement("pool/windows", PUBLISHED_SNAPSHOT)
+                .await
+                .unwrap();
+            zfs.keep_retired
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if done >= 1 {
+                service
+                    .repository
+                    .begin_first_boot_adoption("session-a", &retired, &guid)
+                    .await
+                    .unwrap();
+            }
+            if done >= 2 {
+                zfs.create_snapshot("pool/draft", PUBLISHED_SNAPSHOT)
+                    .unwrap();
+            }
+            if done >= 3 {
+                // Storage has changed, but its snapshot is not recorded yet.
+                zfs.adopt_clone_release(
+                    "pool/windows@factory-1",
+                    "pool/draft@installed",
+                    "pool/windows@installed",
+                    Some(&guid),
+                )
+                .unwrap();
+            }
+            if done >= 4 {
+                images
+                    .publish_into_source("source", "factory-1", "pool/draft", PUBLISHED_SNAPSHOT)
+                    .await
+                    .unwrap();
+            }
+            if done >= 5 {
+                images
+                    .delete_published_cleanup_image("session-a", "draft", "verifying")
+                    .await
+                    .unwrap();
+            }
+            if done >= 6 {
+                service
+                    .repository
+                    .record_first_boot_adopted("session-a")
+                    .await
+                    .unwrap();
+            }
+            zfs.keep_retired
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if done >= 7 {
+                let draft = images.get("source").await.unwrap();
+                images
+                    .discard_replaced_draft(&draft, "factory-1", &retired, &guid)
+                    .await
+                    .unwrap();
+            }
+            assert_private(&service, &when).await;
+
+            // A restarted server only has what was recorded.
+            let waiting = service.repository.saving_sessions().await.unwrap();
+            assert_eq!(waiting.len(), 1, "{when}");
+            assert_eq!(service.repository.recover_interrupted().await.unwrap(), 0);
+            service.take_over_first_boot("session-a").await.unwrap();
+            assert_published(&service, &zfs, &when).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_draft_that_stays_behind_keeps_the_image_private() {
+        let (service, zfs) = finished_first_boot().await;
+        zfs.keep_retired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for attempt in ["first", "second"] {
+            assert!(service.take_over_first_boot("session-a").await.is_err());
+            assert_private(&service, attempt).await;
+            assert!(zfs.exists("pool/windows-retired-installed").unwrap());
+            let session = stored(&service).await;
+            assert_eq!(session.first_boot_state.as_deref(), Some("discarding"));
+            assert_eq!(
+                session.retired_volume.as_deref(),
+                Some("pool/windows-retired-installed")
+            );
+        }
+        // Its boot can no longer be repeated, cancelled or given up.
+        assert!(service.cancel("session-a").await.is_err());
+        let session = stored(&service).await;
+        assert!(service
+            .repository
+            .fail_first_boot(&session, "late")
+            .await
+            .is_err());
+
+        zfs.keep_retired
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        service.take_over_first_boot("session-a").await.unwrap();
+        assert_published(&service, &zfs, "after the volume was released").await;
+    }
+
+    #[tokio::test]
+    async fn a_volume_of_someone_else_is_never_destroyed() {
+        // The name is taken before the takeover starts.
+        let (service, zfs) = finished_first_boot().await;
+        let retired = "pool/windows-retired-installed";
+        zfs.create_volume(retired, 20).unwrap();
+        assert!(service.take_over_first_boot("session-a").await.is_err());
+        assert!(zfs.exists(retired).unwrap());
+        assert!(zfs.exists("pool/draft").unwrap());
+        assert_private(&service, "name taken").await;
+
+        // Another volume took the name after the replaced draft was destroyed.
+        for adopted in [false, true] {
+            let (service, zfs) = finished_first_boot().await;
+            service
+                .repository
+                .begin_first_boot_adoption("session-a", retired, "the draft")
+                .await
+                .unwrap();
+            if adopted {
+                let images = &service.state.application.images;
+                images
+                    .publish_into_source("source", "factory-1", "pool/draft", PUBLISHED_SNAPSHOT)
+                    .await
+                    .unwrap();
+                images
+                    .delete_published_cleanup_image("session-a", "draft", "verifying")
+                    .await
+                    .unwrap();
+            }
+            zfs.create_volume(retired, 20).unwrap();
+            let error = service.take_over_first_boot("session-a").await.unwrap_err();
+            assert!(error.to_string().contains("is not the volume"), "{error:#}");
+            assert!(zfs.exists(retired).unwrap());
+            assert_private(&service, "name reused").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_takes_the_name_after_the_check_is_not_destroyed() {
+        let order = std::sync::atomic::Ordering::SeqCst;
+        for recovering in [false, true] {
+            let (service, zfs) = finished_first_boot().await;
+            let retired = "pool/windows-retired-installed";
+            if recovering {
+                // The adoption stopped before it destroyed the replaced volume.
+                zfs.keep_retired.store(true, order);
+                let guid = zfs.volume_guid("pool/windows").unwrap();
+                service
+                    .repository
+                    .begin_first_boot_adoption("session-a", retired, &guid)
+                    .await
+                    .unwrap();
+                zfs.create_snapshot("pool/draft", PUBLISHED_SNAPSHOT)
+                    .unwrap();
+                zfs.adopt_clone_release(
+                    "pool/windows@factory-1",
+                    "pool/draft@installed",
+                    "pool/windows@installed",
+                    Some(&guid),
+                )
+                .unwrap();
+                zfs.keep_retired.store(false, order);
+            }
+            zfs.swap_retired.store(true, order);
+
+            let error = service.take_over_first_boot("session-a").await.unwrap_err();
+
+            assert!(!zfs.swap_retired.load(order), "the name was swapped");
+            assert!(error.to_string().contains("is not the volume"), "{error:#}");
+            assert!(zfs.exists(retired).unwrap(), "recovering: {recovering}");
+            assert_private(&service, "name swapped").await;
+        }
+    }
+
+    struct NoTargets;
+    impl crate::infrastructure::iscsi::IscsiProvisioner for NoTargets {
+        fn create_target(&self, _: &IscsiTargetSpec) -> Result<()> {
+            unimplemented!()
+        }
+        fn remove_target(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn remove_target_with_backstores(&self, _: &str, _: &[String]) -> Result<()> {
+            Ok(())
+        }
+        fn target_exists(&self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+        fn set_chap_auth(&self, _: &str, _: Option<&ChapCredentials>) -> Result<()> {
+            unimplemented!()
+        }
+        fn list_target_luns(
+            &self,
+            _: &str,
+        ) -> Result<Vec<crate::infrastructure::iscsi::IscsiLunState>> {
+            Ok(Vec::new())
+        }
+        fn list_target_backstores(&self, _: &str) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn inspect_target(
+            &self,
+            _: &IscsiTargetSpec,
+        ) -> Result<crate::infrastructure::iscsi::IscsiTargetState> {
+            unimplemented!()
+        }
+        fn reconcile(&self, _: &IscsiTargetSpec) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    /// The server was away past the deadline, and the client is off by now.
+    #[tokio::test]
+    async fn after_the_deadline_only_a_clean_disk_passes() {
+        for clean in [false, true] {
+            let (mut service, zfs) = finished_first_boot().await;
+            let pool = service.state.db_pool.clone();
+            service.state.application =
+                std::sync::Arc::new(crate::application::ApplicationServices::with_backends(
+                    pool.clone(),
+                    crate::config::RuntimeConfig::default(),
+                    zfs.clone(),
+                    std::sync::Arc::new(NoTargets),
+                    crate::core::config::IscsiBackend::default(),
+                ));
+            sqlx::query("UPDATE installation_sessions SET phase_deadline='2026-01-01T00:00:00Z'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            zfs.unclean_first_boot
+                .store(!clean, std::sync::atomic::Ordering::SeqCst);
+
+            service.finish_first_boot("session-a").await.unwrap();
+
+            if clean {
+                assert_published(&service, &zfs, "late but clean").await;
+            } else {
+                assert_eq!(stored(&service).await.state, "verification_failed");
+                assert_eq!(zfs.receives(), 0);
+                let images = &service.state.application.images;
+                assert_eq!(images.get("source").await.unwrap().status, "draft");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_fails_the_offline_check_is_not_published() {
+        let (service, zfs) = finished_first_boot().await;
+        zfs.unclean_first_boot
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        service.take_over_first_boot("session-a").await.unwrap();
+
+        let session = stored(&service).await;
+        assert_eq!(session.state, "verification_failed");
+        assert_eq!(session.first_boot_state, None);
+        assert!(!session.config_json.contains("verified_boots"));
+        // The saved draft and this copy are untouched, so it can be repeated.
+        assert_eq!(zfs.receives(), 0);
+        assert!(zfs.exists("pool/windows@factory-1").unwrap());
+        let images = &service.state.application.images;
+        assert_eq!(images.get("source").await.unwrap().status, "draft");
+        service
+            .repository
+            .retry_verification(&session)
+            .await
+            .unwrap();
+        assert_eq!(stored(&service).await.state, "saving");
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_cannot_take_the_disk_can_be_verified_again() {
+        let (service, zfs) = finished_first_boot().await;
+        zfs.create_snapshot("pool/windows", "meanwhile").unwrap();
+        service.take_over_first_boot("session-a").await.unwrap();
+        assert_eq!(stored(&service).await.state, "verification_failed");
+        assert!(zfs.exists("pool/draft").unwrap());
+        assert!(!zfs.exists("pool/draft@installed").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_windows_that_does_not_shut_down_is_a_failure() {
+        let (service, zfs) = finished_first_boot().await;
+        sqlx::query("UPDATE clients SET status='online'")
+            .execute(&service.state.db_pool)
+            .await
+            .unwrap();
+        // The general sweep leaves the session to its own task.
+        sqlx::query("UPDATE installation_sessions SET phase_deadline='2026-01-01T00:00:00Z'")
+            .execute(&service.state.db_pool)
+            .await
+            .unwrap();
+        assert!(service
+            .repository
+            .expired_sessions()
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            service.repository.expired_first_boots().await.unwrap(),
+            ["session-a"]
+        );
+
+        let session = stored(&service).await;
+        assert!(!service
+            .detach_first_boot(&session, Duration::zero())
+            .await
+            .unwrap());
+
+        let failed = stored(&service).await;
+        assert_eq!(failed.state, "verification_failed");
+        assert!(failed.error.unwrap().contains("did not shut down"));
+        // A late task cannot adopt the disk after all.
+        assert!(service
+            .repository
+            .begin_first_boot_adoption("session-a", "retired", "1")
+            .await
+            .is_err());
+        service.finish_first_boot("session-a").await.unwrap();
+        assert_eq!(zfs.receives(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_reported_first_boot_is_answered_again_and_not_booted_again() {
+        let (service, _) = booting_first_time().await;
+        let session = stored(&service).await;
+        for current in [true, false] {
+            let recorded = service
+                .repository
+                .begin_first_boot_takeover(&session, &json!({}), "Booted")
+                .await;
+            assert_eq!(recorded.is_ok(), current);
+        }
+        assert_private(&service, "reported").await;
+        // The reporter asks again when it missed the answer.
+        let found = service
+            .repository
+            .verification_target("iqn.test:verify")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.first_boot_state.as_deref(), Some("shutting_down"));
+        let script = service.boot_for_client("client-a").await.unwrap().unwrap();
+        assert!(!script.contains("sanboot"), "{script}");
     }
 }

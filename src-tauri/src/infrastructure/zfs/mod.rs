@@ -17,6 +17,7 @@ pub mod legacy;
 pub mod provider;
 
 pub use clone::ZfsCloneOperations;
+pub(crate) use command::retired_name;
 pub use command::ZfsCommand;
 pub use dataset::ZfsDatasetOperations;
 pub use pool::{list_pool_health, pool_free_bytes, ZpoolHealth};

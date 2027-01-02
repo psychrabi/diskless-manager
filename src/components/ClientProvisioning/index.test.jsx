@@ -208,6 +208,93 @@ describe("Building on this server", () => {
   });
 });
 
+describe("Windows first-run answers", () => {
+  const question = "Answer the Windows first-run questions";
+  const profile = {
+    username: "lab", password: "synthetic secret", locale: "en-US", input_locale: "en-US",
+    timezone: "UTC", autologon: false, administrator: true,
+  };
+  async function fillProfile(user) {
+    await user.click(screen.getByLabelText(question));
+    await user.type(screen.getByLabelText("Local account name"), profile.username);
+    await user.type(screen.getByLabelText("Account password"), profile.password);
+    await user.type(screen.getByLabelText("Windows time zone"), profile.timezone);
+    await user.click(screen.getByLabelText("Make this account an administrator"));
+  }
+  async function prepareWindows(user) {
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows");
+    await user.selectOptions(screen.getByLabelText("Installer media"), await screen.findByRole("option", { name: /Windows ISO/ }));
+    await user.type(screen.getByLabelText("Published image name"), "win11");
+    await user.type(screen.getByLabelText("Size in GiB"), "64");
+    await screen.findByRole("option", { name: "Windows 11 Pro" });
+  }
+
+  it.each([["accepted", true], ["refused", false]])("sends the answers once and drops the password when %s", async (_, accepted) => {
+    const user = userEvent.setup();
+    if (!accepted) api.start.mockRejectedValue(new Error("client is online"));
+    renderPage();
+    await selectClient(user);
+    await prepareWindows(user);
+    const create = screen.getByRole("button", { name: "Create verified image" });
+    expect(create).toBeEnabled();
+    await user.click(screen.getByLabelText(question));
+    expect(create).toBeDisabled();
+    await user.click(screen.getByLabelText(question));
+    expect(screen.getByText("Experimental")).toBeInTheDocument();
+    expect(screen.getByText(/not been tested on a real Windows installation/)).toBeInTheDocument();
+    expect(screen.queryByText(/shares one completed first boot/)).not.toBeInTheDocument();
+    await fillProfile(user);
+    expect(screen.getByText(/Every PC that uses this image shares one completed first boot/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Sign in automatically")).not.toBeChecked();
+    expect(screen.getByText(/page file and free space are not checked.*even without automatic sign-in/)).toBeInTheDocument();
+    await user.click(create);
+    expect(api.start).toHaveBeenCalledWith(client.id, expect.objectContaining({ recipe: "windows", windows_profile: profile }));
+    await waitFor(() => expect(screen.getByLabelText("Account password")).toHaveValue(""));
+    expect(screen.getByLabelText("Local account name")).toHaveValue("lab");
+    expect(create).toBeDisabled();
+  });
+
+  it("offers the answers only for a new Windows installation and forgets them on a change", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await selectClient(user);
+    await prepareWindows(user);
+    await fillProfile(user);
+    for (const method of ["windows_adapt", "windows_capture", "windows_raw_capture", "windows_super", "ubuntu", "interactive"]) {
+      await user.selectOptions(screen.getByLabelText("Installation method"), method);
+      expect(screen.queryByLabelText(question)).not.toBeInTheDocument();
+    }
+    await user.selectOptions(screen.getByLabelText("Installation method"), "windows");
+    expect(screen.getByLabelText(question)).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Create verified image" }));
+    expect(api.start.mock.calls[0][1]).not.toHaveProperty("windows_profile");
+  });
+
+  it("previews the answer file without sending the password", async () => {
+    const user = userEvent.setup();
+    api.preview.mockResolvedValue({ files: { "unattend.xml": "<Value>[password hidden]</Value>" } });
+    renderPage();
+    await selectClient(user);
+    await prepareWindows(user);
+    await fillProfile(user);
+    await user.click(screen.getByRole("button", { name: "Preview answer file" }));
+    expect(await screen.findByText("<Value>[password hidden]</Value>")).toBeInTheDocument();
+    expect(JSON.stringify(api.preview.mock.calls)).not.toContain(profile.password);
+    expect(screen.getByLabelText("Account password")).toHaveValue(profile.password);
+  });
+
+  it("sends the answers with a build on this server", async () => {
+    const user = userEvent.setup();
+    api.startServerBuild.mockResolvedValue({ client_id: "vm-1" });
+    renderPage();
+    await user.selectOptions(screen.getByLabelText("Client"), screen.getByRole("option", { name: /This server/ }));
+    await prepareWindows(user);
+    await fillProfile(user);
+    await user.click(screen.getByRole("button", { name: "Create verified image" }));
+    expect(api.startServerBuild).toHaveBeenCalledWith(expect.objectContaining({ image_name: "win11", windows_profile: profile }));
+  });
+});
+
 describe("Client provisioning page", () => {
   it("starts a raw capture for a specific whole disk using Ubuntu live media", async () => {
     const user = userEvent.setup();
@@ -537,6 +624,43 @@ describe("Client provisioning page", () => {
     );
   });
 
+  it("does not show a verified first boot as published before it has shut down", async () => {
+    const user = userEvent.setup();
+    const message = "PC001 finished the first Windows boot. Its disk becomes the image once it has shut down; do not power it on again.";
+    api.list.mockResolvedValue([{
+      session: {
+        id: "session-first-boot", kind: "factory", recipe: "windows", state: "saving", first_boot_state: "shutting_down",
+        progress: 95, attempt: 1, image_name: "pool/windows-new", cleanup_state: "pending", assignment_state: "not_requested", error: null,
+      },
+      events: [{ sequence: 1, state: "saving", actor: "verification", message }],
+      actions: ["retry"],
+    }]);
+    renderPage();
+    await selectClient(user);
+    const article = await screen.findByRole("article");
+    expect(within(article).getByText("5. Verify")).toHaveAttribute("aria-current", "step");
+    expect(within(article).getByText(message)).toBeInTheDocument();
+    expect(within(article).queryByText(/Published image/)).not.toBeInTheDocument();
+  });
+
+  it("drops the message of an earlier check once a retry has started", async () => {
+    const user = userEvent.setup();
+    const old = "PC001 finished the first Windows boot; do not power it on again.";
+    const retried = installation("saving", 88, { kind: "factory", attempt: 2 });
+    retried.events = [
+      { sequence: 3, state: "saving", actor: "admin", message: "Administrator started a new verification attempt" },
+      { sequence: 2, state: "verification_failed", actor: "server", message: "refused" },
+      { sequence: 1, state: "saving", actor: "verification", message: old },
+    ];
+    api.list.mockResolvedValue([retried]);
+    renderPage();
+    await selectClient(user);
+
+    const article = await screen.findByRole("article");
+    expect(within(article).getByText(/Preparing the verification disk. Do not power on PC001 yet./)).toBeInTheDocument();
+    expect(within(article).queryByText(old)).not.toBeInTheDocument();
+  });
+
   it("shows the factory phase and prompts for the verification boot", async () => {
     const user = userEvent.setup();
     api.list.mockResolvedValue([
@@ -664,6 +788,23 @@ describe("Client provisioning page", () => {
         ),
       }),
     );
+  });
+
+  it("shows how far a running installation is and what it is doing", async () => {
+    const user = userEvent.setup();
+    const running = installation("installing", 63);
+    running.events = [
+      { sequence: 2, state: "installing", message: "Copying Windows to the disk", created_at: "2026-10-25T08:05:00Z" },
+      { sequence: 1, state: "installing", message: "Downloading the Windows image", created_at: "2026-10-25T08:00:00Z" },
+    ];
+    api.list.mockResolvedValue([running, installation("cancelled", 40)]);
+    renderPage();
+    await selectClient(user);
+
+    const [active, cancelled] = await screen.findAllByRole("article");
+    expect(within(active).getByRole("progressbar", { name: "Installation progress" })).toHaveAttribute("aria-valuenow", "63");
+    expect(within(active).getByRole("status")).toHaveTextContent("Copying Windows to the disk");
+    expect(within(cancelled).queryByRole("progressbar")).not.toBeInTheDocument();
   });
 
   it("shows recorded session errors and its events", async () => {

@@ -402,6 +402,22 @@ impl RenderContext<'_> {
         }
     }
 
+    /// The parts of the installer that handle an answer file. The image is not
+    /// erased before the answer file has been received.
+    fn answer_file_steps(&self) -> (String, String) {
+        if !self.session.has_windows_profile() {
+            return (String::new(), String::new());
+        }
+        let download = r#"    try { $AnswerFile = (New-Object System.Net.WebClient).DownloadData("$Base/unattend.xml") }
+    catch { throw 'The server no longer has the Windows profile of this session; nothing was erased. Close recovery and create the installation again' }
+"#;
+        let install = include_str!("installer/answer-file-install.ps1").replace(
+            "@@ANSWER_FILE_CLEANUP@@\n",
+            include_str!("installer/answer-file-cleanup.ps1"),
+        );
+        (download.to_owned(), install)
+    }
+
     pub fn windows_script(&self) -> String {
         // CHAP rides the same server-generated credentials as the iPXE script;
         // the installer presents them when it logs in to its target.
@@ -413,7 +429,10 @@ impl RenderContext<'_> {
         } else {
             ("", "")
         };
+        let (answer_download, answer_install) = self.answer_file_steps();
         include_str!("installer/install.ps1")
+            .replace("@@ANSWER_FILE_DOWNLOAD@@\n", &answer_download)
+            .replace("@@ANSWER_FILE_INSTALL@@\n", &answer_install)
             .replace(
                 "@@VNC_PASSWORD@@",
                 &winpe_console_password(&self.session.token),
@@ -669,6 +688,63 @@ mod tests {
             assert!(script.contains("$InitiatorIqn = 'iqn.2026-01.client:client.pc001'"));
             assert!(script.contains("$ChapUser = ''\n$ChapSecret = ''"));
         }
+    }
+
+    #[test]
+    fn a_windows_profile_only_adds_its_steps_to_the_installer() {
+        let client = crate::domain::Client::create(serde_json::from_value(serde_json::json!({
+            "name": "PC001", "mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "master": "pool/source"
+        })).unwrap()).unwrap();
+        let render = |config: &str| {
+            let session = InstallationSession {
+                recipe: "windows".into(),
+                config_json: config.into(),
+                ..Default::default()
+            };
+            let context = RenderContext {
+                session: &session,
+                base: "http://boot",
+                api: "http://installer",
+                server: "192.0.2.1",
+                client: &client,
+                username: "",
+                password_hash: "",
+                profile: None,
+            };
+            (context.windows_script(), context.answer_file_steps())
+        };
+        let (plain, _) = render("{}");
+        assert_eq!(plain, render(r#"{"windows_profile":null}"#).0);
+        assert!(!plain.contains("@@"));
+        assert!(!plain.contains("AnswerFile"));
+        assert!(!plain.contains("unattend.xml"));
+
+        let (script, (download, install)) = render(r#"{"windows_profile":{"username":"lab"}}"#);
+        assert!(!script.contains("@@"));
+        let position = |text: &str| script.find(text).unwrap_or_else(|| panic!("{text}"));
+        // A missing profile stops the installer before it erases anything.
+        assert!(position("$Base/unattend.xml") < position("'clean',"));
+        // The reporter that must wait exists only after the adaptation.
+        assert!(
+            position("$AdaptResult = Invoke-OfflineAdaptation $Manifest")
+                < position("$ReporterKey.SetValue('Start', 4")
+        );
+        assert!(position("[IO.File]::WriteAllBytes") < position("Report 'installed'"));
+        assert_eq!(script.replace(&download, "").replace(&install, ""), plain);
+    }
+
+    #[test]
+    fn verification_waits_for_the_answer_file_cleanup() {
+        let cleanup = include_str!("installer/answer-file-cleanup.ps1");
+        // It is embedded in a single-quoted here-string and written as ASCII.
+        assert!(cleanup.is_ascii());
+        assert!(!cleanup.lines().any(|line| line.starts_with("'@")));
+        let position = |text: &str| cleanup.find(text).unwrap_or_else(|| panic!("{text}"));
+        assert!(position("while ($Finished -lt 6)") < position("$Refused = Clear-AnswerFiles"));
+        assert!(
+            position("$Refused = Clear-AnswerFiles")
+                < position("Set-Service -Name 'DisklessManagerReporter'")
+        );
     }
 
     #[test]
@@ -1028,6 +1104,8 @@ mod tests {
             .unwrap()
             .0;
         let steps = [
+            "-eq $Card.inf_sha256",
+            "Receive-DriverBundle @{ driver_bundle_url = $null }",
             "Receive-DriverBundle $Card",
             "Invoke-OfflineAdaptation $Card.boot_arm $null $true",
             "@('import', 'X:\\saved-nic.reg')",
@@ -1101,8 +1179,21 @@ mod tests {
         // real image, while sources/install.wim is several gigabytes.
         assert!(!fresh.contains("X:\\install.wim"));
         assert!(fresh.contains("$ImagePath = Join-Path $WindowsRoot 'install.wim'"));
-        assert!(fresh.contains("DownloadFile(\"$Base/install.wim\", $ImagePath)"));
-        let download = fresh.find("DownloadFile").unwrap();
+        assert!(fresh.contains("Receive-WindowsImage \"$Base/install.wim\" $ImagePath $ImageBytes"));
+        let receive = script
+            .split_once("function Receive-WindowsImage")
+            .unwrap()
+            .1;
+        let receive = receive.split_once("\nfunction ").unwrap().0;
+        assert!(receive.contains("$Client.OpenRead($Uri)"));
+        assert!(
+            !receive
+                .lines()
+                .any(|line| !line.trim_start().starts_with('#')
+                    && line.contains("Invoke-WebRequest")),
+            "the image must be streamed, not buffered in memory"
+        );
+        let download = fresh.find("Receive-WindowsImage").unwrap();
         let apply = fresh.find("/Apply-Image").unwrap();
         assert!(download < apply);
         assert!(fresh.contains("/ImageFile:$ImagePath"));
@@ -1117,6 +1208,31 @@ mod tests {
             .unwrap()
             .1
             .contains("Could not remove the downloaded image from the private target"));
+    }
+
+    #[test]
+    fn winpe_reports_progress_during_the_long_steps_without_risking_the_install() {
+        let script = include_str!("installer/install.ps1");
+        let update = script
+            .split_once("function Update-InstallProgress")
+            .unwrap()
+            .1;
+        let update = update.split_once("\nfunction ").unwrap().0;
+        assert!(update.contains("try { Report 'installing' $Percent $Message } catch"));
+        // Progress must never fall: the server refuses a lower percentage.
+        assert!(update.contains("if ($Percent -le $script:LastProgress) { return }"));
+        // An integer first argument made PowerShell 5.1 convert a 4.6 GB size to
+        // Int32, which stopped a real installation at 35%.
+        assert!(update.contains("[Math]::Min([double]1, $Fraction)"));
+        assert!(script.contains("([double]$Copied / [double]$ExpectedLength)"));
+        let dism = script
+            .split_once("function Invoke-DismWithProgress")
+            .unwrap()
+            .1;
+        let dism = dism.split_once("\nfunction ").unwrap().0;
+        assert!(dism.contains("if ($LASTEXITCODE -ne 0) { throw"));
+        assert!(!script.contains("Run 'dism.exe' @('/Apply-Image'"));
+        assert!(!script.contains("Run 'dism.exe' @('/Capture-Image'"));
     }
 
     #[test]

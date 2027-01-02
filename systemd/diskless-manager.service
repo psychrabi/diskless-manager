@@ -9,6 +9,11 @@ User=root
 Environment=HOME=/root
 Environment=FRONTEND_DIR=/opt/diskless-manager/dist
 # Environment=DISKLESS_API_ADDR=0.0.0.0:8080
+# Optional HTTPS for the management UI. Without CERT and KEY, a self-signed
+# certificate is generated. See "HTTPS" in the README.
+# Environment=DISKLESS_HTTPS_ADDR=0.0.0.0:8443
+# Environment=DISKLESS_HTTPS_CERT=/etc/diskless-manager/https.crt
+# Environment=DISKLESS_HTTPS_KEY=/etc/diskless-manager/https.key
 # Environment=JWT_SECRET=replace-with-openssl-rand-base64-32
 ExecStart=/usr/bin/diskless-manager
 Restart=on-failure

@@ -93,6 +93,13 @@ mod linux_control_tests {
                 .await
                 .unwrap();
         assert!(!scheduled.windows_ssh && scheduled.password.is_none());
+        // A blank name must not stop a Linux client that runs Diskless Client,
+        // which is asked only after the credentials are resolved.
+        let blank =
+            resolve_power_credentials(&pool, &claims, &client, "linux", None, Some(""), None)
+                .await
+                .unwrap();
+        assert!(blank.username == "diskless" && blank.password.is_none());
         claims.role = "user".into();
         let regular = resolve_power_credentials(
             &pool,
@@ -386,10 +393,8 @@ async fn resolve_power_credentials(
         && (saved.is_some()
             || requested_user.is_some_and(|user| !user.is_empty())
             || requested_password.is_some());
-    let requested_user = match requested_user {
-        Some("") if saved.is_some() || !windows_ssh && os == "windows" => None,
-        other => other,
-    };
+    // The form sends an empty name when the field is left blank.
+    let requested_user = requested_user.filter(|user| !user.is_empty());
     if windows_ssh && saved.is_none() && requested_user.is_none() {
         return Err(ErrorResponse::reply(
             StatusCode::BAD_REQUEST,

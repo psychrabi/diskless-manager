@@ -1,10 +1,14 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { configureDisklessClient, getDisklessClient } from "@/api/modules/clients";
+import { configureDisklessClient, getDisklessClient, sendDisklessClientMessage } from "@/api/modules/clients";
 import SystemSection from "./SystemSection";
 
-vi.mock("@/api/modules/clients", () => ({ getDisklessClient: vi.fn(), configureDisklessClient: vi.fn() }));
+vi.mock("@/api/modules/clients", () => ({
+  getDisklessClient: vi.fn(),
+  configureDisklessClient: vi.fn(),
+  sendDisklessClientMessage: vi.fn(),
+}));
 
 const GB = 1024 ** 3;
 const view = (changes = {}) => ({
@@ -27,6 +31,7 @@ const view = (changes = {}) => ({
       memory_total: 16 * GB,
       memory_available: 12 * GB,
       ssh: "stopped",
+      shows_messages: true,
     },
     ...changes,
   },
@@ -35,6 +40,7 @@ const view = (changes = {}) => ({
 beforeEach(() => {
   getDisklessClient.mockReset();
   configureDisklessClient.mockReset();
+  sendDisklessClientMessage.mockReset();
 });
 afterEach(cleanup);
 
@@ -75,4 +81,75 @@ it("marks an old report and explains how to install the client", async () => {
   getDisklessClient.mockResolvedValueOnce({ status: null, server_url: "http://192.0.2.1:4237" });
   render(<SystemSection clientId="pc1" />);
   expect(await screen.findByText(/install --server http:\/\/192\.0\.2\.1:4237/)).toBeInTheDocument();
+});
+
+it("shows processor use and temperature only when the client reports them", async () => {
+  const { details } = view().status;
+  getDisklessClient.mockResolvedValueOnce(view({ details: { ...details, cpu_percent: 0, temperature_celsius: 61.4 } }));
+  const { unmount } = render(<SystemSection clientId="pc1" />);
+  expect(await screen.findByText("0%")).toBeInTheDocument();
+  expect(screen.getByText("61 °C")).toBeInTheDocument();
+  unmount();
+
+  getDisklessClient.mockResolvedValueOnce(view());
+  render(<SystemSection clientId="pc1" />);
+  await screen.findByText("Kubuntu 26.04 LTS");
+  expect(screen.queryByText(/°C/)).not.toBeInTheDocument();
+});
+
+it("sends a message and keeps the text when that fails", async () => {
+  const user = userEvent.setup();
+  getDisklessClient.mockResolvedValue(view());
+  sendDisklessClientMessage.mockRejectedValueOnce(new Error("The client did not answer")).mockResolvedValueOnce("");
+  render(<SystemSection clientId="pc1" />);
+  const box = await screen.findByRole("textbox", { name: "Message to the user" });
+  const send = screen.getByRole("button", { name: "Send message" });
+  expect(send).toBeDisabled();
+
+  await user.type(box, " Restarting soon ");
+  await user.click(send);
+  expect(await screen.findByRole("alert")).toHaveTextContent("The client did not answer");
+  expect(box).toHaveValue(" Restarting soon ");
+
+  await user.click(send);
+  expect(sendDisklessClientMessage).toHaveBeenLastCalledWith("pc1", "Restarting soon");
+  await waitFor(() => expect(box).toHaveValue(""));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it.each([
+  ["accepted", (send) => send.resolve(""), "status", /accepted the message/],
+  ["failed", (send) => send.reject(new Error("It is unknown whether it was shown")), "alert", /unknown whether/],
+])("keeps the result of a send that %s after the client went offline", async (_, finish, role, text) => {
+  const user = userEvent.setup();
+  const send = Promise.withResolvers();
+  getDisklessClient.mockResolvedValueOnce(view()).mockResolvedValue(view({ online: false }));
+  sendDisklessClientMessage.mockReturnValueOnce(send.promise);
+  render(<SystemSection clientId="pc1" />);
+  await user.type(await screen.findByRole("textbox", { name: "Message to the user" }), "Restarting");
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+
+  await user.click(screen.getByRole("button", { name: "Refresh system details" }));
+  await screen.findByText(/Not running\. Last seen/);
+  expect(screen.getByRole("textbox", { name: "Message to the user" })).toBeDisabled();
+  finish(send);
+  expect(await screen.findByText(text)).toHaveAttribute("role", role);
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+
+  await user.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByRole("textbox", { name: "Message to the user" })).not.toBeInTheDocument();
+});
+
+it("offers messages only to running clients that can show them", async () => {
+  const { details } = view().status;
+  getDisklessClient.mockResolvedValueOnce(view({ details: { ...details, shows_messages: false } }));
+  const { unmount } = render(<SystemSection clientId="pc1" />);
+  expect(await screen.findByRole("textbox", { name: "Message to the user" })).toBeDisabled();
+  expect(screen.getByText(/too old to show messages/)).toBeInTheDocument();
+  unmount();
+
+  getDisklessClient.mockResolvedValueOnce(view({ online: false }));
+  render(<SystemSection clientId="pc1" />);
+  await screen.findByText(/Not running\. Last seen/);
+  expect(screen.queryByRole("textbox", { name: "Message to the user" })).not.toBeInTheDocument();
 });

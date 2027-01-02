@@ -17,6 +17,7 @@
 //! Unknown session state is not offline. Only a positive "no session" answer
 //! can expire a handoff; probe errors leave the attempt untouched.
 
+use crate::persistence::repositories::boot_log::{BootLogRepository, BootOutcome};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
@@ -27,6 +28,9 @@ pub const MAX_TIMEOUT_SECONDS: i64 = 900;
 
 /// Why a handoff expired; surfaced through the boot-failure diagnostics.
 const EXPIRED_MESSAGE: &str = "iPXE boot handoff expired before the client opened an OS session";
+
+const UNCONFIRMED_MESSAGE: &str =
+    "The client opened its disk, but Diskless Client did not confirm that the system started";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffPhase {
@@ -199,12 +203,94 @@ pub async fn observe_session(
     Ok(())
 }
 
-/// Forget the handoff for a client that is confirmed online or deleted.
-pub async fn clear(pool: &sqlx::SqlitePool, client_id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM client_boot_handoffs WHERE client_id = ?")
-        .bind(client_id)
-        .execute(pool)
-        .await?;
+/// Save an outcome in the boot history, which never decides anything: a write
+/// failure is logged and must not fail the boot or the check-in it describes.
+async fn record_history(pool: &sqlx::SqlitePool, client_id: &str, outcome: BootOutcome<'_>) {
+    if let Err(error) = BootLogRepository::new(pool.clone())
+        .record(client_id, outcome)
+        .await
+    {
+        tracing::warn!(client_id, %error, "could not save boot history");
+    }
+}
+
+/// End the handoff of a client whose running system just checked in.
+pub async fn confirm(pool: &sqlx::SqlitePool, client_id: &str, now: i64) -> Result<()> {
+    let ended: Option<(String, i64, String)> = sqlx::query_as(
+        "DELETE FROM client_boot_handoffs WHERE client_id = ? RETURNING attempt_id, started_at, phase",
+    )
+    .bind(client_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((attempt_id, started_at, phase)) = ended {
+        // Much later, the check-in no longer measures the boot: the agent may
+        // have been installed or restarted in the meantime.
+        let seconds = now - started_at;
+        let duration_ms = (0..=MAX_TIMEOUT_SECONDS)
+            .contains(&seconds)
+            .then_some(seconds * 1000);
+        // Nor does it belong to an attempt that failed long before.
+        if duration_ms.is_none() && phase == HandoffPhase::Expired.as_str() {
+            return Ok(());
+        }
+        let outcome = BootOutcome {
+            attempt_id: Some(&attempt_id),
+            started_at,
+            success: Some(true),
+            duration_ms,
+            message: None,
+        };
+        record_history(pool, client_id, outcome).await;
+    }
+    Ok(())
+}
+
+/// Add a reported or provisioning failure to the boot history, as part of the
+/// attempt in progress if there is one.
+pub(crate) async fn record_failure(
+    pool: &sqlx::SqlitePool,
+    client_id: &str,
+    message: &str,
+    now: i64,
+) -> Result<()> {
+    let attempt = load(pool, client_id)
+        .await?
+        .filter(|handoff| handoff.is_live_at(now));
+    let outcome = BootOutcome {
+        attempt_id: attempt.as_ref().map(|handoff| handoff.attempt_id.as_str()),
+        started_at: attempt.as_ref().map_or(now, |handoff| handoff.started_at),
+        success: Some(false),
+        duration_ms: None,
+        message: Some(message),
+    };
+    record_history(pool, client_id, outcome).await;
+    Ok(())
+}
+
+/// Record attempts whose window closed after a session was seen, for clients
+/// that have no Diskless Client to confirm the system.
+async fn record_unconfirmed(pool: &sqlx::SqlitePool, now: i64) -> Result<()> {
+    let attempts: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT client_id, attempt_id, started_at FROM client_boot_handoffs h \
+         WHERE phase = ? AND expires_at BETWEEN ? AND ? \
+         AND NOT EXISTS (SELECT 1 FROM boot_logs WHERE id = h.attempt_id)",
+    )
+    .bind(HandoffPhase::SessionObserved.as_str())
+    // An older attempt was recorded already and may have been pruned since.
+    .bind(now - 86_400)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    for (client_id, attempt_id, started_at) in attempts {
+        let outcome = BootOutcome {
+            attempt_id: Some(&attempt_id),
+            started_at,
+            success: None,
+            duration_ms: None,
+            message: Some(UNCONFIRMED_MESSAGE),
+        };
+        record_history(pool, &client_id, outcome).await;
+    }
     Ok(())
 }
 
@@ -246,6 +332,7 @@ impl SessionProbe for SystemSessionProbe {
 struct DueAttempt {
     client_id: String,
     attempt_id: String,
+    started_at: i64,
     target_iqn: Option<String>,
     nvme_ip: Option<String>,
 }
@@ -264,7 +351,7 @@ pub async fn expire_due(
     now: i64,
 ) -> Result<usize> {
     let due = sqlx::query_as::<_, DueAttempt>(
-        "SELECT h.client_id, h.attempt_id, c.target_iqn, CASE WHEN c.nvme_boot THEN CAST(c.ip AS TEXT) END AS nvme_ip FROM client_boot_handoffs h \
+        "SELECT h.client_id, h.attempt_id, h.started_at, c.target_iqn, CASE WHEN c.nvme_boot THEN CAST(c.ip AS TEXT) END AS nvme_ip FROM client_boot_handoffs h \
          JOIN clients c ON c.id = h.client_id \
          WHERE h.expiry_reported = 0 AND h.expires_at <= ?",
     )
@@ -321,6 +408,14 @@ pub async fn expire_due(
                     now,
                 )
                 .await?;
+                let outcome = BootOutcome {
+                    attempt_id: Some(&attempt.attempt_id),
+                    started_at: attempt.started_at,
+                    success: Some(false),
+                    duration_ms: None,
+                    message: Some(EXPIRED_MESSAGE),
+                };
+                record_history(pool, &attempt.client_id, outcome).await;
                 tracing::warn!(
                     client_id = %attempt.client_id,
                     attempt_id = %attempt.attempt_id,
@@ -343,6 +438,7 @@ pub async fn expire_due(
             }
         }
     }
+    record_unconfirmed(pool, now).await?;
     Ok(expired)
 }
 
@@ -435,7 +531,7 @@ mod tests {
             load(&pool, CLIENT).await.unwrap().unwrap().expires_at,
             MIN_TIMEOUT_SECONDS
         );
-        clear(&pool, CLIENT).await.unwrap();
+        confirm(&pool, CLIENT, 1).await.unwrap();
         arm(&pool, CLIENT, "fp", i64::MAX, 0).await.unwrap();
         assert_eq!(
             load(&pool, CLIENT).await.unwrap().unwrap().expires_at,
@@ -516,5 +612,140 @@ mod tests {
         assert_eq!(handoff.attempt_id, attempt);
         assert_eq!(handoff.phase, HandoffPhase::SessionObserved);
         assert_eq!(failures(&pool).await, 0);
+    }
+
+    async fn history(pool: &sqlx::SqlitePool) -> Vec<crate::domain::BootLogEntry> {
+        let id = crate::domain::ClientId::from_string(CLIENT).unwrap();
+        BootLogRepository::new(pool.clone())
+            .list_for_client(&id, 1000)
+            .await
+            .unwrap()
+    }
+
+    fn session(connected: bool) -> Arc<dyn SessionProbe> {
+        Arc::new(FixedSession(Ok(Some(connected))))
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_boot_is_recorded_once_with_its_duration_and_image() {
+        let pool = pool().await;
+        sqlx::query("INSERT INTO images (id, name, os_type, size_gb, path, created_at, updated_at) VALUES ('image', 'pool/master', 'windows', 50, '/dev/zvol/pool/master', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        arm(&pool, CLIENT, "fp", 300, 1_000).await.unwrap();
+        confirm(&pool, CLIENT, 1_042).await.unwrap();
+        confirm(&pool, CLIENT, 1_047).await.unwrap();
+
+        let entries = history(&pool).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].success, Some(true));
+        assert_eq!(entries[0].duration_ms, Some(42_000));
+        assert_eq!(entries[0].boot_time.timestamp(), 1_000);
+        assert_eq!(entries[0].image_name.as_deref(), Some("pool/master"));
+    }
+
+    #[tokio::test]
+    async fn a_late_check_in_corrects_a_boot_recorded_as_failed() {
+        let pool = pool().await;
+        arm(&pool, CLIENT, "fp", 300, 0).await.unwrap();
+        expire_due(&pool, session(false), 400).await.unwrap();
+        assert_eq!(history(&pool).await[0].success, Some(false));
+
+        confirm(&pool, CLIENT, 450).await.unwrap();
+        let entries = history(&pool).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].success, Some(true));
+        assert_eq!(entries[0].message, None);
+    }
+
+    #[tokio::test]
+    async fn a_check_in_long_after_a_failed_boot_leaves_it_failed() {
+        let pool = pool().await;
+        arm(&pool, CLIENT, "fp", 300, 0).await.unwrap();
+        expire_due(&pool, session(false), 400).await.unwrap();
+        confirm(&pool, CLIENT, 10_000).await.unwrap();
+        assert_eq!(history(&pool).await[0].success, Some(false));
+        assert!(load(&pool, CLIENT).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_the_window_does_not_move_the_earlier_attempt() {
+        let pool = pool().await;
+        arm(&pool, CLIENT, "fp", 300, 0).await.unwrap();
+        for now in [10, 305] {
+            record_failure(&pool, CLIENT, "sanboot failed", now)
+                .await
+                .unwrap();
+        }
+        let times: Vec<i64> = history(&pool)
+            .await
+            .iter()
+            .map(|entry| entry.boot_time.timestamp())
+            .collect();
+        assert_eq!(times, [305, 0]);
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_check_in_is_recorded_as_unconfirmed() {
+        let pool = pool().await;
+        // The lifecycle sweep sees the session while the window is open.
+        let attempt = arm(&pool, CLIENT, "fp", 300, 0).await.unwrap();
+        observe_session(&pool, CLIENT, &attempt, 100).await.unwrap();
+        expire_due(&pool, session(true), 200).await.unwrap();
+        assert!(history(&pool).await.is_empty(), "the window is still open");
+
+        expire_due(&pool, session(true), 300).await.unwrap();
+        expire_due(&pool, session(true), 400).await.unwrap();
+        let entries = history(&pool).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].success, None);
+
+        // Too late to measure the boot, but it does prove the system runs.
+        confirm(&pool, CLIENT, 10_000).await.unwrap();
+        let entries = history(&pool).await;
+        assert_eq!(
+            (entries[0].success, entries[0].duration_ms),
+            (Some(true), None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reported_failure_keeps_its_reason_when_the_window_closes() {
+        let pool = pool().await;
+        arm(&pool, CLIENT, "fp", 300, 0).await.unwrap();
+        record_failure(&pool, CLIENT, "sanboot failed", 10)
+            .await
+            .unwrap();
+        expire_due(&pool, session(false), 400).await.unwrap();
+        let entries = history(&pool).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message.as_deref(), Some("sanboot failed"));
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_share_an_entry_and_history_is_bounded() {
+        use crate::persistence::repositories::boot_log::MAX_ENTRIES;
+        let pool = pool().await;
+        for now in [0, 20, 40] {
+            record_failure(&pool, CLIENT, "no image", now)
+                .await
+                .unwrap();
+        }
+        let entries = history(&pool).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].boot_time.timestamp(), 40);
+
+        for index in 0..MAX_ENTRIES + 5 {
+            record_failure(&pool, CLIENT, "no image", 1_000 + index * 1_000)
+                .await
+                .unwrap();
+        }
+        let entries = history(&pool).await;
+        assert_eq!(entries.len() as i64, MAX_ENTRIES);
+        assert_eq!(
+            entries[0].boot_time.timestamp(),
+            1_000 + (MAX_ENTRIES + 4) * 1_000
+        );
     }
 }

@@ -25,9 +25,9 @@ echo "Detected distribution family: $DISTRO"
 
 install_deps() {
   case "$DISTRO" in
-    debian) apt-get update && apt-get install -y isc-dhcp-server tftpd-hpa samba apache2 wakeonlan targetcli-fb zfsutils-linux ntfs-3g libwin-hivex-perl iputils-arping ;;
-    redhat) dnf install -y dhcp-server tftp-server samba httpd wol targetcli zfs ntfs-3g perl-hivex iputils ;;
-    arch) pacman -Sy --noconfirm dhcp tftp-hpa samba apache wakeonlan targetcli-fb zfs-dkms zfs-utils ntfs-3g hivex iputils ;;
+    debian) apt-get update && apt-get install -y isc-dhcp-server tftpd-hpa samba apache2 wakeonlan targetcli-fb zfsutils-linux ntfs-3g libwin-hivex-perl iputils-arping qemu-utils 7zip unzip rsync parted dosfstools smartmontools ;;
+    redhat) dnf install -y dhcp-server tftp-server samba httpd wol targetcli zfs ntfs-3g perl-hivex iputils qemu-img 7zip unzip rsync parted dosfstools smartmontools ;;
+    arch) pacman -Sy --noconfirm dhcp tftp-hpa samba apache wakeonlan targetcli-fb zfs-dkms zfs-utils ntfs-3g hivex iputils qemu-img 7zip unzip rsync parted dosfstools smartmontools ;;
     *) echo "Unknown distribution; install DHCP/TFTP/Samba/HTTPD/WOL/targetcli/ZFS equivalents manually." ;;
   esac
 }
@@ -57,3 +57,4 @@ echo "  1. Run Privileged Access setup from the app wizard (writes /etc/sudoers.
 echo "  2. Set a JWT secret for the service user."
 echo "  3. systemctl enable --now diskless-manager"
 echo "  4. Open http://localhost:8080 (LAN: DISKLESS_API_ADDR=0.0.0.0:8080 via systemctl edit)."
+echo "     For HTTPS, set DISKLESS_HTTPS_ADDR=0.0.0.0:8443 the same way; see HTTPS in the README."

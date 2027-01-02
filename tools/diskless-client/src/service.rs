@@ -3,11 +3,13 @@
 //! The server recognises this computer by the network disk it runs from, which
 //! only it can have connected. Each check-in reports the computer's details and
 //! brings back what the server wants: SSH on or off, the screen shared or not,
-//! and at most one power action.
+//! at most one power action, and at most one message for the user.
 
 use crate::control::{self, PowerRequest, SshState};
-use crate::details::{self, Details};
+use crate::details::{self, CpuUse, Details};
 use crate::install::CONFIG;
+use crate::message;
+use crate::received::{Inbox, Message, Receipt};
 use crate::screen;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,9 @@ struct Instructions {
     screen_registered: bool,
     #[serde(default)]
     power: Option<PowerRequest>,
+    /// Plain text for the user of this computer.
+    #[serde(default)]
+    message: Option<Message>,
 }
 
 #[derive(Serialize)]
@@ -194,6 +199,32 @@ impl Change {
     }
 }
 
+fn post<T: serde::de::DeserializeOwned>(
+    http: &ureq::Agent,
+    server: &str,
+    path: &str,
+    body: &impl Serialize,
+) -> Result<T> {
+    let mut response = http.post(format!("{server}{path}")).send_json(body)?;
+    Ok(response.body_mut().read_json()?)
+}
+
+/// Show a message and tell the server at once what became of it. Without this
+/// receipt the server reports that it does not know.
+fn show_message(http: &ureq::Agent, server: &str, target_iqn: &str, message: &Message) {
+    let outcome = message::show(&message.text);
+    println!("message from the administrator: {outcome:?}");
+    let receipt = Receipt {
+        target_iqn,
+        id: &message.id,
+        outcome,
+    };
+    let path = "/api/pxe/diskless-client/message-receipt";
+    if let Err(error) = post::<serde_json::Value>(http, server, path, &receipt) {
+        eprintln!("could not send the receipt for a message: {error:#}");
+    }
+}
+
 struct Service {
     server: String,
     target: String,
@@ -204,15 +235,21 @@ struct Service {
     ssh_wanted: Option<bool>,
     screen_change: Change,
     power_problem: Option<String>,
+    inbox: Inbox,
+    cpu: CpuUse,
     offline: bool,
 }
 
 impl Service {
     fn new(server: String, target: String) -> Self {
-        let http = ureq::Agent::config_builder()
+        let http: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
             .build()
             .into();
+        let inbox = Inbox::new({
+            let (http, server, target) = (http.clone(), server.clone(), target.clone());
+            move |message| show_message(&http, &server, &target, &message)
+        });
         Self {
             server,
             target,
@@ -222,13 +259,15 @@ impl Service {
             ssh_wanted: None,
             screen_change: Change::default(),
             power_problem: None,
+            inbox,
+            cpu: CpuUse::default(),
             offline: false,
         }
     }
 
     /// Report, apply the answer, and return the seconds until the next report.
     fn check_in(&mut self) -> u64 {
-        let details = details::collect();
+        let details = details::collect(&mut self.cpu);
         let ssh = details.ssh;
         let problems = [
             &self.power_problem,
@@ -262,14 +301,15 @@ impl Service {
     }
 
     fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        let mut response = self
-            .http
-            .post(format!("{}{path}", self.server))
-            .send_json(body)?;
-        Ok(response.body_mut().read_json()?)
+        post(&self.http, &self.server, path, body)
     }
 
     fn apply(&mut self, instructions: &Instructions, ssh: Option<SshState>) {
+        if let Some(message) = &instructions.message {
+            if !self.inbox.accept(message.clone()) {
+                eprintln!("a message was not shown: the previous one is not finished");
+            }
+        }
         if let Some(power) = instructions.power {
             println!("the server asked for {power:?}");
             self.power_problem = control::power(power)
@@ -430,6 +470,7 @@ mod tests {
         assert!(instructions.ssh.is_none());
         assert!(!instructions.remote_access);
         assert!(instructions.power.is_none());
+        assert!(instructions.message.is_none());
     }
 
     #[test]

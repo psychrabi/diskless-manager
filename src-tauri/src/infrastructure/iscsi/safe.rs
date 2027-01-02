@@ -88,6 +88,9 @@ impl IscsiProvisioner for SafeIscsiProvisioner {
     ) -> Result<Vec<std::net::IpAddr>> {
         self.inner.active_session_peer_ips(target_iqn, client_name)
     }
+    fn target_connected(&self, target_iqn: &str) -> Result<bool> {
+        self.inner.target_connected(target_iqn)
+    }
     fn ensure_initiator_acl(&self, spec: &IscsiTargetSpec) -> Result<()> {
         self.inner.ensure_initiator_acl(spec)
     }

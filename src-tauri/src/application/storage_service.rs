@@ -21,6 +21,8 @@ pub use offline_replacement::OfflineReplacement;
 mod offline_deletion;
 pub use offline_deletion::OfflineDeletion;
 pub use offline_deletion::{DeletionSafety, OwnedGameClone};
+mod saved_changes;
+pub use saved_changes::CloneBaseline;
 
 /// Application-level storage orchestration.
 ///
@@ -315,6 +317,8 @@ impl StorageService {
     const GAME_CURRENT_PROP: &'static str = "org.diskless:game-current";
     /// Clone property marking the working copy of an open update session.
     const GAME_UPDATE_PROP: &'static str = "org.diskless:game-update";
+    /// `<guid>:<written>` of a clone before any client could reach it.
+    const GAME_BASELINE_PROP: &'static str = "org.diskless:fresh";
     const GAME_LABEL_PROP: &'static str = "org.diskless:label";
 
     fn zfs_set_props(&self, dataset: &str, properties: &[(&str, &str)]) -> Result<()> {
@@ -1087,6 +1091,7 @@ impl StorageService {
                     format!("failed to clone game master '{master}' for client '{client_id}'")
                 })?;
             self.set_game_clone_props(client_id, master, &clone)?;
+            self.record_game_baseline(&clone);
             #[cfg(test)]
             if let Some(records) = &self.test_game_clones {
                 records
@@ -1501,6 +1506,43 @@ impl StorageService {
         Ok(())
     }
 
+    /// Clone a client's own disk from `snapshot` and check that it exists.
+    fn make_client_clone(&self, snapshot: &str, dataset: &str) -> Result<()> {
+        if self.image_backend.exists(dataset)? {
+            bail!("client storage dataset already exists: {}", dataset);
+        }
+
+        self.image_backend
+            .clone_image(snapshot, dataset)
+            .with_context(|| {
+                format!(
+                    "failed to create ZFS clone '{}' from '{}'",
+                    dataset, snapshot
+                )
+            })?;
+
+        let exists = self
+            .image_backend
+            .exists(dataset)
+            .context("failed to verify newly created client ZFS clone")?;
+
+        if !exists {
+            // Best effort: the clone is not visible, but a partial
+            // dataset may remain. Report a failed removal with the error.
+            if let Err(cleanup) = self.image_backend.destroy(dataset) {
+                bail!(
+                            "ZFS clone was reported successful but does not exist: {}; removing it also failed: {cleanup:#}",
+                            dataset
+                        );
+            }
+            bail!(
+                "ZFS clone was reported successful but does not exist: {}",
+                dataset
+            );
+        }
+        Ok(())
+    }
+
     fn create_client_storage_transaction_inner(
         &self,
         spec: &ClientStorageSpec,
@@ -1527,38 +1569,7 @@ impl StorageService {
 
         match &spec.source {
             StorageSource::Snapshot(snapshot) => {
-                if self.image_backend.exists(&spec.dataset)? {
-                    bail!("client storage dataset already exists: {}", spec.dataset);
-                }
-
-                self.image_backend
-                    .clone_image(snapshot, &spec.dataset)
-                    .with_context(|| {
-                        format!(
-                            "failed to create ZFS clone '{}' from '{}'",
-                            spec.dataset, snapshot
-                        )
-                    })?;
-
-                let exists = self
-                    .image_backend
-                    .exists(&spec.dataset)
-                    .context("failed to verify newly created client ZFS clone")?;
-
-                if !exists {
-                    // Best effort: the clone is not visible, but a partial
-                    // dataset may remain. Report a failed removal with the error.
-                    if let Err(cleanup) = self.image_backend.destroy(&spec.dataset) {
-                        bail!(
-                            "ZFS clone was reported successful but does not exist: {}; removing it also failed: {cleanup:#}",
-                            spec.dataset
-                        );
-                    }
-                    bail!(
-                        "ZFS clone was reported successful but does not exist: {}",
-                        spec.dataset
-                    );
-                }
+                self.make_client_clone(snapshot, &spec.dataset)?;
             }
 
             StorageSource::ExistingVolume(dataset) => {

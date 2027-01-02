@@ -9,11 +9,16 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Modal, PageHeader, StatCard } from "@/components/ui";
 import ClientActionsMenu from "./ClientActionsMenu";
 import { HardDrive, PlusCircle, Users, Wifi, WifiOff, History, Clock, ChevronDown } from "lucide-react";
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../store/useAppStore";
 import { isOnlineStatus } from "@/lib/clientStatus";
+import { listImages } from "@/api/modules/images";
+import { getSettings } from "@/api/modules/system";
+import { listGroups } from "@/api/modules/groups";
+import { exportClientCsv } from "@/lib/clientCsv";
+import ClientCsvImport from "./ClientCsvImport";
 import ClientFormModal from "./ClientFormModal";
 import SystemSection from "./SystemSection";
 import { getNextClientIdentity } from "./clientDefaults";
@@ -34,6 +39,9 @@ const ClientManagement = () => {
     fetchImages,
     fetchMasters,
     masters,
+    imageCatalog,
+    mastersError,
+    mastersLoaded,
     loading,
   } = useAppStore(
     useShallow((state) => ({
@@ -43,9 +51,59 @@ const ClientManagement = () => {
       fetchImages: state.fetchImages,
       fetchMasters: state.fetchMasters,
       masters: state.masters,
+      imageCatalog: state.imageCatalog,
+      mastersError: state.mastersError,
+      mastersLoaded: state.mastersLoaded,
       loading: state.loading,
     })),
   );
+
+  const [groups, setGroups] = useState(null);
+  const [groupsError, setGroupsError] = useState("");
+  const [exportParts, setExportParts] = useState([]);
+  const [exportError, setExportError] = useState("");
+  const [importCatalog, setImportCatalog] = useState(null);
+  const [importError, setImportError] = useState("");
+  const openImport = async () => {
+    setImportError("");
+    try {
+      const [imageRecords, settings] = await Promise.all([listImages(), getSettings()]);
+      setImportCatalog({ imageRecords, targetPrefix: settings.iscsi.target_prefix });
+    } catch (error) {
+      setImportError(error.message || "Unable to load CSV validation settings.");
+    }
+  };
+  const fetchGroups = useCallback(() => listGroups().then(
+    (items) => {
+      setGroups(items);
+      setGroupsError("");
+    },
+    (error) => {
+      setGroups(null);
+      setGroupsError(error.message || "Unable to load groups.");
+    },
+  ), []);
+  useEffect(() => { void fetchGroups(); }, [fetchGroups]);
+
+  const downloadCsv = (csv, filename) => {
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  };
+
+  const exportCsv = () => {
+    setExportError("");
+    try {
+      const parts = exportClientCsv(clients, groups);
+      if (parts.length === 1) downloadCsv(parts[0], "clients.csv");
+      else setExportParts(parts);
+    } catch (error) {
+      setExportError(error.message);
+    }
+  };
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [powerAction, setPowerAction] = useState(null);
@@ -98,8 +156,8 @@ const ClientManagement = () => {
   // refreshData callback for actions
   const refreshData = useCallback(async () => {
     // Saving a Super session adds a snapshot, which the image list carries.
-    await Promise.all([fetchClients(), fetchImages(), fetchMasters()]);
-  }, [fetchClients, fetchImages, fetchMasters]);
+    await Promise.all([fetchClients(), fetchImages(), fetchMasters(), fetchGroups()]);
+  }, [fetchClients, fetchImages, fetchMasters, fetchGroups]);
 
   const openEdit = useCallback((client) => {
     // Snapshots may have been published since this page loaded its images.
@@ -171,6 +229,12 @@ const ClientManagement = () => {
                 Operations <ChevronDown data-icon="inline-end" />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                <DropdownMenuItem disabled={!groups || !mastersLoaded || !!mastersError || !!clientsError} onClick={openImport}>
+                  Import CSV
+                </DropdownMenuItem>
+                <DropdownMenuItem disabled={!groups || !clients.length || !!clientsError} onClick={exportCsv}>
+                  Export CSV
+                </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => setIsScheduledOperationsOpen(true)}>
                   <Clock /> Scheduled Ops
                 </DropdownMenuItem>
@@ -190,6 +254,29 @@ const ClientManagement = () => {
           </div>
         }
       />
+      {groupsError && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
+          <span>Unable to load client groups. {groupsError}</span>
+          <Button variant="outline" onClick={fetchGroups}>Retry groups</Button>
+        </div>
+      )}
+      {exportError && <p role="alert" className="text-sm text-destructive">{exportError}</p>}
+      {exportParts.length > 0 && (
+        <Modal isOpen onClose={() => setExportParts([])} title="Export clients">
+          <p>The export is split into {exportParts.length} files so each fits the import limits.</p>
+          <div className="flex flex-wrap gap-2">
+            {exportParts.map((csv, index) => {
+              const filename = `clients-${index + 1}.csv`;
+              return <Button key={filename} variant="outline" onClick={() => downloadCsv(csv, filename)}>{filename}</Button>;
+            })}
+          </div>
+        </Modal>
+      )}
+      {importError && <p role="alert" className="text-sm text-destructive">{importError}</p>}
+      {importCatalog && (
+        <ClientCsvImport clients={clients} groups={groups ?? []} images={imageCatalog}
+          {...importCatalog} onClose={() => setImportCatalog(null)} refresh={refreshData} />
+      )}
       {clientsError && (
         <div
           role="alert"
@@ -257,6 +344,8 @@ const ClientManagement = () => {
           key={focusClient?.id || "all-clients"}
           handleClientContextMenu={handleClientContextMenu}
           focusClient={focusClient}
+          groups={groups}
+          refresh={refreshData}
         />
       )}
       {contextMenu.isOpen && contextMenu.client && (

@@ -102,7 +102,7 @@ const FormTabPanel = ({ value, children }) => (
 );
 
 const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) => {
-  const { success, error, info } = useToastStore();
+  const { success, error, info, warning } = useToastStore();
   const { user } = useAuth();
   const chapFeatureEnabled = useAppStore(
     (state) => state.appConfig?.settings?.client_features?.enable_chap_authentication === true,
@@ -326,6 +326,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
         if (!startSuper) return;
       }
       let savedClientId = client?.id ?? null;
+      let groupOnly = false;
       if (!client?.id) {
         const created = await addClient(request);
         savedClientId = created?.id ?? null;
@@ -333,7 +334,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
       } else {
         const update = buildClientUpdate(request, dirtyFields, preparedAssignment);
         // A membership-only change has nothing to send to the client itself.
-        const groupOnly =
+        groupOnly =
           Object.keys(update).length === 0 && !isDirty && !refreshBootDrivers &&
           (groupId !== savedGroupId || followGroupImage !== savedFollowGroupImage);
         if (!groupOnly) await updateClient(client.id, update);
@@ -359,10 +360,9 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
             });
           }
         }
-        success(
-          "Client Management",
-          `Client ${data.name} updated successfully.${driverMessage}`
-        );
+        if (!groupOnly) {
+          success("Client Management", `Client ${data.name} updated successfully.${driverMessage}`);
+        }
       }
       // A revision prepared for this client is an image of its own: the group
       // must not replace it at the next boot.
@@ -373,8 +373,10 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
       ) {
         try {
           const joined = await setClientGroup(savedClientId, groupId || null, follows);
-          if (joined?.note) info("Client Management", joined.note);
+          if (joined?.note) (joined.needs_attention ? warning : info)("Client Management", joined.note);
+          if (groupOnly) success("Client Management", `Group updated for ${data.name}.`);
         } catch (groupError) {
+          if (groupOnly) throw groupError;
           // The client itself is saved; only its membership failed.
           error(
             "Client Management",

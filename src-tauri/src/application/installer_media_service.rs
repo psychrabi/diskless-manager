@@ -286,6 +286,16 @@ impl InstallerMediaService {
     /// Rechecks the generated path, regular-file type, byte count, and SHA-256.
     /// Call on explicit readiness/default checks; list operations intentionally avoid hashing large ISOs.
     pub async fn verify_integrity(&self, id: &str) -> Result<InstallerMedia> {
+        self.verify_integrity_with_progress(id, |_| {}).await
+    }
+
+    /// Like [`Self::verify_integrity`], reporting the hashed percentage from a
+    /// blocking thread each time it grows.
+    pub async fn verify_integrity_with_progress(
+        &self,
+        id: &str,
+        on_percent: impl Fn(u8) + Send + 'static,
+    ) -> Result<InstallerMedia> {
         let item = self
             .media
             .get(id)
@@ -305,27 +315,19 @@ impl InstallerMediaService {
         if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
             bail!("managed installer media is not a regular file");
         }
-        let mut file = tokio::fs::File::open(&expected)
+        let file = tokio::fs::File::open(&expected)
             .await
             .context("failed to open managed installer media")?;
         let file_metadata = file.metadata().await?;
         if !file_metadata.is_file() || file_metadata.len() != item.byte_size {
             bail!("managed installer media size differs from catalog");
         }
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; 1024 * 1024];
-        let mut size = 0u64;
-        loop {
-            let read = file.read(&mut buffer).await?;
-            if read == 0 {
-                break;
-            }
-            size = size
-                .checked_add(read as u64)
-                .context("managed installer media size overflow")?;
-            hasher.update(&buffer[..read]);
-        }
-        if size != item.byte_size || format!("{:x}", hasher.finalize()) != item.checksum {
+        let (file, expected_size) = (file.into_std().await, item.byte_size);
+        let (size, checksum) =
+            tokio::task::spawn_blocking(move || hash_file(file, expected_size, on_percent))
+                .await
+                .context("installer media verification task failed")??;
+        if size != item.byte_size || checksum != item.checksum {
             bail!("managed installer media checksum differs from catalog");
         }
         Ok(item)
@@ -417,6 +419,38 @@ impl InstallerMediaService {
 
 fn is_generated_id(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
+}
+
+/// Return the byte count and SHA-256 of a file, reporting each new percentage.
+fn hash_file(
+    mut file: std::fs::File,
+    expected_size: u64,
+    on_percent: impl Fn(u8),
+) -> Result<(u64, String)> {
+    use std::io::Read;
+
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut size = 0u64;
+    let mut reported = None;
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("read managed installer media"),
+        };
+        size = size
+            .checked_add(read as u64)
+            .context("managed installer media size overflow")?;
+        hasher.update(&buffer[..read]);
+        let percent = (u128::from(size) * 100 / u128::from(expected_size.max(1))).min(100) as u8;
+        if reported != Some(percent) {
+            reported = Some(percent);
+            on_percent(percent);
+        }
+    }
+    Ok((size, format!("{:x}", hasher.finalize())))
 }
 
 struct UploadCleanup {
@@ -800,6 +834,14 @@ mod tests {
             )
             .await
             .unwrap();
+        let (sender, percentages) = std::sync::mpsc::channel();
+        service
+            .verify_integrity_with_progress(&changed.id, move |percent| {
+                sender.send(percent).unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(percentages.iter().last(), Some(100));
         let mut bytes = tokio::fs::read(&changed.managed_path).await.unwrap();
         bytes[100] ^= 1;
         tokio::fs::write(&changed.managed_path, bytes)

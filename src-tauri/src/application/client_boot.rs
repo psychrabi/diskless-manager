@@ -541,7 +541,8 @@ pub async fn record_boot_failure(state: &AppState, id: &str, error: &str) -> Res
         .await?
         .context("client disappeared while recording boot failure")?;
     let now = chrono::Utc::now().timestamp();
-    record_boot_failure_row(&state.db_pool, id, error, now).await
+    record_boot_failure_row(&state.db_pool, id, error, now).await?;
+    crate::application::boot_handoff_service::record_failure(&state.db_pool, id, error, now).await
 }
 
 /// Persist a boot-provisioning diagnostic for a client the caller already

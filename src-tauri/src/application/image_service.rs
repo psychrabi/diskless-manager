@@ -18,6 +18,21 @@ use crate::{
     validation::validate_zfs_name,
 };
 
+const IMPORT_STAGE_PREFIX: &str = ".disk-image-upload-";
+const IMPORT_STAGE_ID_LENGTH: usize = 16;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ImageImportError {
+    #[error("An image with that name already exists")]
+    Exists,
+    #[error("Insufficient server storage for the disk image")]
+    NoSpace,
+    #[error("Configure an image pool before importing a disk image")]
+    NoPool,
+    #[error("Invalid image name or OS type")]
+    InvalidMetadata,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("Master image is reserved for Super Client. Select a snapshot to boot this image.")]
 pub(crate) struct SuperMasterAssignmentReserved;
@@ -1153,44 +1168,133 @@ impl ImageService {
         Ok(newer_ids.len())
     }
 
-    pub async fn import(&self, request: ImportImageRequest) -> Result<Image> {
+    pub(crate) fn import_stage(root: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
+        let root = root.canonicalize()?;
+        let fs = rustix::fs::statfs(&root)?;
+        anyhow::ensure!(
+            !root.starts_with("/tmp")
+                && !root.starts_with("/var/tmp")
+                && !matches!(fs.f_type as u64, 0x01021994 | 0x858458f6),
+            "disk image staging requires persistent storage"
+        );
+        let stage = tempfile::Builder::new()
+            .prefix(IMPORT_STAGE_PREFIX)
+            .rand_bytes(IMPORT_STAGE_ID_LENGTH)
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(root)
+            .context("failed to create disk image stage")?;
+        let source = stage.path().join(Uuid::new_v4().to_string());
+        Ok((stage, source))
+    }
+
+    pub(crate) fn staging_capacity(path: &Path) -> Result<u64> {
+        Ok(fs2::available_space(path)?.saturating_sub(64 * 1024 * 1024))
+    }
+
+    pub(crate) fn reconcile_import_stages(root: &Path) -> Result<()> {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .strip_prefix(IMPORT_STAGE_PREFIX.as_bytes())
+                    .is_some_and(|id| {
+                        id.len() == IMPORT_STAGE_ID_LENGTH
+                            && id.iter().all(u8::is_ascii_alphanumeric)
+                    })
+            {
+                std::fs::remove_dir_all(entry.path())
+                    .context("failed to remove abandoned disk image stage")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn import(
+        &self,
+        request: ImportImageRequest,
+        stage: tempfile::TempDir,
+        source: PathBuf,
+    ) -> Result<Image> {
         self.run_blocking(move |service| {
-            Box::pin(async move { service.import_blocking(request).await })
+            Box::pin(async move {
+                let result = service.import_blocking(request, &source).await;
+                if let Err(error) = stage.close() {
+                    tracing::error!(%error, "Could not clean up disk image staging");
+                }
+                result
+            })
         })
         .await
     }
 
-    async fn import_blocking(&self, request: ImportImageRequest) -> Result<Image> {
-        let _guard = self.lock_master_mutations().await;
-        use crate::infrastructure::image::{ImageConversionBackend, QemuImgBackend};
+    pub async fn import_path(&self, request: ImportImageRequest) -> Result<Image> {
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                let source = PathBuf::from(&request.source_path);
+                service.import_blocking(request, &source).await
+            })
+        })
+        .await
+    }
 
-        validate_zfs_name(&request.name)?;
+    pub(crate) async fn preflight_import(&self, name: String) -> Result<()> {
+        self.run_blocking(move |service| {
+            Box::pin(async move { service.import_destination(&name).map(|_| ()) })
+        })
+        .await
+    }
 
-        let source = std::path::Path::new(&request.source_path);
-
-        if !source.exists() {
-            bail!("source image '{}' does not exist", request.source_path);
-        }
-
-        request.os_type.parse::<OsType>()?;
-
-        let converter = QemuImgBackend::new();
-
-        let source_info = converter.info(source)?;
-
-        let parent = self.backend.image_parent()?;
-
-        let destination = format!("{}/{}", parent, request.name);
-
+    fn import_destination(&self, name: &str) -> Result<(String, u64)> {
+        validate_zfs_name(name).map_err(|_| ImageImportError::InvalidMetadata)?;
+        let parent = self
+            .backend
+            .image_parent()
+            .context(ImageImportError::NoPool)?;
+        let destination = format!("{parent}/{name}");
         if self.backend.exists(&destination)? {
-            bail!("image '{}' already exists", destination);
+            bail!(ImageImportError::Exists);
         }
+        let pool = parent.split('/').next().context(ImageImportError::NoPool)?;
+        let free = crate::infrastructure::zfs::pool_free_bytes(pool)?;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        anyhow::ensure!(free >= GIB, ImageImportError::NoSpace);
+        Ok((destination, free / GIB))
+    }
 
+    async fn import_blocking(&self, request: ImportImageRequest, source: &Path) -> Result<Image> {
+        use crate::infrastructure::image::conversion::ImageSourceError;
+        use crate::infrastructure::image::{ImageConversionBackend, QemuImgBackend};
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let _guard = self.lock_master_mutations().await;
+        request
+            .os_type
+            .parse::<OsType>()
+            .map_err(|_| ImageImportError::InvalidMetadata)?;
+        let (destination, available_gib) = self.import_destination(&request.name)?;
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(source)
+            .context(ImageSourceError::Invalid)?;
+        anyhow::ensure!(input.metadata()?.is_file(), ImageSourceError::Invalid);
+
+        // Pin the inode across probing, conversion and raw copying. The PID
+        // makes this descriptor path usable by the existing external tools.
+        let pinned = PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            input.as_raw_fd()
+        ));
+        let source_info = QemuImgBackend::new().info(&pinned)?;
         let size_bytes = source_info.virtual_size;
-
-        if size_bytes == 0 {
-            bail!("source image has zero virtual size");
-        }
+        anyhow::ensure!(size_bytes != 0, ImageSourceError::Invalid);
+        anyhow::ensure!(
+            size_bytes.div_ceil(1024 * 1024 * 1024) <= available_gib,
+            ImageImportError::NoSpace
+        );
 
         let image_id = Uuid::new_v4().to_string();
         self.repository
@@ -1199,7 +1303,7 @@ impl ImageService {
         let result = self
             .import_volume(
                 &request,
-                source,
+                &pinned,
                 source_info.format,
                 &destination,
                 size_bytes,
@@ -1935,7 +2039,7 @@ impl ImageService {
         let release = format!("{}@{name}", image.name);
         let staged = format!("{working}@{name}");
         self.backend
-            .finish_interrupted_release(&origin, &staged, &release)?;
+            .finish_interrupted_release(&origin, &staged, &release, None)?;
         if !self.backend.exists(&release)? {
             self.backend.validate_unmounted(&image.name)?;
             self.verify_super_working_volume(working, &origin)?;
@@ -1944,7 +2048,7 @@ impl ImageService {
                 self.backend.create_snapshot(working, name)?;
             }
             self.backend
-                .adopt_clone_release(&origin, &staged, &release)?;
+                .adopt_clone_release(&origin, &staged, &release, None)?;
             self.backend.settle_device_changes(&[&image.name])?;
             anyhow::ensure!(
                 self.backend.exists(&release)?,
@@ -2010,17 +2114,38 @@ impl ImageService {
         clone: &str,
         release: &str,
     ) -> Result<Publication> {
-        let (id, origin, clone, release) = (
+        self.publish_replacing(id, origin, clone, release, None)
+            .await
+    }
+
+    /// As [`Self::publish_into_source`], but the replaced volume is destroyed
+    /// only if its identity is `retired_guid`.
+    pub(crate) async fn publish_replacing(
+        &self,
+        id: &str,
+        origin: &str,
+        clone: &str,
+        release: &str,
+        retired_guid: Option<&str>,
+    ) -> Result<Publication> {
+        let (id, origin, clone, release, retired_guid) = (
             id.to_owned(),
             origin.to_owned(),
             clone.to_owned(),
             release.to_owned(),
+            retired_guid.map(str::to_owned),
         );
         // Sending the changes can take minutes, and must finish once started.
         self.run_blocking(move |service| {
             Box::pin(async move {
                 service
-                    .publish_into_source_blocking(&id, &origin, &clone, &release)
+                    .publish_into_source_blocking(
+                        &id,
+                        &origin,
+                        &clone,
+                        &release,
+                        retired_guid.as_deref(),
+                    )
                     .await
             })
         })
@@ -2043,14 +2168,19 @@ impl ImageService {
         origin: &str,
         clone: &str,
         release: &str,
+        retired_guid: Option<&str>,
     ) -> Result<Publication> {
         let _guard = self.lock_master_mutations().await;
         let image = self.get(id).await?;
+        if let Some(guid) = retired_guid {
+            let retired = self.backend.retired_volume(&image.name, release)?;
+            self.retired_volume_remains_blocking(&retired, guid)?;
+        }
         let base = format!("{}@{origin}", image.name);
         let target = format!("{}@{release}", image.name);
         let staged = format!("{clone}@{release}");
         self.backend
-            .finish_interrupted_release(&base, &staged, &target)?;
+            .finish_interrupted_release(&base, &staged, &target, retired_guid)?;
         if self.backend.exists(&target)? {
             // Ours from an earlier attempt, or a name taken in the meantime.
             // Publishing consumes the working copy, so without one it is ours.
@@ -2083,7 +2213,10 @@ impl ImageService {
                 self.backend.create_snapshot(clone, release)?;
             }
             // A refused receive leaves the image as it was.
-            if let Err(error) = self.backend.adopt_clone_release(&base, &staged, &target) {
+            if let Err(error) =
+                self.backend
+                    .adopt_clone_release(&base, &staged, &target, retired_guid)
+            {
                 self.remove_super_checkpoint(clone, release)?;
                 return Ok(Publication::Refused(format!("{error:#}")));
             }
@@ -2093,15 +2226,126 @@ impl ImageService {
                 "published snapshot is missing"
             );
         }
-        if !self
-            .snapshots(&image.id)
-            .await?
-            .iter()
-            .any(|snapshot| snapshot.name == release)
-        {
-            self.record_snapshot(&image, release, false).await?;
+        let recorded = self.repository.list().await?.iter().any(|snapshot| {
+            snapshot.kind == ImageKind::Snapshot
+                && snapshot.parent_id.as_deref() == Some(image.id.as_str())
+                && snapshot.name == release
+        });
+        if !recorded {
+            // A private draft keeps its snapshot private until it is published.
+            self.record_snapshot(&image, release, image.status == "draft")
+                .await?;
         }
         Ok(Publication::Added)
+    }
+
+    /// Check offline that a verified first boot left a disk that can be published.
+    pub(crate) async fn verify_first_boot(&self, volume: &str) -> Result<()> {
+        let volume = volume.to_owned();
+        self.run_blocking(move |service| {
+            Box::pin(async move { service.backend.verify_first_boot(&volume) })
+        })
+        .await
+    }
+
+    /// The name and storage identity `image` will have once `release` replaced it.
+    pub(crate) async fn plan_retirement(
+        &self,
+        image: &str,
+        release: &str,
+    ) -> Result<(String, String)> {
+        let (image, release) = (image.to_owned(), release.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                let retired = service.backend.retired_volume(&image, &release)?;
+                anyhow::ensure!(
+                    !service.backend.exists(&retired)?,
+                    "'{retired}' already exists and does not belong to this installation"
+                );
+                Ok((retired, service.backend.volume_guid(&image)?))
+            })
+        })
+        .await
+    }
+
+    /// Whether the replaced volume is still there. Fails if another volume has
+    /// taken its name.
+    pub(crate) async fn retired_volume_remains(&self, retired: &str, guid: &str) -> Result<bool> {
+        let (retired, guid) = (retired.to_owned(), guid.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move { service.retired_volume_remains_blocking(&retired, &guid) })
+        })
+        .await
+    }
+
+    fn retired_volume_remains_blocking(&self, retired: &str, guid: &str) -> Result<bool> {
+        if !self.backend.exists(retired)? {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            self.backend.volume_guid(retired)? == guid,
+            "'{retired}' is not the volume this installation replaced"
+        );
+        Ok(true)
+    }
+
+    /// Whether `clone` is still an unused working copy of `origin`, so that a
+    /// refused publication changed nothing.
+    pub(crate) async fn is_clone_of(&self, clone: &str, origin: &str) -> Result<bool> {
+        let (clone, origin) = (clone.to_owned(), origin.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                Ok(service.backend.clone_origin(&clone)?.as_deref() == Some(origin.as_str()))
+            })
+        })
+        .await
+    }
+
+    /// Destroy the volume `image` replaced and the snapshot both came from, and
+    /// confirm that neither is left. Safe to retry.
+    pub(crate) async fn discard_replaced_draft(
+        &self,
+        image: &Image,
+        origin: &str,
+        retired: &str,
+        guid: &str,
+    ) -> Result<()> {
+        let (name, volume, guid) = (image.name.clone(), retired.to_owned(), guid.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                let _guard = service.lock_master_mutations().await;
+                if service.retired_volume_remains_blocking(&volume, &guid)? {
+                    service
+                        .backend
+                        .discard_retired_volume(&name, &volume, &guid)?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+        self.delete_session_snapshot(&image.id, origin).await?;
+        let gone = [retired.to_owned(), format!("{}@{origin}", image.name)];
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                for name in &gone {
+                    anyhow::ensure!(!service.backend.exists(name)?, "'{name}' is still there");
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// See [`ImageRepository::publish_first_boot`].
+    pub(crate) async fn publish_first_boot(
+        &self,
+        session_id: &str,
+        draft_id: &str,
+        snapshot: &str,
+    ) -> Result<()> {
+        self.repository
+            .publish_first_boot(session_id, draft_id, snapshot)
+            .await
     }
 
     /// Publish an in-place Super save as a new release snapshot.
@@ -2366,7 +2610,12 @@ impl ImageService {
         let mut imported_snapshots = 0;
 
         let pending = self.repository.image_storage_recovery().await?;
+        let retired = self.repository.retired_volumes().await?;
         for volume in &volumes {
+            // A replaced draft still holds an answer file with a password.
+            if retired.contains(&volume.name) {
+                continue;
+            }
             // Writable Super volumes belong to their session journal.
             if volume
                 .name

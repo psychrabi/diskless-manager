@@ -11,7 +11,7 @@ pub fn api_address(configured: Option<&str>) -> anyhow::Result<SocketAddr> {
         .map_err(|error| anyhow::anyhow!("invalid API bind address '{value}': {error}"))
 }
 
-async fn bind_listener(addr: SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
+pub(super) async fn bind_listener(addr: SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|error| anyhow::anyhow!("failed to bind API server to {addr}: {error}"))
@@ -44,6 +44,12 @@ impl ApiServer {
 }
 
 impl BoundApiServer {
+    /// The application, for serving on a second listener. Clones share their
+    /// rate and concurrency limits.
+    pub fn router(&self) -> axum::Router {
+        self.app.clone()
+    }
+
     pub async fn serve_with_shutdown(
         self,
         shutdown_rx: oneshot::Receiver<()>,

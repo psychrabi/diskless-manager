@@ -13,8 +13,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
+use super::saved_changes::{blocked, examine, Blocked, Check, Loss};
 use crate::{
-    persistence::repositories::image::stored_image_status, validation::validate_dataset_name,
+    persistence::repositories::{
+        client::{confirm_policy, prepare_policy_change, restore_unverified_policy},
+        image::stored_image_status,
+    },
+    state::AppState,
+    validation::validate_dataset_name,
 };
 
 const MAX_NAME_CHARS: usize = 64;
@@ -28,10 +34,22 @@ pub enum GroupError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
+    /// The clients that would lose changes, and how to go on.
+    #[error("{}", sentences(.0))]
+    SavedChanges(Vec<Blocked>),
+    /// The change was stored before the clients turned out to have changes, and
+    /// taking it back failed.
+    #[error("{} The change was already stored and could not be taken back. Persistence is turned back on before anything is deleted; check the group's settings and the server log.", sentences(.0))]
+    NotUndone(Vec<Blocked>),
     #[error("{0} not found")]
     NotFound(&'static str),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+}
+
+fn sentences(blocked: &[Blocked]) -> String {
+    let sentences: Vec<String> = blocked.iter().map(ToString::to_string).collect();
+    sentences.join(" ")
 }
 
 /// Group settings as submitted by an operator. Blank strings mean "not set".
@@ -75,6 +93,8 @@ pub struct GroupView {
     pub client_ids: Vec<String>,
     /// Members that keep an image of their own instead of the group's.
     pub overriding_client_ids: Vec<String>,
+    /// Members that do not have all of the group's settings yet.
+    pub unapplied_client_ids: Vec<String>,
     /// First address of the range no client uses, when a range is set and
     /// not exhausted.
     pub next_free_ip: Option<String>,
@@ -308,6 +328,17 @@ async fn write_group(
     Ok(())
 }
 
+/// What a member has now of the settings its group decides.
+struct MemberSettings {
+    id: String,
+    ip: Option<Ipv4Addr>,
+    follows_image: bool,
+    image: (String, Option<String>),
+    keep_writeback: bool,
+    use_game_disk: bool,
+    game_disks: Vec<String>,
+}
+
 pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
     let mut game_disks: HashMap<String, Vec<String>> = HashMap::new();
     for row in sqlx::query(
@@ -324,8 +355,20 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
 
     let mut members: HashMap<String, Vec<String>> = HashMap::new();
     let mut overriding: HashMap<String, Vec<String>> = HashMap::new();
+    let mut settings: HashMap<String, Vec<MemberSettings>> = HashMap::new();
+    let mut selections: HashMap<String, Vec<String>> = HashMap::new();
+    for (client, master) in sqlx::query_as::<_, (String, String)>(
+        "SELECT client_id, master_dataset FROM client_game_disks ORDER BY master_dataset",
+    )
+    .fetch_all(pool)
+    .await?
+    {
+        selections.entry(client).or_default().push(master);
+    }
     let mut used_ips = HashSet::new();
-    for row in sqlx::query("SELECT id, ip, group_id, follow_group_image FROM clients ORDER BY name")
+    for row in sqlx::query(
+        "SELECT id, ip, group_id, follow_group_image, master, snapshot, COALESCE(keep_writeback, 1) <> 0 AS keeps, COALESCE(use_game_disk, 0) <> 0 AS games FROM clients ORDER BY name",
+    )
         .fetch_all(pool)
         .await?
     {
@@ -341,6 +384,18 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
                     .or_default()
                     .push(id.clone());
             }
+            settings
+                .entry(group_id.clone())
+                .or_default()
+                .push(MemberSettings {
+                    ip: ip.parse().ok(),
+                    follows_image: row.try_get("follow_group_image")?,
+                    image: (row.try_get("master")?, row.try_get("snapshot")?),
+                    keep_writeback: row.try_get("keeps")?,
+                    use_game_disk: row.try_get("games")?,
+                    game_disks: selections.remove(&id).unwrap_or_default(),
+                    id: id.clone(),
+                });
             members.entry(group_id).or_default().push(id);
         }
     }
@@ -361,6 +416,8 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
         }
     }
 
+    let default_image = default_image(pool).await?;
+
     rows.into_iter()
         .map(|row| {
             let id: String = row.try_get("id")?;
@@ -375,17 +432,46 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupView>, GroupError> {
                 (Some(master), None) => latest.get(master).cloned(),
                 _ => None,
             };
+            let is_default: bool = row.try_get("is_default")?;
+            let image = match (&master, snapshot.as_ref().or(latest_snapshot.as_ref())) {
+                (Some(master), Some(snapshot)) => Some((master.clone(), snapshot.clone())),
+                (None, _) if is_default => default_image.clone(),
+                _ => None,
+            };
+            let keep_writeback = row.try_get("keep_writeback")?;
+            let use_game_disk = row.try_get("use_game_disk")?;
+            let games = game_disks.remove(&id).unwrap_or_default();
+            let range = stored_range(ip_start.as_deref(), ip_end.as_deref());
+            let unapplied_client_ids = settings
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|member| {
+                    member.keep_writeback != keep_writeback
+                        || member.use_game_disk != use_game_disk
+                        || (use_game_disk && member.game_disks != games)
+                        || range.is_some_and(|(start, end)| {
+                            !member.ip.is_some_and(|ip| start <= ip && ip <= end)
+                        })
+                        || (member.follows_image
+                            && image.as_ref().is_some_and(|(master, snapshot)| {
+                                member.image != (master.clone(), Some(snapshot.clone()))
+                            }))
+                })
+                .map(|member| member.id)
+                .collect();
             Ok(GroupView {
                 name: row.try_get("name")?,
-                is_default: row.try_get("is_default")?,
+                is_default,
+                unapplied_client_ids,
                 master,
                 snapshot,
                 latest_snapshot,
                 ip_start,
                 ip_end,
-                keep_writeback: row.try_get("keep_writeback")?,
-                use_game_disk: row.try_get("use_game_disk")?,
-                game_disks: game_disks.remove(&id).unwrap_or_default(),
+                keep_writeback,
+                use_game_disk,
+                game_disks: games,
                 client_ids: members.remove(&id).unwrap_or_default(),
                 overriding_client_ids: overriding.remove(&id).unwrap_or_default(),
                 next_free_ip,
@@ -407,31 +493,314 @@ pub async fn create(pool: &SqlitePool, input: GroupInput) -> Result<GroupView, G
     let group = validate(input)?;
     ensure_assignable_image(pool, &group).await?;
     let id = uuid::Uuid::new_v4().to_string();
-    let mut tx = pool.begin().await?;
+    // Reads before it writes, so it must hold the write lock from the start.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     ensure_no_conflicts(&mut tx, &group, None).await?;
     write_group(&mut tx, &id, &group, true).await?;
     tx.commit().await?;
     view(pool, &id).await
 }
 
-pub async fn update(
+/// Whether a client record names a disk.
+pub(super) fn has_disk(writeback: Option<&str>) -> bool {
+    writeback.is_some_and(|dataset| !dataset.trim().is_empty())
+}
+
+/// Persistent clients with disks that `loss` may affect, as `(id, name)`:
+/// `client_id` itself, or every member of `group_id`.
+async fn persistent_clients(
+    tx: &mut Transaction<'_, Sqlite>,
+    group_id: Option<&str>,
+    client_id: Option<&str>,
+    loss: &Loss,
+) -> Result<Vec<(String, String)>, GroupError> {
+    let rows: Vec<(String, String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT id, name, writeback, COALESCE(use_game_disk, 0) <> 0 FROM clients
+         WHERE COALESCE(keep_writeback, 1) <> 0 AND (group_id = ? OR id = ?) ORDER BY name, id",
+    )
+    .bind(group_id)
+    .bind(client_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, writeback, games)| {
+            *games || (matches!(loss, Loss::Persistence) && has_disk(writeback.as_deref()))
+        })
+        .map(|(id, name, _, _)| (id, name))
+        .collect())
+}
+
+/// Turn off persistence for clients without saved changes (see
+/// [`super::saved_changes`]), as part of the caller's transaction. The
+/// caller then checks the disks again and calls [`confirm_stopped`].
+async fn disable_persistence(
+    tx: &mut Transaction<'_, Sqlite>,
+    clients: &[(String, String)],
+) -> Result<(), sqlx::Error> {
+    for (id, _) in clients {
+        prepare_policy_change(&mut *tx, id, false).await?;
+        sqlx::query("UPDATE clients SET keep_writeback = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Refuse to turn off the persistence of a client that has saved changes.
+///
+/// Same preconditions as [`blocked`]. The caller then stores the policy and
+/// calls [`verify_stopped`].
+pub async fn refuse_saved_changes(state: &AppState, client_id: &str) -> Result<(), GroupError> {
+    let check = Check {
+        loss: &Loss::Persistence,
+        keeps: true,
+        measure: true,
+    };
+    examine(state, client_id, check)
+        .await
+        .map_err(|blocked| GroupError::SavedChanges(vec![blocked]))
+}
+
+/// Check a client again whose persistence was just turned off, and turn it back
+/// on when the client wrote in the meantime.
+pub async fn verify_stopped(state: &AppState, client_id: &str) -> Result<(), GroupError> {
+    let pool = &state.db_pool;
+    let Err(error) = refuse_saved_changes(state, client_id).await else {
+        return confirm_stopped(pool, &[(client_id.to_owned(), String::new())]).await;
+    };
+    let GroupError::SavedChanges(blocked) = error else {
+        return Err(error);
+    };
+    let undone = restore_unverified_policy(pool, Some(client_id)).await;
+    Err(undone_or_not(
+        undone.map(|_| ()).map_err(Into::into),
+        blocked,
+    ))
+}
+
+/// Turn off one client's persistence because its group does not keep changes.
+/// Without `measure`, only a client without any disk qualifies.
+pub(super) async fn stop_keeping_changes(
+    state: &AppState,
+    client_id: &str,
+    measure: bool,
+) -> Result<(), GroupError> {
+    let pool = &state.db_pool;
+    let check = Check {
+        loss: &Loss::Persistence,
+        keeps: true,
+        measure,
+    };
+    examine(state, client_id, check)
+        .await
+        .map_err(|blocked| GroupError::SavedChanges(vec![blocked]))?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    disable_persistence(&mut tx, &[(client_id.to_owned(), String::new())]).await?;
+    tx.commit().await?;
+    verify_stopped(state, client_id).await
+}
+
+/// Persistence stays off: the clients' disks proved unchanged once more.
+async fn confirm_stopped(
     pool: &SqlitePool,
+    clients: &[(String, String)],
+) -> Result<(), GroupError> {
+    if clients.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for (id, _) in clients {
+        confirm_policy(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The error for a stored change that had to be taken back.
+fn undone_or_not(undone: Result<(), GroupError>, blocked: Vec<Blocked>) -> GroupError {
+    match undone {
+        Ok(()) => GroupError::SavedChanges(blocked),
+        Err(error) => {
+            tracing::error!(
+                clients = %sentences(&blocked),
+                "COULD NOT TAKE BACK a change that may cost saved changes; persistence returns before anything is deleted: {error}"
+            );
+            GroupError::NotUndone(blocked)
+        }
+    }
+}
+
+/// Turn persistence back on in the transaction that takes a change back.
+async fn restore_persistence(
+    tx: &mut Transaction<'_, Sqlite>,
+    clients: &[(String, String)],
+) -> Result<(), sqlx::Error> {
+    for (id, _) in clients {
+        restore_unverified_policy(&mut **tx, Some(id)).await?;
+    }
+    Ok(())
+}
+
+/// Save a group. Turning its persistence off also turns it off for its
+/// members. That, and taking game disks away, is refused while a member would
+/// lose saved changes.
+///
+/// The caller holds the fleet-wide mutation lock and runs in a task that a
+/// dropped request cannot cancel.
+pub async fn update(
+    state: &AppState,
     id: &str,
     input: GroupInput,
 ) -> Result<GroupView, GroupError> {
+    let pool = &state.db_pool;
     let group = validate(input)?;
     ensure_assignable_image(pool, &group).await?;
+    restore_unverified_policy(pool, None).await?;
     let mut tx = pool.begin().await?;
     ensure_no_conflicts(&mut tx, &group, Some(id)).await?;
-    write_group(&mut tx, id, &group, false).await?;
-    tx.commit().await?;
+    let previous = stored_group(&mut tx, id).await?;
+    let loss = update_loss(&mut tx, id, &group).await?;
+    let members = match &loss {
+        Some(loss) => persistent_clients(&mut tx, Some(id), None, loss).await?,
+        None => Vec::new(),
+    };
+    tx.rollback().await?;
+
+    let Some(loss) = loss else {
+        store_update(pool, id, &group, &[]).await?;
+        return view(pool, id).await;
+    };
+    let refused = blocked(state, &members, &loss).await;
+    if !refused.is_empty() {
+        return Err(GroupError::SavedChanges(refused));
+    }
+    let stopping = match loss {
+        Loss::Persistence => members.as_slice(),
+        Loss::GameDisks { .. } => &[],
+    };
+    store_update(pool, id, &group, stopping).await?;
+    // Members could still log in and write until now.
+    let changed = blocked(state, &members, &loss).await;
+    if !changed.is_empty() {
+        let undone = undo_update(pool, id, &previous, stopping).await;
+        return Err(undone_or_not(undone, changed));
+    }
+    confirm_stopped(pool, stopping).await?;
     view(pool, id).await
+}
+
+/// What members may lose when the group is saved as `group`.
+async fn update_loss(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    group: &ValidGroup,
+) -> Result<Option<Loss>, GroupError> {
+    let Some((keeps, games)) = group_policy(tx, id).await? else {
+        return Ok(None);
+    };
+    if keeps && !group.keep_writeback {
+        return Ok(Some(Loss::Persistence));
+    }
+    let new_games = Loss::GameDisks {
+        use_game_disk: group.use_game_disk,
+        selected: group.game_disks.iter().cloned().collect(),
+    };
+    Ok((games != new_games).then_some(new_games))
+}
+
+/// Whether a group keeps changes, and its game disks; `None` for no such group.
+async fn group_policy(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+) -> Result<Option<(bool, Loss)>, GroupError> {
+    let policy: Option<(bool, bool)> =
+        sqlx::query_as("SELECT keep_writeback, use_game_disk FROM client_groups WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((keeps, use_game_disk)) = policy else {
+        return Ok(None);
+    };
+    let selected = sqlx::query_scalar(
+        "SELECT master_dataset FROM client_group_game_disks WHERE group_id = ? ORDER BY master_dataset",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(Some((
+        keeps,
+        Loss::GameDisks {
+            use_game_disk,
+            selected,
+        },
+    )))
+}
+
+async fn store_update(
+    pool: &SqlitePool,
+    id: &str,
+    group: &ValidGroup,
+    stopping: &[(String, String)],
+) -> Result<(), GroupError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    ensure_no_conflicts(&mut tx, group, Some(id)).await?;
+    disable_persistence(&mut tx, stopping).await?;
+    write_group(&mut tx, id, group, false).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Take a group edit back. The fleet-wide lock is still held, so nothing else
+/// can have changed since.
+async fn undo_update(
+    pool: &SqlitePool,
+    id: &str,
+    previous: &ValidGroup,
+    stopping: &[(String, String)],
+) -> Result<(), GroupError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    restore_persistence(&mut tx, stopping).await?;
+    write_group(&mut tx, id, previous, false).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A group as it is stored now.
+async fn stored_group(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+) -> Result<ValidGroup, GroupError> {
+    let row = sqlx::query(
+        "SELECT name, master, snapshot, ip_start, ip_end, keep_writeback, use_game_disk FROM client_groups WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(GroupError::NotFound("Group"))?;
+    let game_disks: Vec<String> =
+        sqlx::query_scalar("SELECT master_dataset FROM client_group_game_disks WHERE group_id = ?")
+            .bind(id)
+            .fetch_all(&mut **tx)
+            .await?;
+    let ip_start: Option<String> = row.try_get("ip_start")?;
+    let ip_end: Option<String> = row.try_get("ip_end")?;
+    Ok(ValidGroup {
+        name: row.try_get("name")?,
+        master: row.try_get("master")?,
+        snapshot: row.try_get("snapshot")?,
+        range: stored_range(ip_start.as_deref(), ip_end.as_deref()),
+        keep_writeback: row.try_get("keep_writeback")?,
+        use_game_disk: row.try_get("use_game_disk")?,
+        game_disks: game_disks.into_iter().collect(),
+    })
 }
 
 /// Deletes a group. Its members stay as they are and become ungrouped.
 /// The default group is kept: enrollment places new clients in it.
 pub async fn delete(pool: &SqlitePool, id: &str) -> Result<(), GroupError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let is_default: Option<bool> =
         sqlx::query_scalar("SELECT is_default FROM client_groups WHERE id=?")
             .bind(id)
@@ -462,32 +831,129 @@ pub async fn delete(pool: &SqlitePool, id: &str) -> Result<(), GroupError> {
 /// `follow_group_image` says whether the member boots the group's image
 /// (`true`) or keeps an image of its own. Only the membership is stored here;
 /// the group's settings reach the client through [`member_defaults`].
+///
+/// A persistent client with a disk is refused by a group that does not keep
+/// changes, or that may take its game disks away; [`join_group`] first checks
+/// whether the disks have any.
 pub async fn set_client_group(
     pool: &SqlitePool,
     client_id: &str,
     group_id: Option<&str>,
     follow_group_image: bool,
 ) -> Result<(), GroupError> {
-    let mut tx = pool.begin().await?;
-    if let Some(group_id) = group_id {
-        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM client_groups WHERE id=?")
-            .bind(group_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if exists.is_none() {
-            return Err(GroupError::NotFound("Group"));
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some((clients, _)) = clients_at_risk(&mut tx, client_id, group_id).await? {
+        if !clients.is_empty() {
+            return Err(GroupError::Conflict(
+                "The client may have saved changes that this group does not keep".into(),
+            ));
         }
     }
+    write_membership(&mut tx, client_id, group_id, follow_group_image).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`set_client_group`] for a client that may have a disk. Joining a group that
+/// does not keep changes turns off the client's persistence together with the
+/// membership, and is refused when the client has saved changes.
+///
+/// Same preconditions as [`blocked`]. Runs in a task that a dropped request
+/// cannot cancel.
+pub async fn join_group(
+    state: &AppState,
+    client_id: &str,
+    group_id: Option<&str>,
+    follow_group_image: bool,
+) -> Result<(), GroupError> {
+    let pool = &state.db_pool;
+    restore_unverified_policy(pool, Some(client_id)).await?;
+    let mut tx = pool.begin().await?;
+    let at_risk = clients_at_risk(&mut tx, client_id, group_id).await?;
+    let previous: Option<(Option<String>, bool)> =
+        sqlx::query_as("SELECT group_id, follow_group_image FROM clients WHERE id = ?")
+            .bind(client_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.rollback().await?;
+    let (Some((previous_group, followed)), (clients, loss)) = (
+        previous,
+        at_risk.unwrap_or_else(|| (Vec::new(), Loss::Persistence)),
+    ) else {
+        return Err(GroupError::NotFound("Client"));
+    };
+    let refused = blocked(state, &clients, &loss).await;
+    if !refused.is_empty() {
+        return Err(GroupError::SavedChanges(refused));
+    }
+    let stopping = match loss {
+        Loss::Persistence => clients.as_slice(),
+        Loss::GameDisks { .. } => &[],
+    };
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    disable_persistence(&mut tx, stopping).await?;
+    write_membership(&mut tx, client_id, group_id, follow_group_image).await?;
+    tx.commit().await?;
+    // The client could still log in and write until now.
+    let changed = blocked(state, &clients, &loss).await;
+    if !changed.is_empty() {
+        let undone = async {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            restore_persistence(&mut tx, stopping).await?;
+            write_membership(&mut tx, client_id, previous_group.as_deref(), followed).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        return Err(undone_or_not(undone, changed));
+    }
+    confirm_stopped(pool, stopping).await
+}
+
+/// Clients as `(id, name)` and what they may lose.
+type AtRisk = (Vec<(String, String)>, Loss);
+
+/// What a persistent client may lose by newly joining a group: everything when
+/// the group does not keep changes, else the game disks it does not select.
+async fn clients_at_risk(
+    tx: &mut Transaction<'_, Sqlite>,
+    client_id: &str,
+    group_id: Option<&str>,
+) -> Result<Option<AtRisk>, GroupError> {
+    let Some(group_id) = group_id else {
+        return Ok(None);
+    };
+    let (keeps, games) = group_policy(tx, group_id)
+        .await?
+        .ok_or(GroupError::NotFound("Group"))?;
+    let current: Option<Option<String>> =
+        sqlx::query_scalar("SELECT group_id FROM clients WHERE id=?")
+            .bind(client_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if current.flatten().as_deref() == Some(group_id) {
+        return Ok(None);
+    }
+    let loss = if keeps { games } else { Loss::Persistence };
+    let clients = persistent_clients(tx, None, Some(client_id), &loss).await?;
+    Ok(Some((clients, loss)))
+}
+
+async fn write_membership(
+    tx: &mut Transaction<'_, Sqlite>,
+    client_id: &str,
+    group_id: Option<&str>,
+    follow_group_image: bool,
+) -> Result<(), GroupError> {
     let updated = sqlx::query("UPDATE clients SET group_id=?, follow_group_image=? WHERE id=?")
         .bind(group_id)
         .bind(follow_group_image)
         .bind(client_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     if updated.rows_affected() == 0 {
         return Err(GroupError::NotFound("Client"));
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -515,9 +981,14 @@ pub struct MemberDefaults {
     /// A free address in the group's range, when the member's own address
     /// lies outside that range.
     pub ip: Option<String>,
+    /// The member's address lies outside the range and the range is full.
+    pub range_full: bool,
 }
 
 /// What `client_id` should take from its group; `None` when ungrouped.
+///
+/// The free address is only a proposal unless the caller holds
+/// `ClientMutationLocks::lock_client_and_addresses`.
 pub async fn member_defaults(
     pool: &SqlitePool,
     client_id: &str,
@@ -543,6 +1014,7 @@ pub async fn member_defaults(
     let ip_end: Option<String> = row.try_get("ip_end")?;
     let own_ip: String = row.try_get("ip")?;
     let mut ip = None;
+    let mut range_full = false;
     if let Some(range) = stored_range(ip_start.as_deref(), ip_end.as_deref()) {
         let inside = own_ip
             .parse::<Ipv4Addr>()
@@ -555,6 +1027,7 @@ pub async fn member_defaults(
                 .filter_map(|ip| ip.parse().ok())
                 .collect();
             ip = next_free_ip(range, &used).map(|ip| ip.to_string());
+            range_full = ip.is_none();
         }
     }
 
@@ -576,6 +1049,7 @@ pub async fn member_defaults(
         use_game_disk: row.try_get("use_game_disk")?,
         game_disks,
         ip,
+        range_full,
     }))
 }
 

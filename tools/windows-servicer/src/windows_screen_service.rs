@@ -5,6 +5,7 @@
 //! as it does when a user signs out. The password stays the same throughout, so
 //! a viewer only has to connect again.
 
+use crate::received::{Inbox, Message, Receipt};
 use crate::windows_check_in::{self as server, Instructions, DEFAULT_INTERVAL};
 use crate::windows_client_report::{ClientLog, ReporterConfig};
 use crate::windows_remote_console::{self as console, Registered, SERVICE_NAME};
@@ -237,23 +238,47 @@ struct CheckIn<'a> {
     problems: Vec<String>,
 }
 
-fn post(
+fn post<T: serde::de::DeserializeOwned>(
     http: &reqwest::blocking::Client,
     server_url: &str,
-    report: &CheckIn<'_>,
-) -> Result<Instructions> {
+    action: &str,
+    body: &impl serde::Serialize,
+) -> Result<T> {
     let base = server_url.trim().trim_end_matches('/');
     let body = http
-        .post(format!("{base}/api/pxe/diskless-client/check-in"))
+        .post(format!("{base}/api/pxe/diskless-client/{action}"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(report)?)
+        .body(serde_json::to_vec(body)?)
         .send()
         .context("could not reach the server")?
         .error_for_status()
-        .context("the server refused the check-in")?
+        .context("the server refused it")?
         .text()
         .context("could not read the server's answer")?;
-    serde_json::from_str(&body).context("invalid answer to the check-in")
+    serde_json::from_str(&body).context("invalid answer from the server")
+}
+
+/// Show a message and tell the server at once what became of it. Without this
+/// receipt the server reports that it does not know.
+fn show_message(
+    http: &reqwest::blocking::Client,
+    server_url: &str,
+    target_iqn: &str,
+    message: &Message,
+    log: &ClientLog,
+) {
+    let outcome = server::show_message(&message.text);
+    log.write(&format!("message from the administrator: {outcome:?}"));
+    let receipt = Receipt {
+        target_iqn,
+        id: &message.id,
+        outcome,
+    };
+    if let Err(error) = post::<serde_json::Value>(http, server_url, "message-receipt", &receipt) {
+        log.write(&format!(
+            "could not send the receipt for a message: {error:#}"
+        ));
+    }
 }
 
 fn keep_checking_in(server_url: &str, config_path: &std::path::Path, target_iqn: &str) {
@@ -267,6 +292,12 @@ fn keep_checking_in(server_url: &str, config_path: &std::path::Path, target_iqn:
         Err(error) => return log.write(&format!("cannot check in: {error}")),
     };
     let mut ssh_problem: Option<(String, Instant)> = None;
+    let mut inbox = Inbox::new({
+        let (http, log) = (http.clone(), ClientLog::for_config(config_path));
+        let (server_url, target_iqn) = (server_url.to_owned(), target_iqn.to_owned());
+        move |message| show_message(&http, &server_url, &target_iqn, &message, &log)
+    });
+    let mut cpu = server::CpuUse::default();
     let mut reached = true;
     loop {
         // Read first: an answer about an older password must not replace a newer one.
@@ -274,11 +305,11 @@ fn keep_checking_in(server_url: &str, config_path: &std::path::Path, target_iqn:
         let report = CheckIn {
             target_iqn,
             version: env!("CARGO_PKG_VERSION"),
-            details: server::collect(),
+            details: server::collect(&mut cpu),
             problems: ssh_problem.iter().map(|(text, _)| text.clone()).collect(),
         };
         let mut interval = DEFAULT_INTERVAL;
-        match post(&http, server_url, &report) {
+        match post::<Instructions>(&http, server_url, "check-in", &report) {
             Ok(instructions) => {
                 reached = true;
                 interval = instructions
@@ -302,6 +333,11 @@ fn keep_checking_in(server_url: &str, config_path: &std::path::Path, target_iqn:
                         .map(|error| (format!("SSH: {error:#}"), Instant::now()));
                 } else if instructions.ssh.is_none() {
                     ssh_problem = None;
+                }
+                if let Some(message) = instructions.message {
+                    if !inbox.accept(message) {
+                        log.write("a message was not shown: the previous one is not finished");
+                    }
                 }
                 if let Some(request) = instructions.power {
                     log.write(&format!("the server asked for a {:?}", request.action));

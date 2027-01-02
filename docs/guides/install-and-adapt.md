@@ -14,6 +14,30 @@ The administrator-only **Image factory** page builds a new image without writing
 
 Publishing leaves the client's existing assignment in place by default. If **Assign to this client after verification** was selected, the server waits for the client to power off, cleans up the verification resources, then takes an `installed` snapshot of the published image if it has none, assigns that snapshot through the normal storage reconciliation path and records the result in the session. If assignment fails, the image stays published and the failure is shown for administrator action; it is not rolled back.
 
+## Answer the Windows first-run questions
+
+**Experimental.** This has not been tested on a real Windows installation. Automated tests cover the server, the generated files, the file handling of the cleanup and the page, not Windows Setup or the cleanup running as a service.
+
+For a new **Windows installation**, on a client or on this server, **Answer the Windows first-run questions** sets a local account, language and region, keyboard and time zone, so that Windows does not ask for them. Administrator rights and automatic sign-in are separate options and off by default. Capture, adaptation and Super Client sessions do not offer this. Without it, every PC that boots the image goes through the questions itself, as before.
+
+- **Language** must be included in the ISO. **Keyboard** is a locale or a `0409:00000409` layout pair. **Time zone** is a Windows time zone ID; `tzutil /l` lists them. The server checks only the form of these values. Windows Setup stops on an ID it does not know, and the verification then times out.
+- Windows picks a random computer name. Give each PC its own with [Add Diskless Client](client-workflow.md).
+- Local account passwords follow the Windows expiry policy, 42 days by default. A PC that resets at each boot cannot keep a changed password, so change the policy in the image if needed.
+
+What happens to the password:
+
+1. The server keeps it in memory only, and drops it when the installer reports that it is done or has failed, and when the session is cancelled or expires. A restarted server no longer has it.
+2. WinPE fetches the answer file with the session's token before it erases the draft. **This is plain HTTP: anyone who can read the installer network can read the password.** Encoding it in the file would not change that, so it is not encoded.
+3. The private draft holds the answer file until the first boot. Clearing the recovery of a failed session deletes the draft.
+4. After the last setup pass, a service in Windows overwrites and deletes the answer files that the installer and Windows Setup write (`unattend.xml` and `unattend-original.xml` in `Windows\Panther` and `Windows\Panther\Unattend`), and those of its `setupact.log` and `setuperr.log` files that hold a password element. It touches no other file, and none that is a link or has a second hard link. It also removes the readable sign-in password and the registry value `HKLM\SYSTEM\Setup\UnattendFile`. If that value named any other file, or one of the files was a link, it records this and the server refuses the disk. Only then does it enable the boot reporter. If it fails, the verification times out and nothing is published. Its errors are in `C:\ProgramData\Diskless Manager\answer-cleanup.log`.
+5. Windows then shuts down. The image stays a private draft that cannot be snapshotted or assigned. If the server still sees it running after about 10 minutes for a virtual machine or 30 for a PC, the verification fails. This limit is not exact: a PC that shut down late while the server was away can still pass, because the next check decides.
+6. The server checks the disk offline: Windows must be shut down cleanly, and `Windows\Panther`, `Windows\System32\Sysprep` and the root of the drive may not hold an answer file or a password element. An unclean or hibernated disk never passes. This needs `ntfs-3g` and `hivexregedit`, which the installer sets up.
+7. The image takes over this disk as its snapshot `installed`. The old draft volume and its snapshot are destroyed, and the image is published only after both are gone. If a step fails or the server restarts, the session stays in **saving** and continues from there; **Retry** does the same by hand.
+
+So unlike other installations, every PC that uses the image shares one completed first boot, with the same account. With automatic sign-in, the password also stays in the image as an LSA secret, which an administrator of any PC that boots it can recover. Logs are searched for the password element of an answer file, not for the password itself, because the server has dropped it before the first boot. The page file and free space inside Windows are not checked either. So the password might be recoverable from the image even without automatic sign-in. ZFS frees the deleted draft without overwriting it.
+
+After a failed verification, **Retry** starts the first boot again from the saved draft and does not need the password again. If the message says that an answer file is in a place the cleanup does not touch, it probably came from the ISO and a retry fails again: start a new installation from different media. After a failed, cancelled or expired installation, create a new one and enter the password again.
+
 ## Build a Windows image without a client
 
 In **Image factory**, choose **This server (temporary virtual machine)** instead of a client, select a Windows ISO and its **Windows edition**, and enter the image name and size. The server registers a temporary client, installs Windows on a private draft in a virtual machine, and boots the result once before publishing it. It switches the virtual machine on and off by itself, and removes it and the temporary client when the build closes. One build can run at a time.
@@ -149,5 +173,6 @@ After a server restart, interrupted preparation/installer sessions require admin
 
 - Unattended recipes require UEFI amd64 and the documented supported Windows, Ubuntu, RHEL, Fedora, or Debian media.
 - Debian installs from the public `deb.debian.org` mirror by default and needs an installer environment that provides `open-iscsi`; the preseed attempts `anna-install open-iscsi-udeb` and powers off rather than partitioning if the disk gate fails. Validate it with your Debian media before production use. Fedora uses the same dracut/iBFT finalize path as RHEL.
+- Windows images prepared by Image Factory have no page file, because Windows stops with a blue screen if it cannot read paged-out memory over the network. Programs are limited to the PC's own memory, and Windows saves no memory dump after a crash.
 - Windows adaptation injects only boot NIC drivers that exist in the imported catalog. When nothing matches, adaptation continues with in-box drivers and verification is the gate.
 - Live WinPE, ZFS, LIO, and firmware behavior requires an explicitly opted-in hardware test; automated checks use fakes.

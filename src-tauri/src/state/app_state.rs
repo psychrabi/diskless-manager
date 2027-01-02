@@ -27,6 +27,7 @@ pub struct AppState {
     pub application: Arc<ApplicationServices>,
     /// Image builds in a virtual machine on this server.
     pub server_builds: ServerBuilds,
+    pub health_cache: Arc<crate::api::handlers::system_health::HealthCache>,
 }
 
 impl AppState {
@@ -47,6 +48,7 @@ impl AppState {
             ssh_executor: Arc::new(SshExecutor::new()),
             application: Arc::new(ApplicationServices::new(pool)),
             server_builds: ServerBuilds::default(),
+            health_cache: Default::default(),
         }
     }
 
@@ -109,6 +111,11 @@ impl AppState {
             .synchronous(SqliteSynchronous::Normal)
     }
 
+    /// Open the database file with the settings the server runs with.
+    pub(crate) async fn open_database(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
+        SqlitePool::connect_with(Self::database_options(db_path)).await
+    }
+
     pub async fn new() -> anyhow::Result<Self> {
         // Determine config directory - use same as existing diskless-manager
         let config_dir = dirs::config_dir()
@@ -127,7 +134,7 @@ impl AppState {
         // Initialize database in the same directory
         let db_path = config_dir.join("diskless.db");
 
-        let pool = SqlitePool::connect_with(Self::database_options(&db_path)).await?;
+        let pool = Self::open_database(&db_path).await?;
         #[cfg(unix)]
         std::fs::set_permissions(
             &db_path,
@@ -136,6 +143,7 @@ impl AppState {
 
         // Run migrations
         Self::init_database(&pool).await?;
+        crate::persistence::repositories::client::restore_unverified_policy(&pool, None).await?;
         let runtime_config = crate::config::RuntimeConfig::default();
         let (config, settings) = crate::config::load_settings(&pool)
             .await
@@ -156,6 +164,12 @@ impl AppState {
         .reconcile_storage()
         .await?;
 
+        let import_root = config_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::application::image_service::ImageService::reconcile_import_stages(&import_root)
+        })
+        .await??;
+
         info!("Database initialized at {}", db_path.display());
 
         // Load all client IPs from database
@@ -173,6 +187,7 @@ impl AppState {
             ssh_executor: Arc::new(SshExecutor::new()),
             application,
             server_builds: ServerBuilds::default(),
+            health_cache: Default::default(),
         };
         if let Err(error) = state.application.images.recover_image_storage().await {
             warn!("Image storage recovery could not be checked: {error:#}");

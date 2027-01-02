@@ -34,6 +34,14 @@ pub struct InstallationSession {
     pub verification_snapshot: Option<String>,
     pub attempt: i64,
     pub published_image_id: Option<String>,
+    /// Set while a verified first boot replaces the draft: `shutting_down`,
+    /// `adopting` or `discarding`. The image stays a private draft meanwhile.
+    pub first_boot_state: Option<String>,
+    /// The replaced draft volume, which still holds the answer file.
+    #[serde(skip)]
+    pub retired_volume: Option<String>,
+    #[serde(skip)]
+    pub retired_volume_guid: Option<String>,
     pub assign_on_ready: bool,
     pub assignment_state: String,
     pub assignment_error: Option<String>,
@@ -133,6 +141,13 @@ impl InstallationSession {
             == Some(true)
     }
 
+    /// Whether the first boot answers Windows' setup questions by itself. The
+    /// image is then the disk that finished this boot, not the one before it.
+    pub fn has_windows_profile(&self) -> bool {
+        serde_json::from_str::<serde_json::Value>(&self.config_json)
+            .is_ok_and(|config| config["windows_profile"].is_object())
+    }
+
     pub fn captures_windows(&self) -> bool {
         self.recipe == "windows"
             && serde_json::from_str::<serde_json::Value>(&self.config_json)
@@ -173,7 +188,7 @@ impl InstallationRepository {
         &self,
         target_iqn: &str,
     ) -> Result<Option<InstallationSession>> {
-        Ok(sqlx::query_as(&format!("{SESSION_SELECT} WHERE verification_target_iqn=? AND state IN ('verifying','published') AND legacy=0"))
+        Ok(sqlx::query_as(&format!("{SESSION_SELECT} WHERE verification_target_iqn=? AND (state IN ('verifying','published') OR first_boot_state IS NOT NULL) AND legacy=0"))
             .bind(target_iqn).fetch_optional(&self.pool).await?)
     }
     pub async fn active(&self, client: &str) -> Result<Option<InstallationSession>> {
@@ -226,8 +241,70 @@ impl InstallationRepository {
         .fetch_all(&self.pool)
         .await?)
     }
+    /// First boots that did not shut down in time and were not handled yet.
+    pub async fn expired_first_boots(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT id FROM installation_sessions WHERE state='saving' AND closed_at IS NULL AND first_boot_state IS NOT NULL AND phase_deadline<=?")
+            .bind(Utc::now().to_rfc3339())
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    /// Record the verified first boot. Its disk becomes the image only after
+    /// Windows has shut down, so the draft stays private and a stopped server
+    /// continues from here.
+    pub async fn begin_first_boot_takeover(
+        &self,
+        s: &InstallationSession,
+        result: &serde_json::Value,
+        message: &str,
+    ) -> Result<()> {
+        // The build machine is switched off after this time; a PC needs a person.
+        let minutes = if s.unattended() { 10 } else { 30 };
+        let now = Utc::now();
+        let deadline = (now + chrono::Duration::minutes(minutes)).to_rfc3339();
+        let now = now.to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query("UPDATE installation_sessions SET state='saving',first_boot_state='shutting_down',progress=95,error=NULL,phase_deadline=?,updated_at=?,config_json=json_set(config_json,'$.verified_boots',json_array(json(?))) WHERE id=? AND kind='factory' AND legacy=0 AND state='verifying' AND closed_at IS NULL AND verification_target_iqn=? AND attempt=? AND verification_image_id IS NOT NULL AND EXISTS(SELECT 1 FROM images WHERE id=draft_image_id AND status='draft')")
+            .bind(deadline).bind(&now).bind(result.to_string()).bind(&s.id).bind(&s.verification_target_iqn).bind(s.attempt)
+            .execute(&mut *tx).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "verification attempt is no longer current");
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'saving',95,?,'verification',?)")
+            .bind(&s.id).bind(message).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    /// Record the draft volume that is about to be replaced. From here on the
+    /// takeover can only be completed.
+    pub async fn begin_first_boot_adoption(&self, id: &str, name: &str, guid: &str) -> Result<()> {
+        let changed = sqlx::query("UPDATE installation_sessions SET first_boot_state='adopting',retired_volume=?,retired_volume_guid=?,phase_deadline=NULL,updated_at=? WHERE id=? AND state='saving' AND first_boot_state='shutting_down' AND closed_at IS NULL")
+            .bind(name).bind(guid).bind(Utc::now().to_rfc3339()).bind(id)
+            .execute(&self.pool).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "first boot takeover changed");
+        Ok(())
+    }
+    /// The image now is the verified disk; only the old draft is left to destroy.
+    pub async fn record_first_boot_adopted(&self, id: &str) -> Result<()> {
+        let changed = sqlx::query("UPDATE installation_sessions SET first_boot_state='discarding',updated_at=? WHERE id=? AND state='saving' AND first_boot_state='adopting' AND verification_image_id IS NULL AND closed_at IS NULL")
+            .bind(Utc::now().to_rfc3339()).bind(id)
+            .execute(&self.pool).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "first boot takeover changed");
+        Ok(())
+    }
+    /// Give up on this boot while the saved draft is still untouched. The
+    /// verification can then be repeated from it.
+    pub async fn fail_first_boot(&self, s: &InstallationSession, message: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query("UPDATE installation_sessions SET state='verification_failed',first_boot_state=NULL,retired_volume=NULL,retired_volume_guid=NULL,phase_deadline=NULL,error=?,updated_at=?,config_json=json_remove(config_json,'$.verified_boots') WHERE id=? AND state='saving' AND first_boot_state=? AND verification_image_id IS NOT NULL AND closed_at IS NULL")
+            .bind(message).bind(&now).bind(&s.id).bind(&s.first_boot_state)
+            .execute(&mut *tx).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "first boot takeover changed");
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,actor,created_at) VALUES (?,'verification_failed',?,?,'server',?)")
+            .bind(&s.id).bind(s.progress).bind(message).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
     pub async fn expired_sessions(&self) -> Result<Vec<InstallationSession>> {
-        Ok(sqlx::query_as(&format!("{SESSION_SELECT} WHERE closed_at IS NULL AND legacy=0 AND phase_deadline IS NOT NULL AND phase_deadline<=? AND state IN ('preparing','waiting','installing','adapting','saving','verifying','manual') AND NOT (state='saving' AND verification_snapshot IS NOT NULL AND COALESCE(json_array_length(config_json,'$.regression_clients'),0)>0)"))
+        Ok(sqlx::query_as(&format!("{SESSION_SELECT} WHERE closed_at IS NULL AND first_boot_state IS NULL AND legacy=0 AND phase_deadline IS NOT NULL AND phase_deadline<=? AND state IN ('preparing','waiting','installing','adapting','saving','verifying','manual') AND NOT (state='saving' AND verification_snapshot IS NOT NULL AND COALESCE(json_array_length(config_json,'$.regression_clients'),0)>0)"))
             .bind(Utc::now().to_rfc3339()).fetch_all(&self.pool).await?)
     }
     /// Release catalog metadata without deleting the Super-owned ZVOL.
@@ -677,7 +754,9 @@ impl InstallationRepository {
         if changed != 1 {
             bail!("installation session changed; refresh before retrying");
         }
-        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,created_at) VALUES (?,?,?,?,?)").bind(&s.id).bind(state).bind(progress).bind(message).bind(now).execute(&mut *tx).await?;
+        // A long step repeats one message with a rising percentage. Its first
+        // report is the event; the session row carries the current percentage.
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,created_at) SELECT ?1,?2,?3,?4,?5 WHERE NOT (?2='installing' AND EXISTS (SELECT 1 FROM installation_events WHERE sequence=(SELECT MAX(sequence) FROM installation_events WHERE session_id=?1) AND state=?2 AND message=?4))").bind(&s.id).bind(state).bind(progress).bind(message).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -730,6 +809,12 @@ mod tests {
         .unwrap();
         sqlx::raw_sql(include_str!(
             "../../../migrations/0028_verified_image_factory.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0061_first_boot_takeover.sql"
         ))
         .execute(&pool)
         .await
@@ -1109,6 +1194,35 @@ mod tests {
         }
         let saved = r.get(&s.id).await.unwrap().unwrap();
         assert_eq!((saved.state.as_str(), saved.progress), ("saving", 88));
+    }
+
+    #[tokio::test]
+    async fn rising_progress_of_one_step_is_recorded_as_one_event() {
+        let r = database().await;
+        let s = session();
+        r.insert(&s).await.unwrap();
+        for (state, progress, message) in [
+            ("waiting", 5, "ready"),
+            ("installing", 35, "downloading"),
+            ("installing", 36, "downloading"),
+            ("installing", 54, "downloading"),
+            ("installing", 55, "applying"),
+            ("installing", 70, "applying"),
+        ] {
+            let current = r.get(&s.id).await.unwrap().unwrap();
+            r.transition(&current, state, progress, message)
+                .await
+                .unwrap();
+            let saved = r.get(&s.id).await.unwrap().unwrap();
+            assert_eq!(saved.progress, progress);
+        }
+        let events = r.events(&s.id).await.unwrap();
+        let steps = events
+            .iter()
+            .filter(|event| event.state == "installing")
+            .map(|event| (event.progress, event.message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(steps, [(55, "applying"), (35, "downloading")]);
     }
 
     #[tokio::test]

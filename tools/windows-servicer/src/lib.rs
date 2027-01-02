@@ -27,6 +27,8 @@ mod ibft;
 #[cfg(windows)]
 #[path = "../../../src-tauri/src/domain/network_diagnostics.rs"]
 mod network_diagnostics;
+#[cfg(windows)]
+mod windows_backup_privilege;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_boot_arming.rs"]
 mod windows_boot_arming;
 #[cfg(any(windows, test))]
@@ -54,6 +56,9 @@ mod winpe_boot_nic;
 #[cfg(any(windows, test))]
 mod winpe_inventory;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../../diskless-client/src/received.rs"]
+mod received;
 #[cfg(windows)]
 mod screen;
 mod windows_agent_service;

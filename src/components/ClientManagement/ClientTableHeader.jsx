@@ -1,3 +1,4 @@
+import { Checkbox } from "@/components/ui/checkbox";
 import { TableHead, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 
@@ -9,7 +10,7 @@ const headerCellClass = (baseClassName = "", fixed) => {
   );
 };
 
-const ClientTableHeader = ({ fixed = false }) => {
+const ClientTableHeader = ({ fixed = false, selectAll }) => {
   return (
     <TableRow
       className={cn(
@@ -17,6 +18,7 @@ const ClientTableHeader = ({ fixed = false }) => {
         fixed && "z-10 bg-muted"
       )}
     >
+      {selectAll && <TableHead className={headerCellClass("w-10", fixed)}><Checkbox {...selectAll} /></TableHead>}
       <TableHead className={headerCellClass("min-w-48", fixed)}>Name</TableHead>
       <TableHead className={headerCellClass("hidden xl:table-cell", fixed)}>
         Network

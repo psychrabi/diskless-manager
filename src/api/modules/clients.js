@@ -103,6 +103,11 @@ export async function getClientBootDiagnostics(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/boot-diagnostics`);
 }
 
+/** Newest first. `success` is null when the system never confirmed that it started. */
+export function getClientBootHistory(id, limit = 20) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/boot-history?limit=${limit}`);
+}
+
 /** Resolves to `{ hardware, reported_at }`, both null before the first report. */
 export function getClientHardware(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/hardware`);
@@ -118,6 +123,14 @@ export function configureDisklessClient(id, settings) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/diskless-client`, {
     method: "PUT",
     body: JSON.stringify(settings),
+  });
+}
+
+/** Show plain text to the client's user. Resolves once the client's desktop accepted it. */
+export function sendDisklessClientMessage(id, text) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/diskless-client/message`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
   });
 }
 

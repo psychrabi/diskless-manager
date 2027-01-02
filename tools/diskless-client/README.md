@@ -6,7 +6,11 @@ Windows counterpart is in [`tools/windows-servicer`](../windows-servicer/README.
 It checks in with the server every 5 seconds and:
 
 - reports the computer name, system, kernel, desktop, signed-in users, uptime
-  and processor, memory and disk use (the client's **System** tab);
+  and processor, memory and disk use, and the processor's temperature where the
+  kernel has a sensor for it (the client's **System** tab);
+- shows a short message from an administrator as a desktop notification
+  and reports whether the desktop accepted it. While no desktop is on the
+  monitor, the message is not shown and the administrator is told so;
 - shuts down or restarts the client without SSH credentials;
 - turns the SSH server on or off. The image must have OpenSSH server installed;
   Ubuntu and Kubuntu desktops do not include it;
@@ -62,6 +66,7 @@ notice that someone is watching.
 The client's identity is its network disk: the server accepts a check-in only
 from the address with the live iSCSI session on that client's own target. The
 server can ask only for the fixed actions above and cannot send commands to run.
+The text of a message is only shown, never run.
 The connection is not encrypted, so keep it on the provisioning network.
 
 ## Tests

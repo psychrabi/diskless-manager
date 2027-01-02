@@ -1,14 +1,16 @@
-import { configureDisklessClient, getDisklessClient } from "@/api/modules/clients";
+import { configureDisklessClient, getDisklessClient, sendDisklessClientMessage } from "@/api/modules/clients";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DetailList } from "./DetailList";
 import { FormSection } from "./ClientForm/FormSection";
 
 const REFRESH_MS = 5000;
+const MAX_MESSAGE = 500;
 
 const SSH_LABELS = { running: "On", stopped: "Off", not_installed: "Not installed in this image" };
 
@@ -61,7 +63,74 @@ function Setting({ id, label, description, checked, disabled, onChange }) {
   );
 }
 
-function SystemDetails({ status, saving, onChange }) {
+/** Stays while a send or its result is open, even if the client goes offline. */
+function MessageBox({ clientId, online, supported }) {
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState(null);
+  const available = online && supported;
+
+  const send = async () => {
+    setSending(true);
+    setResult(null);
+    try {
+      await sendDisklessClientMessage(clientId, text.trim());
+      setText("");
+      setResult({ shown: true, text: "The client's desktop accepted the message." });
+    } catch (failure) {
+      setResult({ shown: false, text: failure?.message || "Could not send the message" });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  if (!online && !sending && !result) return null;
+  return (
+    <FormSection title="Message">
+      <Field>
+        <FieldLabel htmlFor="diskless-client-message">Message to the user</FieldLabel>
+        <Textarea
+          id="diskless-client-message"
+          value={text}
+          maxLength={MAX_MESSAGE}
+          disabled={!available || sending}
+          aria-describedby="diskless-client-message-hint"
+          onChange={(event) => setText(event.target.value)}
+        />
+        <FieldDescription id="diskless-client-message-hint">
+          {supported
+            ? "Shown once, as plain text, if somebody is signed in. You are told whether the desktop accepted it, not whether it was read."
+            : "Diskless Client on this client is too old to show messages. Add the current version to its image."}
+        </FieldDescription>
+      </Field>
+      {result && (
+        <div className="flex items-center justify-between gap-3">
+          <p
+            className={result.shown ? "text-sm" : "text-sm text-destructive"}
+            role={result.shown ? "status" : "alert"}
+          >
+            {result.text}
+          </p>
+          <Button type="button" variant="ghost" size="sm" onClick={() => setResult(null)}>
+            Dismiss
+          </Button>
+        </div>
+      )}
+      <Button
+        type="button"
+        size="sm"
+        className="self-start"
+        disabled={!available || sending || !text.trim()}
+        onClick={send}
+      >
+        {sending && <Spinner />}
+        Send message
+      </Button>
+    </FormSection>
+  );
+}
+
+function SystemDetails({ clientId, status, saving, onChange }) {
   const { details, settings, problems, online } = status;
   const running = details.ssh === "running";
   // Until an administrator chooses, SSH is whatever the image set.
@@ -95,6 +164,7 @@ function SystemDetails({ status, saving, onChange }) {
           These settings take effect within a few seconds and are applied again each time the client starts.
         </p>
       </FormSection>
+      <MessageBox clientId={clientId} online={online} supported={Boolean(details.shows_messages)} />
       <FormSection title="Operating system">
         <DetailList
           rows={[
@@ -111,6 +181,8 @@ function SystemDetails({ status, saving, onChange }) {
         <DetailList
           rows={[
             ["Processor", details.processor],
+            ["Processor use", online && details.cpu_percent != null && `${Math.round(details.cpu_percent)}%`],
+            ["Temperature", online && details.temperature_celsius != null && `${Math.round(details.temperature_celsius)} °C`],
             ["Load", details.load != null && `${details.load.toFixed(2)} on ${details.threads ?? "?"} threads`],
             ["Memory used", used(details.memory_total, details.memory_available)],
             ["System disk used", used(details.disk_total, details.disk_available)],
@@ -183,7 +255,7 @@ export default function SystemSection({ clientId }) {
       </div>
       {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
       {status ? (
-        <SystemDetails status={status} saving={saving} onChange={change} />
+        <SystemDetails clientId={clientId} status={status} saving={saving} onChange={change} />
       ) : view ? (
         <InstallHelp serverUrl={view.server_url} />
       ) : !error && (

@@ -4,6 +4,7 @@ import { Button, Input, PageHeader } from "@/components/ui";
 import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Progress } from "@/components/ui/progress";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { useConfirm } from "@/contexts/confirmDialog";
 import { useAppStore } from "@/store/useAppStore";
@@ -18,6 +19,8 @@ import { listNetworkCards } from "@/api/modules/networkCards";
 import { listInstallerMedia, listWindowsEditions } from "@/api/modules/installerMedia";
 import { ArrowRight, CheckCircle2, Circle, Disc3, HardDrive, MonitorCheck } from "lucide-react";
 import WinPeConsole from "./WinPeConsole";
+import WindowsProfileFields from "./WindowsProfileFields";
+import { emptyWindowsProfile, windowsProfileComplete, windowsProfilePayload } from "./windowsProfile";
 import { cn } from "@/lib/utils";
 
 const recipes = [
@@ -38,6 +41,7 @@ const windowsRecipes = ["windows", "windows_adapt", "windows_capture", "windows_
 const MAX_SAVED_CARDS = 16;
 const factoryPhases = ["Prepare", "Install", "Adapt", "Save", "Verify", "Publish"];
 const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2, saving: 3, verifying: 4, published: 5 };
+const runningStates = new Set(["installing", "adapting", "saving", "verifying"]);
 const activeIdentityStates = new Set(["preparing", "applying", "deleting"]);
 const canClearSession = (session) =>
   Boolean(session?.closed_at) &&
@@ -55,6 +59,7 @@ export default function ClientProvisioning() {
   const [username, setUsername] = useState("");
   const [passwordHash, setPasswordHash] = useState("");
   const [profile, setProfile] = useState(emptyProfile);
+  const [windowsProfile, setWindowsProfile] = useState(emptyWindowsProfile);
   const [preview, setPreview] = useState(null);
   const [images, setImages] = useState([]);
   const [sourceImageId, setSourceImageId] = useState("");
@@ -124,6 +129,14 @@ export default function ClientProvisioning() {
   const offerCards = windowsRecipes.includes(recipe);
   const cardsPayload = offerCards && chosenCards.length ? { saved_network_cards: chosenCards } : {};
   const linux = ["ubuntu", "rhel", "fedora", "debian"].includes(recipe);
+  const newWindows = recipe === "windows";
+  const profileAnswers = newWindows ? windowsProfilePayload(windowsProfile) : {};
+  const updateWindowsProfile = (field, value) => {
+    setPreview(null);
+    setWindowsProfile((current) => field === "enabled" && !value ? emptyWindowsProfile : { ...current, [field]: value });
+  };
+  // The server has the password once a request was sent; the page drops it.
+  const forgetPassword = () => setWindowsProfile((current) => ({ ...current, password: "" }));
   const updateProfile = (field, value) => setProfile((current) => ({ ...current, [field]: value }));
   const profilePayload = () => {
     const value = {};
@@ -148,6 +161,7 @@ export default function ClientProvisioning() {
       ...(capturing ? { capture_windows: true } : { media_id: directVerification ? "" : mediaId }),
       ...editionPayload,
       ...cardsPayload,
+      ...profileAnswers,
       ...(rawCapturing ? { raw_capture_source: rawSource.trim(), ...(sparseCapture ? { raw_capture_sparse: true } : {}) } : {}),
       ...(adapting ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot } : {}),
       // An adaptation names the snapshot it adds; a fresh install names an image.
@@ -215,7 +229,7 @@ export default function ClientProvisioning() {
   const chooseClient = useCallback((id) => {
     loadGeneration.current += 1;
     selectedClient.current = id;
-    setClientId(id); setRegressionClients([]); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setPreview(null); setImageName(""); setChosenCards([]); setAssignOnReady(false); setLoading(!!id && id !== SERVER_BUILD);
+    setClientId(id); setRegressionClients([]); setConsoleId(null); setIdentity(null); setSessions([]); setPasswordHash(""); setProfile(emptyProfile); setWindowsProfile(emptyWindowsProfile); setPreview(null); setImageName(""); setChosenCards([]); setAssignOnReady(false); setLoading(!!id && id !== SERVER_BUILD);
     if (id === SERVER_BUILD) { setRecipe("windows"); setMediaId(""); }
   }, []);
   // The machine and its client disappear once the build has closed.
@@ -261,12 +275,13 @@ export default function ClientProvisioning() {
       confirmVariant: "default",
     })) return;
     setBusy(true);
+    forgetPassword();
     try {
       const { client_id } = await startServerBuild({
         media_id: mediaId,
         ...(adapting
           ? { source_image_id: sourceImageId, source_snapshot: sourceSnapshot, publish_snapshot: imageName }
-          : { image_name: imageName, size_gb: Number(sizeGb), ...editionPayload }),
+          : { image_name: imageName, size_gb: Number(sizeGb), ...editionPayload, ...profileAnswers }),
         ...cardsPayload,
       });
       setServerBuild({ unavailable: null, client_id });
@@ -279,7 +294,9 @@ export default function ClientProvisioning() {
     } finally { setBusy(false); }
   };
   const start = () => onServer ? startOnServer() : run(async () => {
-    await startInstallation(clientId, buildRequest());
+    const request = buildRequest();
+    forgetPassword();
+    await startInstallation(clientId, request);
     setPasswordHash("");
   }, "Installation prepared. Boot the selected client to continue.", {
     title: capturing || rawCapturing ? "Capture Windows from this PC" : "Prepare client installation", destructive: !capturing && !rawCapturing,
@@ -288,7 +305,10 @@ export default function ClientProvisioning() {
 
   const loadPreview = async () => {
     setBusy(true);
-    try { setPreview(await previewInstallation(clientId, buildRequest())); }
+    const request = buildRequest();
+    // The preview hides the password, so it does not need the real one.
+    if (request.windows_profile) request.windows_profile.password = "preview";
+    try { setPreview(await previewInstallation(clientId, request)); }
     catch (err) { toastError("Installer preview", err.message || "Could not render the installer files."); }
     finally { setBusy(false); }
   };
@@ -299,7 +319,18 @@ export default function ClientProvisioning() {
     : capturing || mediaId);
   const canStart = !busy && !loading && validMedia && (!editionMediaId || currentEditions) && !(onServer && (serverBuild?.unavailable || buildClientId || (adapting && !chosenCards.length)))
     && (superMaintenance ? superClientId : (recipe === "interactive" || imageName) && (adapting ? sourceImage && sourceSnapshot : validDraftSize))
-    && (!linux || (username && passwordHash));
+    && (!linux || (username && passwordHash)) && (!newWindows || windowsProfileComplete(windowsProfile));
+
+  const previewFiles = preview && (
+    <div className="mt-3 grid gap-2">
+      {Object.entries(preview.files || {}).map(([name, content]) => (
+        <details key={name} open={["user-data", "ks.cfg", "preseed.cfg", "unattend.xml"].includes(name)}>
+          <summary className="cursor-pointer text-xs font-medium text-muted-foreground">{name}</summary>
+          <pre className="mt-1 max-h-72 overflow-auto rounded-lg bg-muted/40 p-3 text-[11px] leading-5">{content}</pre>
+        </details>
+      ))}
+    </div>
+  );
 
   return (
     <div className="flex flex-col gap-5">
@@ -421,7 +452,7 @@ export default function ClientProvisioning() {
                 </div>}
                 <div className="grid gap-1.5">
                   <label htmlFor="factory-method" className="text-xs font-medium text-muted-foreground">Installation method</label>
-                  <NativeSelect id="factory-method" value={recipe} onChange={(event) => { setRecipe(event.target.value); setSourceSnapshot(""); setSourceSnapshots([]); }} disabled={busy}>
+                  <NativeSelect id="factory-method" value={recipe} onChange={(event) => { setRecipe(event.target.value); setWindowsProfile(emptyWindowsProfile); setPreview(null); setSourceSnapshot(""); setSourceSnapshots([]); }} disabled={busy}>
                     {recipes.filter(([value]) => !onServer || serverRecipes.includes(value)).map(([value, label]) => <NativeSelectOption key={value} value={value}>{label}</NativeSelectOption>)}
                   </NativeSelect>
                 </div>
@@ -543,6 +574,17 @@ export default function ClientProvisioning() {
                 </div>
               )}
 
+              {newWindows && <WindowsProfileFields profile={windowsProfile} onChange={updateWindowsProfile} disabled={busy} />}
+              {newWindows && windowsProfile.enabled && !onServer && (
+                <div className="grid gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button variant="outline" size="sm" onClick={loadPreview} disabled={busy || loading || !imageName || !windowsProfileComplete({ ...windowsProfile, password: "preview" })}>Preview answer file</Button>
+                    {preview && <Button variant="ghost" size="sm" onClick={() => setPreview(null)}>Clear preview</Button>}
+                  </div>
+                  {previewFiles}
+                </div>
+              )}
+
               {linux && (
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="grid gap-1.5">
@@ -594,16 +636,7 @@ export default function ClientProvisioning() {
                     <Button variant="outline" size="sm" onClick={loadPreview} disabled={!canPreview}>Preview generated files</Button>
                     {preview && <Button variant="ghost" size="sm" onClick={() => setPreview(null)}>Clear preview</Button>}
                   </div>
-                  {preview && (
-                    <div className="mt-3 grid gap-2">
-                      {Object.entries(preview.files || {}).map(([name, content]) => (
-                        <details key={name} open={["user-data", "ks.cfg", "preseed.cfg"].includes(name)}>
-                          <summary className="cursor-pointer text-xs font-medium text-muted-foreground">{name}</summary>
-                          <pre className="mt-1 max-h-72 overflow-auto rounded-lg bg-muted/40 p-3 text-[11px] leading-5">{content}</pre>
-                        </details>
-                      ))}
-                    </div>
-                  )}
+                  {previewFiles}
                 </details>
               )}
 
@@ -642,8 +675,11 @@ export default function ClientProvisioning() {
                   </div>
                   {sessions.map(({ session, events, actions = [], console_available, capture_windows, raw_capture, verification_client_id, super_client_id }) => {
                     const verificationClient = clients.find((item) => item.id === verification_client_id) || client;
-                    const previousCheck = events?.find((event) => event.actor === "verification");
-                    const phase = factoryPhaseIndex[session.state];
+                    // A retry (an administrator's saving event) makes an older check's message wrong.
+                    const latestCheck = events?.find((event) => event.actor === "verification" || (event.actor === "admin" && event.state === "saving"));
+                    const previousCheck = latestCheck?.actor === "verification" ? latestCheck : undefined;
+                    // Until a verified first boot has shut down, its image is still private.
+                    const phase = session.first_boot_state ? factoryPhaseIndex.verifying : factoryPhaseIndex[session.state];
                     const phases = super_client_id ? [...factoryPhases.slice(0, -1), "Ready to publish"] : factoryPhases;
                     return (
                       <article key={session.id} className="grid gap-3 rounded-xl border border-border/80 bg-muted/10 p-4">
@@ -663,6 +699,9 @@ export default function ClientProvisioning() {
                           </ol>
                         )}
                         {session.kind === "factory" && <p className="break-all font-mono-data text-xs text-muted-foreground">Image: {session.image_name || "preparing"} · Verification attempt: {session.attempt} · Cleanup: {session.cleanup_state}</p>}
+                        {runningStates.has(session.state) && <Progress value={session.progress} aria-label="Installation progress" />}
+                        {/* The newest event names the step; its percentage is not announced. */}
+                        {(session.state === "installing" || session.state === "adapting") && events?.[0]?.message && <p role="status" className="text-xs">{events[0].message}</p>}
                         {session.state === "verifying" && <p className="text-xs">{events?.find((event) => event.state === "verifying")?.message}</p>}
                         {session.state === "saving" && <p className="text-xs">{previousCheck?.message || (watchingBuild ? "Preparing the verification disk." : `Preparing the verification disk. Do not power on ${verificationClient.name} yet.`)}</p>}
                         {session.phase_deadline && !session.closed_at && <p className="text-xs text-muted-foreground">Phase deadline: {new Date(session.phase_deadline).toLocaleString()}</p>}
