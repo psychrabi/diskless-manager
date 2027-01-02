@@ -70,30 +70,34 @@ pub fn enable() -> Result<()> {
 mod tests {
     use crate::windows_volume_safety::ensure_not_hibernated;
 
-    /// The access list Windows gives `hiberfil.sys`: Everyone may delete it.
-    fn shut_out_everyone(path: &std::path::Path) {
-        let output = std::process::Command::new("icacls.exe")
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r", "*S-1-1-0:(DE)"])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert!(std::fs::read(path).is_err());
+    /// A volume whose `hiberfil.sys` has the access list Windows gives it:
+    /// Everyone may delete the file, and nobody may read it.
+    fn volume(header: &[u8; 4]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("hiberfil.sys");
+        std::fs::write(&file, header).unwrap();
+        let icacls = |arguments: &[&str]| {
+            let output = std::process::Command::new("icacls.exe")
+                .arg(&file)
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        icacls(&["/inheritance:r", "/grant:r", "*S-1-1-0:(DE)"]);
+        // Checked before the privilege is on: it may open the file by itself.
+        assert!(std::fs::read(&file).is_err(), "{}", icacls(&[]));
+        root
     }
 
     #[test]
     fn hibernation_state_is_read_from_a_file_that_grants_no_access() {
+        let shut_down = volume(&[0; 4]);
+        let hibernated = volume(b"HIBR");
         super::enable().unwrap();
-        for (header, accepted) in [([0; 4], true), (*b"HIBR", false)] {
-            let root = tempfile::tempdir().unwrap();
-            let file = root.path().join("hiberfil.sys");
-            std::fs::write(&file, header).unwrap();
-            shut_out_everyone(&file);
-            let result = ensure_not_hibernated(root.path());
-            assert_eq!(result.is_ok(), accepted, "{result:?}");
-            if let Err(error) = result {
-                assert!(error.to_string().contains("hibernated"), "{error:#}");
-            }
-        }
+        ensure_not_hibernated(shut_down.path()).unwrap();
+        let error = ensure_not_hibernated(hibernated.path()).unwrap_err();
+        assert!(error.to_string().contains("hibernated"), "{error:#}");
     }
 }
