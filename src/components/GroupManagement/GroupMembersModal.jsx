@@ -84,7 +84,7 @@ const GroupMembersModal = ({ group, groups, clients, isOpen, onClose, refresh, o
                 <FieldDescription className="text-xs">
                   {client.ip}
                   {other && ` · currently in ${other.name}`}
-                  {unapplied.has(client.id) && " · lacks some group settings; saving applies them again"}
+                  {unapplied.has(client.id) && " · lacks some group settings; they apply when you save, or at the next start if it is running"}
                 </FieldDescription>
               </FieldContent>
             </Field>
