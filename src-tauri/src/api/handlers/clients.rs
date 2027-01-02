@@ -340,6 +340,10 @@ pub(super) fn resolve_effective_game_selection(
     use_game_disk: bool,
     stored_or_requested: &[String],
 ) -> anyhow::Result<Vec<String>> {
+    // Without game disks the answer does not depend on the pool.
+    if !use_game_disk && stored_or_requested.is_empty() {
+        return Ok(Vec::new());
+    }
     let discovered = state
         .application
         .storage
