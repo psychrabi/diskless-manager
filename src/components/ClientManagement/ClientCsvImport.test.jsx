@@ -46,3 +46,39 @@ it("previews rows, creates only valid rows and reports partial group failures", 
   expect(results).toHaveTextContent("PC3 · Skipped");
   expect(refresh).toHaveBeenCalledOnce();
 });
+
+it("keeps the checked rows during the import and shows each result", async () => {
+  vi.mocked(setClientGroup).mockReset().mockResolvedValue({ note: "PC1 keeps its address", needs_attention: true });
+  let finishSecond;
+  vi.mocked(addClient).mockReset()
+    .mockResolvedValueOnce({ id: "one" })
+    .mockReturnValueOnce(new Promise((resolve) => { finishSecond = resolve; }));
+  const groups = [{ id: "lab", name: "Lab", client_ids: ["first"], keep_writeback: true }];
+  const first = { id: "first", name: "PC1", ip: "192.0.2.1", mac: "00:11:22:33:44:55", master: "tank/base", snapshot: "tank/base@ready" };
+  const [csv] = exportClientCsv([first, { ...first, id: "second", name: "PC2", ip: "192.0.2.2", mac: "00:11:22:33:44:56" }], groups);
+  const props = {
+    groups, images: [{ id: "base", name: "tank/base", status: "ready", snapshots: [{ name: "ready" }] }],
+    imageRecords: [{ parent_id: "base", name: "ready", kind: "snapshot", status: "ready" }],
+    targetPrefix: "iqn.2024-01.com.diskless", refresh: vi.fn(),
+  };
+  const { rerender } = render(<ClientCsvImport {...props} clients={[]} />);
+  fireEvent.change(screen.getByLabelText("Clients CSV file"), {
+    target: { files: [{ name: "clients.csv", size: csv.length, text: async () => csv }] },
+  });
+  const confirm = await screen.findByRole("button", { name: "Import 2 clients" });
+  for (const value of ["192.0.2.1", "00:11:22:33:44:55"]) {
+    expect(screen.getByRole("cell", { name: value })).toHaveClass("whitespace-nowrap");
+  }
+  fireEvent.click(confirm);
+  expect(await screen.findByText("Created · joining its group")).toBeInTheDocument();
+
+  rerender(<ClientCsvImport {...props} clients={[first]} />);
+  expect(screen.getByText(/2 ready · 0 invalid/)).toBeInTheDocument();
+  expect(screen.queryByText(/already registered/)).toBeNull();
+  expect(screen.getByText("Waiting")).toBeInTheDocument();
+
+  finishSecond({ id: "two" });
+  const results = await screen.findByRole("list", { name: "CSV import results" });
+  expect(results).toHaveTextContent("PC1 · Needs attention · PC1 keeps its address");
+  expect(results).toHaveTextContent("PC2 · Succeeded");
+});

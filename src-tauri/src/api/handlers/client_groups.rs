@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 
 use crate::{
     api::error::api_error,
-    application::client_groups::{self, GroupError, GroupInput, GroupView},
+    application::{
+        client_groups::{self, GroupError, GroupInput, GroupView},
+        group_sync,
+    },
     state::AppState,
 };
 
@@ -90,8 +93,15 @@ pub async fn update_client_group(
         };
         let mut notes = Vec::new();
         for client_id in &group.client_ids {
-            let _guard = state.client_mutations.lock_client(client_id).await;
-            notes.extend(apply_group_now(&state, client_id).await);
+            let _guard = state
+                .client_mutations
+                .lock_client_and_addresses(client_id)
+                .await;
+            notes.extend(
+                apply_group_now(&state, client_id)
+                    .await
+                    .map(|note| note.text),
+            );
         }
         Ok(Json(json!({ "group": group, "notes": notes })))
     })
@@ -122,44 +132,106 @@ fn follow_by_default() -> bool {
     true
 }
 
+/// What the operator should know about a member after its group was applied.
+struct MemberNote {
+    text: String,
+    /// The member still lacks some of the group's settings and will not get
+    /// them by itself.
+    needs_attention: bool,
+}
+
+impl MemberNote {
+    fn attention(text: String) -> Option<Self> {
+        Some(Self {
+            text,
+            needs_attention: true,
+        })
+    }
+}
+
 /// Applies the group's settings to a member that is powered off. A running
-/// member is left alone and takes them at its next boot. Returns a note for
-/// the operator when the settings could not be applied now. The caller holds
-/// the client's mutation lock.
-async fn apply_group_now(state: &AppState, client_id: &str) -> Option<String> {
+/// member is left alone and takes them at its next boot, except for its
+/// address. Returns a note when the member did not take everything now. The
+/// caller holds the client's mutation lock and the address lock.
+async fn apply_group_now(state: &AppState, client_id: &str) -> Option<MemberNote> {
     let client = match state.application.clients.get_by_string(client_id).await {
         Ok(Some(client)) => client,
-        _ => return None,
+        Ok(None) => return None,
+        Err(error) => return not_applied(client_id, &error),
     };
     let running = crate::infrastructure::iscsi::target_has_active_sessions(
         client.target_iqn.as_deref().unwrap_or_default(),
     )
     .unwrap_or(true);
-    if running {
-        return Some(format!(
-            "{} is running and takes the group's settings at its next boot",
-            client.name
-        ));
-    }
-    match crate::application::group_sync::sync_client_with_group(state, client_id, true).await {
-        Ok(_) => None,
-        Err(error) => {
-            tracing::warn!(client = %client.name, error = %format!("{error:#}"), "could not apply group settings");
-            Some(format!(
-                "{} could not take the group's settings now: {error:#}",
-                client.name
-            ))
+    if !running {
+        match group_sync::in_super_session(state, &client).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return MemberNote::attention(format!(
+                    "{} has an open Super session and keeps its current settings; finish the session, then retry",
+                    client.name
+                ))
+            }
+            Err(error) => return not_applied(&client.name, &error),
+        }
+        if let Err(error) = group_sync::sync_client_with_group(state, client_id, true).await {
+            return not_applied(&client.name, &error);
         }
     }
+    let defaults = match client_groups::member_defaults(&state.db_pool, client_id).await {
+        Ok(defaults) => defaults?,
+        Err(error) => return not_applied(&client.name, &error.into()),
+    };
+    if defaults.range_full {
+        let running = if running {
+            " It is running and takes the other settings at its next boot."
+        } else {
+            ""
+        };
+        return MemberNote::attention(format!(
+            "{} keeps its address {} because the IP range of group '{}' has no free address. Enlarge the range or free an address, then retry.{running}",
+            client.name, client.ip, defaults.group_name
+        ));
+    }
+    if !running {
+        return None;
+    }
+    if defaults.ip.is_some() {
+        return MemberNote::attention(format!(
+            "{} is running and takes the group's settings at its next boot, but keeps its address {}. Shut it down and retry to move it into the group's IP range.",
+            client.name, client.ip
+        ));
+    }
+    Some(MemberNote {
+        text: format!(
+            "{} is running and takes the group's settings at its next boot",
+            client.name
+        ),
+        needs_attention: false,
+    })
 }
 
+fn not_applied(client: &str, error: &anyhow::Error) -> Option<MemberNote> {
+    tracing::warn!(client, error = %format!("{error:#}"), "could not apply group settings");
+    MemberNote::attention(format!(
+        "{client} could not take the group's settings now: {error:#}"
+    ))
+}
+
+/// Stores the membership and applies the group to a client that is powered
+/// off. `needs_attention` in the answer says that the client joined but could
+/// not take every setting; the same request can then be repeated.
 pub async fn set_client_group(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(assignment): Json<ClientGroupAssignment>,
 ) -> Result<Json<Value>, ApiError> {
     detached(async move {
-        let _guard = state.client_mutations.lock_client(&id).await;
+        // Joining may take the next free address of the group's range.
+        let _guard = match assignment.group_id {
+            Some(_) => state.client_mutations.lock_client_and_addresses(&id).await,
+            None => state.client_mutations.lock_client(&id).await,
+        };
         client_groups::join_group(
             &state,
             &id,
@@ -172,7 +244,10 @@ pub async fn set_client_group(
             Some(_) => apply_group_now(&state, &id).await,
             None => None,
         };
-        Ok(Json(json!({ "note": note })))
+        Ok(Json(json!({
+            "needs_attention": note.as_ref().is_some_and(|note| note.needs_attention),
+            "note": note.map(|note| note.text),
+        })))
     })
     .await
 }
@@ -211,7 +286,7 @@ mod tests {
     }
 
     async fn insert_client(pool: &sqlx::SqlitePool, id: &str, ip: &str) {
-        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, keep_writeback, use_game_disk, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 'pool/master', 0, 0, 1, '', '')")
+        sqlx::query("INSERT INTO clients (id, name, mac, ip, master, keep_writeback, use_game_disk, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 'pool/master', 0, 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
             .bind(id)
             .bind(id)
             .bind(format!("02:00:00:00:00:{:02x}", ip.rsplit('.').next().unwrap().parse::<u8>().unwrap()))
@@ -411,5 +486,190 @@ mod tests {
         }))
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// No exports, so an address change never looks at this computer's.
+    struct NoExports;
+
+    impl crate::application::nvmeof_boot_service::NvmeExports for NoExports {
+        fn connected_peers(&self) -> std::io::Result<std::collections::HashSet<String>> {
+            Ok(Default::default())
+        }
+        fn remove(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// The API on a database file opened the way the server opens it.
+    async fn file_backed(directory: &std::path::Path) -> (crate::state::AppState, Router, String) {
+        let pool = crate::state::AppState::open_database(&directory.join("diskless.db"))
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let (state, app, admin, _) = crate::api::security_tests::setup_on(pool, |state| {
+            let services = std::sync::Arc::get_mut(&mut state.application).unwrap();
+            services.nvmeof_boot = services
+                .nvmeof_boot
+                .clone()
+                .with_target(std::sync::Arc::new(NoExports));
+        })
+        .await;
+        state.settings.write().await.dhcp.enabled = false;
+        (state, app, admin)
+    }
+
+    async fn join_all(
+        app: &Router,
+        token: &str,
+        group: &str,
+        clients: usize,
+    ) -> Vec<(StatusCode, Value)> {
+        let requests = (1..=clients).map(|number| {
+            let (app, token) = (app.clone(), token.to_owned());
+            let body = json!({ "group_id": group, "follow_group_image": false });
+            tokio::spawn(async move {
+                let uri = format!("/api/clients/pc{number}/group");
+                call(&app, &token, Method::PUT, &uri, Some(body)).await
+            })
+        });
+        let mut answers = Vec::new();
+        for request in requests.collect::<Vec<_>>() {
+            answers.push(request.await.unwrap());
+        }
+        answers
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_joins_share_out_the_range_and_report_when_it_is_full() {
+        const CLIENTS: usize = 24;
+        const FREE: usize = 20;
+        let directory = tempfile::tempdir().unwrap();
+        let (state, app, admin) = file_backed(directory.path()).await;
+        for number in 1..=CLIENTS {
+            insert_client(
+                &state.db_pool,
+                &format!("pc{number}"),
+                &format!("192.0.2.{number}"),
+            )
+            .await;
+        }
+        let (status, group) = call(
+            &app,
+            &admin,
+            Method::POST,
+            "/api/groups",
+            Some(json!({ "name": "Lab", "ip_start": "10.0.20.1", "ip_end": "10.0.20.20" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        let id = group["id"].as_str().unwrap();
+
+        let answers = join_all(&app, &admin, id, CLIENTS).await;
+        let mut moved = std::collections::HashSet::new();
+        let mut waiting = Vec::new();
+        for (index, (status, body)) in answers.iter().enumerate() {
+            let client = format!("pc{}", index + 1);
+            assert_eq!(*status, StatusCode::OK, "{client}: {body}");
+            let (ip, joined): (String, Option<String>) =
+                sqlx::query_as("SELECT ip, group_id FROM clients WHERE id = ?")
+                    .bind(&client)
+                    .fetch_one(&state.db_pool)
+                    .await
+                    .unwrap();
+            assert_eq!(joined.as_deref(), Some(id));
+            if ip.starts_with("10.0.20.") {
+                assert_eq!(body["needs_attention"], false, "{client}: {body}");
+                assert_eq!(body["note"], Value::Null);
+                assert!(moved.insert(ip), "an address was handed out twice");
+            } else {
+                assert_eq!(body["needs_attention"], true, "{client}: {body}");
+                let note = body["note"].as_str().unwrap();
+                assert!(
+                    note.contains(&client) && note.contains("no free address"),
+                    "{note}"
+                );
+                waiting.push(client);
+            }
+        }
+        assert_eq!((moved.len(), waiting.len()), (FREE, CLIENTS - FREE));
+
+        // Repeating the request finishes the job once an address is free.
+        sqlx::query("UPDATE clients SET ip = '198.51.100.1' WHERE ip = '10.0.20.7'")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let uri = format!("/api/clients/{}/group", waiting[0]);
+        let (status, body) = call(
+            &app,
+            &admin,
+            Method::PUT,
+            &uri,
+            Some(json!({ "group_id": id, "follow_group_image": false })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "needs_attention": false, "note": null }));
+        let ip: String = sqlx::query_scalar("SELECT ip FROM clients WHERE id = ?")
+            .bind(&waiting[0])
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap();
+        assert_eq!(ip, "10.0.20.7");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn groups_can_be_created_and_deleted_at_the_same_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_state, app, admin) = file_backed(directory.path()).await;
+        let requests = (0..24).map(|number| {
+            let (app, admin) = (app.clone(), admin.clone());
+            tokio::spawn(async move {
+                let (status, group) = call(
+                    &app,
+                    &admin,
+                    Method::POST,
+                    "/api/groups",
+                    Some(json!({ "name": format!("Lab {number}") })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{group}");
+                let uri = format!("/api/groups/{}", group["id"].as_str().unwrap());
+                let (status, body) = call(&app, &admin, Method::DELETE, &uri, None).await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            })
+        });
+        for request in requests.collect::<Vec<_>>() {
+            request.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_in_direct_use_is_explained_when_adding_a_client() {
+        let (state, app, admin, _) = crate::api::security_tests::setup().await;
+        crate::config::set_config(
+            &state.config,
+            &crate::types::AppConfig {
+                settings: json!({ "zpool_name": "pool" }),
+                ..Default::default()
+            },
+        );
+        insert_client(&state.db_pool, "first", "192.0.2.1").await;
+        let (status, body) = call(
+            &app,
+            &admin,
+            Method::POST,
+            "/api/clients",
+            Some(json!({
+                "name": "second", "mac": "02:00:00:00:01:02", "ip": "192.0.2.2",
+                "master": "pool/master", "snapshot": null, "use_game_disk": false,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("pool/master") && message.contains("first"),
+            "{message}"
+        );
     }
 }

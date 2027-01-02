@@ -111,6 +111,11 @@ impl AppState {
             .synchronous(SqliteSynchronous::Normal)
     }
 
+    /// Open the database file with the settings the server runs with.
+    pub(crate) async fn open_database(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
+        SqlitePool::connect_with(Self::database_options(db_path)).await
+    }
+
     pub async fn new() -> anyhow::Result<Self> {
         // Determine config directory - use same as existing diskless-manager
         let config_dir = dirs::config_dir()
@@ -129,7 +134,7 @@ impl AppState {
         // Initialize database in the same directory
         let db_path = config_dir.join("diskless.db");
 
-        let pool = SqlitePool::connect_with(Self::database_options(&db_path)).await?;
+        let pool = Self::open_database(&db_path).await?;
         #[cfg(unix)]
         std::fs::set_permissions(
             &db_path,

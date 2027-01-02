@@ -4,6 +4,8 @@ import { expect, it, vi } from "vitest";
 import { getLogs, clearLogs, getLogDates } from "@/api/modules/logs";
 import AppLogs from "./AppLogs";
 
+const auth = vi.hoisted(() => ({ role: "admin" }));
+vi.mock("@/contexts/auth", () => ({ useAuth: () => ({ user: { role: auth.role } }) }));
 const confirm = vi.hoisted(() => vi.fn());
 vi.mock("@/contexts/confirmDialog", () => ({ useConfirm: () => confirm }));
 vi.mock("@/api/modules/logs", () => ({ getLogs: vi.fn(), getLogDates: vi.fn().mockResolvedValue({ dates: [] }), clearLogs: vi.fn().mockResolvedValue({}) }));
@@ -58,4 +60,17 @@ it("shows the current UTC date as Today with clear and follow available", async 
   await screen.findByText("Current output");
   expect(screen.getByRole("button", { name: "Clear logs" })).toBeEnabled();
   expect(screen.getByLabelText("Live follow")).toBeEnabled();
+});
+
+it("offers clearing to administrators only", async () => {
+  auth.role = "user";
+  try {
+    getLogs.mockResolvedValue({ text: "Current output" });
+    render(<AppLogs />);
+    await screen.findByText("Current output");
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Clear logs" })).toBeNull();
+  } finally {
+    auth.role = "admin";
+  }
 });

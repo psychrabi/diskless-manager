@@ -81,8 +81,8 @@ fn is_empty(update: &UpdateClientRequest) -> bool {
 /// Applies the group's settings to one member. Returns whether anything
 /// changed.
 ///
-/// The caller holds the client's mutation lock and has established that the
-/// client has no active iSCSI session.
+/// The caller holds the client's mutation lock (with `allow_ip`, also the
+/// address lock) and has established that the client has no active iSCSI session.
 pub async fn sync_client_with_group(
     state: &AppState,
     client_id: &str,
@@ -96,6 +96,20 @@ pub async fn sync_client_with_group(
 /// preconditions as [`sync_client_with_group`].
 pub async fn sync_reset_client_with_group(state: &AppState, client_id: &str) -> Result<bool> {
     sync_member(state, client_id, false, true).await
+}
+
+/// Whether a Super session owns the client's target and working disk. Group
+/// settings are not applied meanwhile.
+pub async fn in_super_session(state: &AppState, client: &Client) -> Result<bool> {
+    Ok(client.is_super_mode()
+        || state
+            .application
+            .super_sessions
+            .get_for_client(client.id.as_str())
+            .await?
+            .is_some_and(|session| {
+                session.state != crate::persistence::SuperSessionState::Completed
+            }))
 }
 
 async fn sync_member(
@@ -116,17 +130,7 @@ async fn sync_member(
         .get_by_string(client_id)
         .await?
         .context("client disappeared while applying its group")?;
-    // A Super session owns the client's target and working disk.
-    if client.is_super_mode()
-        || state
-            .application
-            .super_sessions
-            .get_for_client(client_id)
-            .await?
-            .is_some_and(|session| {
-                session.state != crate::persistence::SuperSessionState::Completed
-            })
-    {
+    if in_super_session(state, &client).await? {
         return Ok(false);
     }
     let mut disk_is_clean = disk_is_clean;
@@ -250,6 +254,7 @@ mod tests {
             use_game_disk: true,
             game_disks: vec!["pool/games/a".into()],
             ip: Some("10.0.0.5".into()),
+            range_full: false,
         }
     }
 

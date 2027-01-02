@@ -648,6 +648,20 @@ impl ClientRepository {
         Ok(exists != 0)
     }
 
+    /// The name of a client that boots `dataset` itself instead of a clone.
+    pub async fn direct_image_user(&self, dataset: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT name FROM clients
+             WHERE block_device = '/dev/zvol/' || ?1
+                OR (master = ?1 AND TRIM(COALESCE(snapshot, '')) = '')
+             ORDER BY name LIMIT 1",
+        )
+        .bind(dataset)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to check which client uses the image")
+    }
+
     fn row_to_domain(row: ClientRow) -> Result<Client> {
         let id = ClientId::from_string(row.id).map_err(|error| anyhow::anyhow!(error))?;
 

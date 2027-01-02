@@ -6,7 +6,7 @@ import { updateClient } from "@/api/modules/clients";
 import { rebootClient, shutdownClient } from "@/api/modules/control";
 import { setClientGroup } from "@/api/modules/groups";
 import { isOnlineStatus } from "@/lib/clientStatus";
-import { checkClientResponse, runClientBatch } from "@/lib/clientBatch";
+import { checkClientResponse, groupJoinResult, runClientBatch } from "@/lib/clientBatch";
 import ClientBatchResults from "./ClientBatchResults";
 
 const actions = {
@@ -21,6 +21,8 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
   const [destination, setDestination] = useState("");
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState(null);
+  // Members that joined a group without taking all its settings, as client ID to group ID.
+  const [unfinished, setUnfinished] = useState(() => new Map());
   const moving = action === "Change group";
   const group = groups?.find(({ id }) => id === destination);
   const targetChosen = destination === "none" || !!group;
@@ -29,7 +31,8 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
     let skip;
     if (action === "Wake" && online) skip = "Already online";
     if ((action === "Reboot" || action === "Shut down") && !online) skip = "Offline";
-    if (moving && targetChosen && (memberships.get(client.id)?.id ?? null) === (group?.id ?? null)) {
+    if (moving && targetChosen && (memberships.get(client.id)?.id ?? null) === (group?.id ?? null) &&
+      !(group && unfinished.get(client.id) === group.id)) {
       skip = "Already in the destination group";
     }
     return { key: client.id, name: client.name, skip };
@@ -44,25 +47,47 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
     setAction(null);
     setDestination("");
   };
-  const run = async () => {
+  const move = async (id) => {
+    // A repeated change must not replace an image the member keeps as its own.
+    const keepsImage = group?.overriding_client_ids?.includes(id);
+    return groupJoinResult(await (keepsImage
+      ? setClientGroup(id, group.id, false)
+      : setClientGroup(id, group?.id ?? null)));
+  };
+  const run = async (targets, previous) => {
     setBusy(true);
     try {
-      const completed = await runClientBatch(eligible, 4, async ({ key }) => {
-        const response = checkClientResponse(await (moving
-          ? actions[action](key, group?.id ?? null)
-          : actions[action](key)));
+      const completed = await runClientBatch(targets, 4, async ({ key }) => {
+        if (moving) return move(key);
+        const response = checkClientResponse(await actions[action](key));
         return response?.note || response?.message;
       });
-      let index = 0;
-      const results = entries.map(({ skip }) => skip
-        ? { status: "Skipped", message: skip }
-        : completed[index++]);
-      setReport({ entries, results });
+      const byClient = new Map(targets.map(({ key }, index) => [key, completed[index]]));
+      if (moving) {
+        setUnfinished((current) => {
+          const next = new Map(current);
+          for (const [id, { status }] of byClient) {
+            if (status === "Needs attention") next.set(id, group?.id);
+            else if (status === "Succeeded") next.delete(id);
+          }
+          return next;
+        });
+      }
+      const items = previous?.entries ?? entries;
+      setReport({
+        entries: items,
+        results: items.map(({ key, skip }, index) => byClient.get(key) ??
+          previous?.results[index] ?? { status: "Skipped", message: skip }),
+      });
       await refresh?.();
     } finally {
       setBusy(false);
     }
   };
+
+  const retryable = moving && report
+    ? report.entries.filter((_, index) => ["Failed", "Needs attention"].includes(report.results[index].status))
+    : [];
 
   return (
     <>
@@ -81,7 +106,10 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
       {action && (
         <Modal isOpen onClose={close} title={`${action} · ${report ? "Results" : "Confirm"}`} showCloseButton={!busy}>
           {report ? (
-            <ClientBatchResults items={report.entries} results={report.results} label="Bulk client results" />
+            <>
+              <ClientBatchResults items={report.entries} results={report.results} label="Bulk client results" />
+              {busy && <p role="status">Running {action.toLowerCase()}…</p>}
+            </>
           ) : (
             <>
               {moving && (
@@ -112,7 +140,12 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
           )}
           <div className="flex justify-end gap-2">
             <Button variant="outline" disabled={busy} onClick={close}>{report ? "Close" : "Cancel"}</Button>
-            {!report && <Button disabled={busy || !eligible.length || (moving && !targetChosen)} onClick={run}>{action}</Button>}
+            {retryable.length > 0 && (
+              <Button disabled={busy || !targetChosen} onClick={() => run(retryable, report)}>
+                Retry {retryable.length} {retryable.length === 1 ? "client" : "clients"}
+              </Button>
+            )}
+            {!report && <Button disabled={busy || !eligible.length || (moving && !targetChosen)} onClick={() => run(eligible)}>{action}</Button>}
           </div>
         </Modal>
       )}

@@ -1,6 +1,7 @@
 import { clearLogs, getLogDates } from "@/api/modules/logs";
 import { Button, Card, Select } from "@/components/ui";
 import { NativeSelectOption } from "@/components/ui/native-select";
+import { useAuth } from "@/contexts/auth";
 import { useConfirm } from "@/contexts/confirmDialog";
 import { useLogs } from "@/hooks/useLogs";
 import { useToastStore } from "@/store/useToastStore";
@@ -28,6 +29,7 @@ function filterLogs(text, search, level) {
 
 export default function AppLogs({ unit = null }) {
   const confirm = useConfirm();
+  const { user } = useAuth();
   const { success, error } = useToastStore();
   const [search, setSearch] = useState("");
   const [level, setLevel] = useState("");
@@ -84,7 +86,7 @@ export default function AppLogs({ unit = null }) {
           <Button onClick={refresh} variant="info" size="sm" icon={RefreshCw} title="Refresh logs">
             Refresh
           </Button>
-          {!unit && (
+          {!unit && user?.role === "admin" && (
             <Button onClick={handleClearLogs} variant="destructive" size="sm" icon={BrushCleaning}
               disabled={clearing || !logs || Boolean(selectedDate)} title="Clear logs">
               Clear logs

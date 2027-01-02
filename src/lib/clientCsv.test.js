@@ -78,6 +78,16 @@ describe("client CSV", () => {
     expect(rows[2].errors).toContain("Name is too long for the client iSCSI target");
   });
 
+  it("flags rows that share an image without a snapshot, in the file or with a client", () => {
+    const row = (number, snapshot) => `pc${number},00:01:02:03:04:1${number},192.0.2.1${number},,tank/base,${snapshot},false,true\r\n`;
+    const conflict = "Only one client can use an image without a snapshot; choose a snapshot";
+    const shared = preview(header + row(1, "") + row(2, "") + row(3, "ready"), [], []);
+    expect(shared.map(({ errors }) => errors)).toEqual([[conflict], [conflict], []]);
+    expect(preview(header + row(1, ""), [client], [])[0].errors).toEqual([]);
+    expect(preview(header + row(1, ""), [{ ...client, snapshot: null }], [])[0].errors)
+      .toEqual(["Image is already used without a snapshot by PC0; choose a snapshot"]);
+  });
+
   it("enforces quoting and limits before preview", () => {
     expect(() => preview(header + '"unfinished', [], [], [])).toThrow("Unclosed quote");
     expect(() => preview(header + '"quoted"bogus', [], [], [])).toThrow("Invalid quoting");

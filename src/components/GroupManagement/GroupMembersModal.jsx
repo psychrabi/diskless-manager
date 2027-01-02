@@ -8,7 +8,7 @@ import { Save } from "lucide-react";
 import { useState } from "react";
 
 const GroupMembersModal = ({ group, groups, clients, isOpen, onClose, refresh, onNotes }) => {
-  const { success, error } = useToastStore();
+  const { success, error, warning } = useToastStore();
   const [selected, setSelected] = useState(() => new Set(group.client_ids));
   const [saving, setSaving] = useState(false);
 
@@ -27,12 +27,14 @@ const GroupMembersModal = ({ group, groups, clients, isOpen, onClose, refresh, o
     const before = new Set(group.client_ids);
     const notes = [];
     let failed = false;
+    let unfinished = false;
     try {
       for (const client of clients) {
         if (selected.has(client.id) === before.has(client.id)) continue;
         try {
           const joined = await setClientGroup(client.id, selected.has(client.id) ? group.id : null);
           if (joined?.note) notes.push(joined.note);
+          if (joined?.needs_attention) unfinished = true;
         } catch (e) {
           failed = true;
           notes.push(e?.message || String(e));
@@ -40,6 +42,7 @@ const GroupMembersModal = ({ group, groups, clients, isOpen, onClose, refresh, o
       }
       onNotes?.(notes);
       if (failed) error("Groups", `Some members of ${group.name} could not be changed.`);
+      else if (unfinished) warning("Groups", `Members of ${group.name} saved, but some did not take all its settings.`);
       else success("Groups", `Members of ${group.name} saved.`);
       onClose();
     } finally {

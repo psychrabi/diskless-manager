@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { updateClient } from "@/api/modules/clients";
 import { setClientGroup } from "@/api/modules/groups";
@@ -44,4 +44,44 @@ it("reports the refusal and still moves eligible clients", async () => {
   expect(setClientGroup).toHaveBeenCalledWith("2", "lab");
   expect(results).toHaveTextContent("Persistent PC · Failed · Saved changes for Persistent PC. Reset the client writeback first.");
   expect(results).toHaveTextContent("Disposable PC · Succeeded");
+});
+
+it("shows a partly applied group change as needing attention and includes it in every retry", async () => {
+  vi.mocked(setClientGroup).mockReset();
+  vi.mocked(setClientGroup)
+    .mockResolvedValueOnce({ note: null, needs_attention: false })
+    .mockResolvedValueOnce({ note: "PC2 keeps its address", needs_attention: true })
+    .mockResolvedValueOnce({ note: "PC2 keeps its address", needs_attention: true })
+    .mockResolvedValueOnce({ note: null, needs_attention: false });
+  const lab = { id: "lab", name: "Lab", keep_writeback: true };
+  const props = {
+    selection: [{ id: "1", name: "PC1" }, { id: "2", name: "PC2" }], hiddenCount: 0, groups: [lab],
+  };
+  const { rerender } = render(<ClientBulkActions {...props} memberships={new Map()} />);
+  const choose = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Change group" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByRole("combobox"), { target: { value: "lab" } });
+    return dialog;
+  };
+  let dialog = choose();
+  fireEvent.click(dialog.getByRole("button", { name: "Change group" }));
+  const results = await dialog.findByRole("list", { name: "Bulk client results" });
+  expect(results).toHaveTextContent("PC1 · Succeeded");
+  expect(results).toHaveTextContent("PC2 · Needs attention · PC2 keeps its address");
+
+  // Both clients are members now; only the unfinished one is tried again.
+  rerender(<ClientBulkActions {...props} memberships={new Map([["1", lab], ["2", lab]])} />);
+  fireEvent.click(await dialog.findByRole("button", { name: "Retry 1 client" }));
+  await waitFor(() => expect(setClientGroup).toHaveBeenCalledTimes(3));
+  expect(setClientGroup).toHaveBeenLastCalledWith("2", "lab");
+  await waitFor(() => expect(dialog.getByRole("button", { name: "Retry 1 client" })).toBeEnabled());
+  fireEvent.click(dialog.getAllByRole("button", { name: "Close" }).at(-1));
+
+  dialog = choose();
+  expect(dialog.getByText("1 eligible · 1 skipped · 0 hidden and excluded")).toBeInTheDocument();
+  fireEvent.click(dialog.getByRole("button", { name: "Change group" }));
+  expect(await dialog.findByRole("list", { name: "Bulk client results" })).toHaveTextContent("PC2 · Succeeded");
+  expect(setClientGroup).toHaveBeenLastCalledWith("2", "lab");
+  expect(dialog.queryByRole("button", { name: /Retry/ })).toBeNull();
 });

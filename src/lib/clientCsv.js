@@ -109,6 +109,13 @@ export function previewClientCsv(text, clients, groups, images, imageRecords, ta
     }
   }
 
+  // Without a snapshot a client boots the image itself, which only one client can do.
+  const directUsers = new Map(clients.filter(({ snapshot }) => !snapshot?.trim()).map(({ master, name }) => [master, name]));
+  const directRows = new Map();
+  for (const row of parsed) {
+    if (!row.snapshot) directRows.set(row.image, (directRows.get(row.image) ?? 0) + 1);
+  }
+
   const groupsByName = new Map(groups.map((group) => [group.name, group]));
   const imagesByName = new Map(images.map((image) => [image.name, image]));
   const currentImageStatus = new Map(imageRecords.filter(({ kind }) => kind !== "snapshot")
@@ -136,6 +143,14 @@ export function previewClientCsv(text, clients, groups, images, imageRecords, ta
     if (row.snapshot && (!readySnapshots.has(snapshot) || /^(?:pre-)?super-/i.test(snapshot.split("@").at(-1)) ||
       !image?.snapshots?.some(({ name }) => (name.includes("@") ? name : `${row.image}@${name}`) === snapshot))) {
       errors.push("Snapshot must be a ready release for the selected image");
+    }
+    if (image && !row.snapshot) {
+      if (directUsers.has(row.image)) {
+        errors.push(`Image is already used without a snapshot by ${directUsers.get(row.image)}; choose a snapshot`);
+      }
+      if (directRows.get(row.image) > 1) {
+        errors.push("Only one client can use an image without a snapshot; choose a snapshot");
+      }
     }
     for (const field of ["persistence", "enabled"]) {
       if (row[field] !== "true" && row[field] !== "false") errors.push(`${field} must be true or false`);

@@ -5,19 +5,28 @@ import { Input } from "@/components/ui/input";
 import { addClient } from "@/api/modules/clients";
 import { setClientGroup } from "@/api/modules/groups";
 import { CLIENT_CSV_FIELDS, CLIENT_CSV_MAX_BYTES, previewClientCsv } from "@/lib/clientCsv";
-import { checkClientResponse, runClientBatch } from "@/lib/clientBatch";
+import { checkClientResponse, groupJoinResult, runClientBatch } from "@/lib/clientBatch";
 import { buildClientRequest } from "./ClientForm/clientRequest";
 import ClientBatchResults from "./ClientBatchResults";
+
+const groupResult = (result) => result.status === "Failed"
+  ? { ...result, message: `Client created, but group assignment failed: ${result.message}` }
+  : result;
+
+const resultText = ({ status, message }) => (message ? `${status} · ${message}` : status);
 
 export default function ClientCsvImport({ clients, groups, images, imageRecords, targetPrefix, onClose, refresh }) {
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [report, setReport] = useState(null);
+  // The checked rows and their results so far. Created rows reach `clients` during
+  // the import, so checking again would call them already registered.
+  const [running, setRunning] = useState(null);
   const close = () => { if (!busy) onClose(); };
-  let preview = [];
+  let preview = running?.preview ?? [];
   let previewError;
-  if (file && !report) {
+  if (file && !report && !running) {
     try {
       preview = previewClientCsv(file.text, clients, groups, images, imageRecords, targetPrefix);
     } catch (error) {
@@ -46,22 +55,24 @@ export default function ClientCsvImport({ clients, groups, images, imageRecords,
 
   const importClients = async () => {
     setBusy(true);
+    const show = (row, result) => setRunning((current) => ({
+      ...current, results: new Map(current.results).set(row, result),
+    }));
+    setRunning({ preview, results: new Map() });
     try {
       const created = [];
       const completed = await runClientBatch(valid, 1, async ({ data, group }, index) => {
         const client = checkClientResponse(await addClient(buildClientRequest(data, false)));
         if (group) created.push({ client, group, index });
-      });
+        return group && { status: "Created", message: "joining its group" };
+      }, (index, result) => show(valid[index].number, result));
       // Reserve all requested addresses before group policy can move a client into its range.
       const assigned = await runClientBatch(created, 1, async ({ client, group }) => {
         if (!client?.id) throw new Error("The server did not return a client ID.");
-        return checkClientResponse(await setClientGroup(client.id, group.id, false))?.note;
-      });
+        return groupJoinResult(await setClientGroup(client.id, group.id, false));
+      }, (position, result) => show(valid[created[position].index].number, groupResult(result)));
       created.forEach(({ index }, position) => {
-        const result = assigned[position];
-        completed[index] = result.status === "Failed"
-          ? { ...result, message: `Client created, but group assignment failed: ${result.message}` }
-          : result;
+        completed[index] = groupResult(assigned[position]);
       });
       let index = 0;
       const results = preview.map(({ errors }) => errors.length
@@ -70,6 +81,7 @@ export default function ClientCsvImport({ clients, groups, images, imageRecords,
       setReport({ preview, results });
       await refresh();
     } finally {
+      setRunning(null);
       setBusy(false);
     }
   };
@@ -91,12 +103,15 @@ export default function ClientCsvImport({ clients, groups, images, imageRecords,
               {!!preview.length && (
                 <div className="max-h-[40vh] overflow-auto rounded-md border">
                   <table className="w-full text-left text-sm">
-                    <thead><tr>{["Row", "Name", "MAC", "IP", "Group", "Image", "Snapshot", "Persistence", "Enabled", "Validation"].map((heading) =>
-                      <th key={heading} scope="col" className="p-2">{heading}</th>)}</tr></thead>
+                    <thead><tr>{["Row", "Name", "MAC", "IP", "Group", "Image", "Snapshot", "Persistence", "Enabled", running ? "Result" : "Validation"].map((heading) =>
+                      <th key={heading} scope="col" className="p-2 whitespace-nowrap">{heading}</th>)}</tr></thead>
                     <tbody>{preview.map(({ number, row, errors }) => (
                       <tr key={number} className="border-t align-top">
-                        {[number, ...CLIENT_CSV_FIELDS.map((field) => row[field]), errors.join(", ") || "Ready"].map((value, index) =>
-                          <td key={index} className="p-2 break-all">{value}</td>)}
+                        {[number, ...CLIENT_CSV_FIELDS.map((field) => row[field])].map((value, index) =>
+                          <td key={index} className="p-2 whitespace-nowrap">{value}</td>)}
+                        <td className="min-w-64 p-2 break-words">
+                          {errors.join(", ") || (running ? resultText(running.results.get(number) ?? { status: "Waiting" }) : "Ready")}
+                        </td>
                       </tr>
                     ))}</tbody>
                   </table>

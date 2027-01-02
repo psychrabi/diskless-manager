@@ -54,7 +54,11 @@ pub async fn update_client(
         .await;
     }
 
-    let _client_guard = state.client_mutations.lock_client(&id).await;
+    let _client_guard = if request.ip.is_some() {
+        state.client_mutations.lock_client_and_addresses(&id).await
+    } else {
+        state.client_mutations.lock_client(&id).await
+    };
 
     if let Some(ip) = &request.ip {
         if validate_ip_address(ip).is_err() {

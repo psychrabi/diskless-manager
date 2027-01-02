@@ -330,11 +330,7 @@ impl ServerBuildService {
     }
 
     async fn register_client(&self, bridge: &str) -> Result<Client> {
-        let _creation = self
-            .state
-            .client_mutations
-            .lock_resource("client-creation")
-            .await;
+        let _creation = self.state.client_mutations.lock_client_addresses().await;
         let ip = self.free_address(bridge).await?;
         let id = Uuid::new_v4();
         let [a, b, c, ..] = *id.as_bytes();

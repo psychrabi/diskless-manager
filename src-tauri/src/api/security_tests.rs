@@ -24,7 +24,14 @@ pub(crate) async fn setup() -> (AppState, Router, String, String) {
 pub(crate) async fn setup_with(
     configure: impl FnOnce(&mut AppState),
 ) -> (AppState, Router, String, String) {
-    let pool = crate::test_support::migrated_memory_pool().await;
+    setup_on(crate::test_support::migrated_memory_pool().await, configure).await
+}
+
+/// [`setup_with`] on a migrated database of the caller's.
+pub(crate) async fn setup_on(
+    pool: sqlx::SqlitePool,
+    configure: impl FnOnce(&mut AppState),
+) -> (AppState, Router, String, String) {
     let password_hash = bcrypt::hash("StrongPass1", 4).unwrap();
     for (id, role) in [("admin", "admin"), ("operator", "user")] {
         sqlx::query("INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, '', '')")

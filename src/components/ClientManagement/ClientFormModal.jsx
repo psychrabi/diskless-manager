@@ -102,7 +102,7 @@ const FormTabPanel = ({ value, children }) => (
 );
 
 const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) => {
-  const { success, error, info } = useToastStore();
+  const { success, error, info, warning } = useToastStore();
   const { user } = useAuth();
   const chapFeatureEnabled = useAppStore(
     (state) => state.appConfig?.settings?.client_features?.enable_chap_authentication === true,
@@ -373,7 +373,7 @@ const ClientFormModalContent = ({ client, masters, isOpen, onClose, refresh }) =
       ) {
         try {
           const joined = await setClientGroup(savedClientId, groupId || null, follows);
-          if (joined?.note) info("Client Management", joined.note);
+          if (joined?.note) (joined.needs_attention ? warning : info)("Client Management", joined.note);
           if (groupOnly) success("Client Management", `Group updated for ${data.name}.`);
         } catch (groupError) {
           if (groupOnly) throw groupError;

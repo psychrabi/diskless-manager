@@ -415,7 +415,8 @@ pub async fn create(pool: &SqlitePool, input: GroupInput) -> Result<GroupView, G
     let group = validate(input)?;
     ensure_assignable_image(pool, &group).await?;
     let id = uuid::Uuid::new_v4().to_string();
-    let mut tx = pool.begin().await?;
+    // Reads before it writes, so it must hold the write lock from the start.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     ensure_no_conflicts(&mut tx, &group, None).await?;
     write_group(&mut tx, &id, &group, true).await?;
     tx.commit().await?;
@@ -598,7 +599,7 @@ async fn store_update(
 /// Deletes a group. Its members stay as they are and become ungrouped.
 /// The default group is kept: enrollment places new clients in it.
 pub async fn delete(pool: &SqlitePool, id: &str) -> Result<(), GroupError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let is_default: Option<bool> =
         sqlx::query_scalar("SELECT is_default FROM client_groups WHERE id=?")
             .bind(id)
@@ -747,9 +748,14 @@ pub struct MemberDefaults {
     /// A free address in the group's range, when the member's own address
     /// lies outside that range.
     pub ip: Option<String>,
+    /// The member's address lies outside the range and the range is full.
+    pub range_full: bool,
 }
 
 /// What `client_id` should take from its group; `None` when ungrouped.
+///
+/// The free address is only a proposal unless the caller holds
+/// `ClientMutationLocks::lock_client_and_addresses`.
 pub async fn member_defaults(
     pool: &SqlitePool,
     client_id: &str,
@@ -775,6 +781,7 @@ pub async fn member_defaults(
     let ip_end: Option<String> = row.try_get("ip_end")?;
     let own_ip: String = row.try_get("ip")?;
     let mut ip = None;
+    let mut range_full = false;
     if let Some(range) = stored_range(ip_start.as_deref(), ip_end.as_deref()) {
         let inside = own_ip
             .parse::<Ipv4Addr>()
@@ -787,6 +794,7 @@ pub async fn member_defaults(
                 .filter_map(|ip| ip.parse().ok())
                 .collect();
             ip = next_free_ip(range, &used).map(|ip| ip.to_string());
+            range_full = ip.is_none();
         }
     }
 
@@ -808,6 +816,7 @@ pub async fn member_defaults(
         use_game_disk: row.try_get("use_game_disk")?,
         game_disks,
         ip,
+        range_full,
     }))
 }
 

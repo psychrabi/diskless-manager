@@ -432,10 +432,7 @@ pub async fn create_client(
     Json(request): Json<CreateClientRequest>,
 ) -> ApiResult<Json<crate::domain::Client>> {
     // Serialize uniqueness checks and same-name storage provisioning without pausing existing clients.
-    let _client_guard = state
-        .client_mutations
-        .lock_resource("client-creation")
-        .await;
+    let _client_guard = state.client_mutations.lock_client_addresses().await;
     if validate_ip_address(&request.ip).is_err() || validate_mac_address(&request.mac).is_err() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -570,7 +567,9 @@ pub async fn create_client(
             if error.is::<SuperMasterAssignmentReserved>() {
                 return client_master_reservation_conflict();
             }
-            if error.is::<crate::application::provisioning_service::ClientIdentityTaken>() {
+            if error.is::<crate::application::provisioning_service::ClientIdentityTaken>()
+                || error.is::<crate::application::provisioning_service::DirectImageInUse>()
+            {
                 return api_error(StatusCode::CONFLICT, error.to_string(), Value::Null);
             }
             error!("Failed to create client '{}': {:#}", request.name, error);
@@ -617,7 +616,11 @@ pub async fn update_client(
         .map_err(|error| client_internal_error(&requested, "Failed to load client", error))?
         .ok_or_else(not_found)?
         .id;
-    let _client_guard = state.client_mutations.lock_client(&id).await;
+    let _client_guard = if request.ip.is_some() {
+        state.client_mutations.lock_client_and_addresses(&id).await
+    } else {
+        state.client_mutations.lock_client(&id).await
+    };
 
     // ------------------------------------------------------------------------
     // Validate request.

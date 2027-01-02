@@ -4,6 +4,10 @@ use std::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
+/// Held while a client is created or an address is chosen for one, so that two
+/// requests never pick the same free address.
+const CLIENT_ADDRESSES: &str = "client-creation";
+
 /// Coordinates client-scoped work with fleet-wide operations.
 ///
 /// Client operations share a read gate and serialize by key. A fleet-wide
@@ -38,6 +42,18 @@ impl ClientMutationLocks {
     /// Serialize work for one shared resource without pausing client work.
     pub async fn lock_resource(&self, resource: &str) -> ClientMutationGuard {
         self.lock_keys(vec![format!("resource:{resource}")]).await
+    }
+
+    /// Serialize everything that gives a new client its address.
+    pub async fn lock_client_addresses(&self) -> ClientMutationGuard {
+        self.lock_resource(CLIENT_ADDRESSES).await
+    }
+
+    /// [`Self::lock_client`] for a change that may also move the client to
+    /// another address.
+    pub async fn lock_client_and_addresses(&self, client_id: &str) -> ClientMutationGuard {
+        self.lock_client_and_resource(client_id, CLIENT_ADDRESSES)
+            .await
     }
 
     /// Hold a client and shared-resource lock under one fleet-gate read guard.
