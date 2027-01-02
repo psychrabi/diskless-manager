@@ -222,13 +222,14 @@ fn saved_card_manifest(
         .into_iter()
         .map(|selected| selected.driver_id)
         .collect::<Vec<_>>();
-    let boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
+    let mut boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
         catalog,
         &packages,
         &[card.nic.hardware_ids],
         std::slice::from_ref(&card.nic.instance_id),
         crate::infrastructure::pxe::BootNicIdentitySource::LiveWinPe,
     )?;
+    boot_arm.boot_driver_inf_sha256 = Some(card.nic.inf_sha256.clone());
     let bundle = if packages.is_empty() {
         None
     } else {

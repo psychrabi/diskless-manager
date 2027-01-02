@@ -1924,6 +1924,7 @@ async fn winpe_adaptation_lists_the_saved_cards_except_its_own() {
         cards[0]["boot_arm"]["expected_boot_nic_groups"],
         json!([[r"PCI\VEN_10EC&DEV_8125"]])
     );
+    assert_eq!(cards[0]["boot_arm"]["boot_driver_inf_sha256"], "ab");
     // Without a catalog driver, Windows' own driver is used.
     assert!(cards[0].get("driver_bundle_url").is_none());
     let (status, _) = fixture

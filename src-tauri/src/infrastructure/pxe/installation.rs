@@ -1104,6 +1104,8 @@ mod tests {
             .unwrap()
             .0;
         let steps = [
+            "-eq $Card.inf_sha256",
+            "Receive-DriverBundle @{ driver_bundle_url = $null }",
             "Receive-DriverBundle $Card",
             "Invoke-OfflineAdaptation $Card.boot_arm $null $true",
             "@('import', 'X:\\saved-nic.reg')",

@@ -432,6 +432,10 @@ pub struct WindowsBootArmConfig {
     /// selective suspend disabled) that does not drop iSCSI boot sessions.
     #[serde(default)]
     pub stabilize_nic_driver_defaults: bool,
+    /// SHA-256 of the driver INF a saved card was set up with. Decides between
+    /// several drivers in the image that support the same Boot NIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_driver_inf_sha256: Option<String>,
 }
 
 impl WindowsBootArmConfig {
@@ -467,6 +471,7 @@ impl Default for WindowsBootArmConfig {
             expected_boot_nic_instances: Vec::new(),
             require_boot_nic_identity: false,
             stabilize_nic_driver_defaults: false,
+            boot_driver_inf_sha256: None,
         }
     }
 }

@@ -576,8 +576,12 @@ impl WindowsImagePreparer {
         architecture: &str,
         config: &WindowsBootArmConfig,
     ) -> Result<Option<DriverStoreBootNics>> {
-        let Some(found) =
-            scan_driver_store_nics(image_root, architecture, config.expected_nic_groups())?
+        let Some(found) = scan_driver_store_nics(
+            image_root,
+            architecture,
+            config.expected_nic_groups(),
+            config.boot_driver_inf_sha256.as_deref(),
+        )?
         else {
             return Ok(None);
         };
@@ -616,11 +620,13 @@ struct DriverStoreBootNics {
 
 /// Match every boot NIC to one staged driver package. `None` means that some
 /// NIC has no staged driver; several candidates for one NIC are an error,
-/// because choosing between them is Plug and Play's job, not ours.
+/// because choosing between them is Plug and Play's job, not ours. A saved card
+/// settles it with the checksum of the INF that Plug and Play chose for it.
 fn scan_driver_store_nics(
     image_root: &Path,
     architecture: &str,
     groups: &[Vec<String>],
+    inf_sha256: Option<&str>,
 ) -> Result<Option<DriverStoreBootNics>> {
     let ids_by_group = boot_nic_pci_ids(groups);
     let store = image_root.join("Windows/System32/DriverStore/FileRepository");
@@ -661,7 +667,18 @@ fn scan_driver_store_nics(
     }
     let mut bindings = Vec::new();
     let mut packages = BTreeSet::new();
-    for (hardware_ids, matches) in ids_by_group.into_iter().zip(found) {
+    for (hardware_ids, mut matches) in ids_by_group.into_iter().zip(found) {
+        if let Some(inf_sha256) = inf_sha256.filter(|_| matches.len() > 1) {
+            let mut chosen = BTreeSet::new();
+            for entry in &matches {
+                if holds_inf(&entry.1, inf_sha256)? {
+                    chosen.insert(entry.clone());
+                }
+            }
+            if !chosen.is_empty() {
+                matches = chosen;
+            }
+        }
         if matches.len() > 1 {
             let names: Vec<_> = matches
                 .iter()
@@ -687,6 +704,16 @@ fn scan_driver_store_nics(
         bindings,
         packages: packages.into_iter().collect(),
     }))
+}
+
+/// Whether a driver package contains the INF with this SHA-256.
+fn holds_inf(package: &Path, inf_sha256: &str) -> Result<bool> {
+    for inf in collect_inf_files_with_recursion(package, false)? {
+        if format!("{:x}", Sha256::digest(fs::read(&inf)?)).eq_ignore_ascii_case(inf_sha256) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 const MAX_INF_BYTES: u64 = 4 * 1024 * 1024;
@@ -1459,7 +1486,7 @@ ServiceBinary=%12%\{service}.sys
         fs::write(package.join("e1i68x64.sys"), b"driver").unwrap();
         let nic = |device: &str| vec![format!(r"PCI\VEN_8086&DEV_{device}&SUBSYS_00008086")];
 
-        let found = scan_driver_store_nics(image.path(), "amd64", &[nic("10D3")])
+        let found = scan_driver_store_nics(image.path(), "amd64", &[nic("10D3")], None)
             .unwrap()
             .unwrap();
         assert_eq!(found.packages, std::slice::from_ref(&package));
@@ -1468,13 +1495,15 @@ ServiceBinary=%12%\{service}.sys
 
         // Every NIC must be covered, and an unknown NIC never borrows a driver.
         assert!(
-            scan_driver_store_nics(image.path(), "amd64", &[nic("10D3"), nic("FFFF")])
+            scan_driver_store_nics(image.path(), "amd64", &[nic("10D3"), nic("FFFF")], None)
                 .unwrap()
                 .is_none()
         );
-        assert!(scan_driver_store_nics(image.path(), "amd64", &[Vec::new()])
-            .unwrap()
-            .is_none());
+        assert!(
+            scan_driver_store_nics(image.path(), "amd64", &[Vec::new()], None)
+                .unwrap()
+                .is_none()
+        );
 
         // Two versions of a driver are ambiguous, even for the same service.
         let newer = store.join("net1ic64.inf_amd64_two");
@@ -1484,8 +1513,20 @@ ServiceBinary=%12%\{service}.sys
             inf("e1i68x64", "10D3") + "; newer",
         )
         .unwrap();
-        let error = scan_driver_store_nics(image.path(), "amd64", &[nic("10D3")]).unwrap_err();
+        let error =
+            scan_driver_store_nics(image.path(), "amd64", &[nic("10D3")], None).unwrap_err();
         assert!(error.to_string().contains("several drivers"), "{error:#}");
+
+        // A saved card names the one it was set up with.
+        let digest = format!(
+            "{:X}",
+            Sha256::digest(fs::read(newer.join("net1ic64.inf")).unwrap())
+        );
+        let scan =
+            |digest| scan_driver_store_nics(image.path(), "amd64", &[nic("10D3")], Some(digest));
+        let found = scan(digest.as_str()).unwrap().unwrap();
+        assert_eq!(found.packages, [newer]);
+        assert!(scan("another driver").is_err());
     }
 
     #[test]

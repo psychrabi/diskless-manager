@@ -546,7 +546,18 @@ function Invoke-OfflineAdaptation($BootArm, $Reporter, [bool]$PreferInstalledDri
 # in the image it was saved from. The administrator asked for it, so a card that
 # cannot be added fails the session.
 function Add-SavedNetworkCard($Card) {
-    Receive-DriverBundle $Card
+    # The card's entries belong to one exact driver. An image that brings it
+    # must not get the catalog's versions, which may even exclude each other.
+    # Windows publishes an added driver as oemN.inf, only from its driver store.
+    $Store = Join-Path $WindowsRoot 'Windows\System32\DriverStore\FileRepository'
+    $InImage = @(Get-ChildItem -LiteralPath (Join-Path $WindowsRoot 'Windows\INF') -Filter '*.inf' -File |
+        Where-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash -eq $Card.inf_sha256 } |
+        Where-Object { $_.Name -like 'oem*.inf' -or (Test-Path -Path (Join-Path $Store "$($_.Name)_*\$($_.Name)") -PathType Leaf) })
+    if ($InImage.Count -gt 0) {
+        Receive-DriverBundle @{ driver_bundle_url = $null }
+    } else {
+        Receive-DriverBundle $Card
+    }
     Invoke-OfflineAdaptation $Card.boot_arm $null $true | Out-Null
     Remove-Item "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\DisklessSavedNic" -Recurse -Force -ErrorAction SilentlyContinue
     [IO.File]::WriteAllText('X:\saved-nic.reg', ($Card.registry -replace "`r?`n", "`r`n"), [Text.Encoding]::Unicode)
