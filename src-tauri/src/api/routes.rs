@@ -91,6 +91,7 @@ use crate::api::handlers::{
         get_zfs_arcstat, initialize_server, open_enrollment, save_settings,
         setup_privileged_access,
     },
+    system_health::get_system_health,
     system_reconciliation::inspect_system_reconciliation_handler,
     users::{create_user, delete_user, get_user, list_users, update_user, update_user_password},
     windows_servicing::{
@@ -639,6 +640,7 @@ fn system_routes() -> Router<AppState> {
             get(check_privileged_access).post(setup_privileged_access),
         )
         .route("/api/system/ram-usage", get(get_ram_usage))
+        .route("/api/system/health", get(get_system_health))
         .route("/api/system/zfs-arcstat", get(get_zfs_arcstat))
         .route("/api/system/storage/spares", get(list_storage_spares))
         .route("/api/system/storage/retention", get(get_retention_plan))

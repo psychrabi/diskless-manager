@@ -575,15 +575,16 @@ pub async fn get_ram_usage(
     Ok(Json(parse_meminfo(&meminfo)))
 }
 
+pub(super) fn meminfo_kib(meminfo: &str, name: &str) -> Option<u64> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+        .and_then(|value| value.split_whitespace().next()?.parse().ok())
+}
+
 /// Build RAM usage from `/proc/meminfo`, whose values are in KiB.
 fn parse_meminfo(meminfo: &str) -> RamUsageResponse {
-    let field = |name: &str| {
-        meminfo
-            .lines()
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
-            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
-            .map_or(0, |kib| kib.saturating_mul(1024))
-    };
+    let field = |name| meminfo_kib(meminfo, name).unwrap_or(0).saturating_mul(1024);
     let total = field("MemTotal");
     let available = field("MemAvailable");
     let used = total.saturating_sub(available);

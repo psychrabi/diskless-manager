@@ -47,6 +47,7 @@ pub mod storage_retention;
 pub mod storage_spares;
 pub mod super_client;
 pub mod system;
+pub mod system_health;
 pub mod system_reconciliation;
 pub mod users;
 pub mod windows_servicing;

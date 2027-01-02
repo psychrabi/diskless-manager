@@ -1,17 +1,13 @@
 import { NativeSelectOption } from "@/components/ui/native-select";
-import { useLogs } from "@/hooks/useLogs";
-import { RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useAppStore } from "../store/useAppStore";
 import AppLogs from "./Logs/AppLogs";
-import LogViewer from "./Logs/LogViewer";
-import { Button, Card, PageHeader, Select } from "./ui";
+import { PageHeader, Select } from "./ui";
 
 const Logs = () => {
   const [logUnit, setLogUnit] = useState("app_log");
   const services = useAppStore((state) => state.services);
   const fetchServices = useAppStore((state) => state.fetchServices);
-  const { logs, fetchLogs } = useLogs();
 
   useEffect(() => {
     // Fetch services if not already loaded
@@ -19,13 +15,6 @@ const Logs = () => {
       fetchServices();
     }
   }, [fetchServices, services]);
-
-  useEffect(() => {
-    // App logs load through AppLogs; only service units use the journal.
-    if (logUnit && logUnit !== "app_log") {
-      fetchLogs(logUnit);
-    }
-  }, [logUnit, fetchLogs]);
 
   const logOptions = (
     <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-card p-1 shadow-[0_1px_2px_rgb(0_0_0/0.03)]">
@@ -47,14 +36,6 @@ const Logs = () => {
           <NativeSelectOption disabled>No services available</NativeSelectOption>
         )}
       </Select>
-      {logUnit !== "app_log" && <Button
-        variant="ghost"
-        size="icon-sm"
-        onClick={() => fetchLogs(logUnit)}
-        title="Refresh logs"
-        aria-label="Refresh logs"
-        icon={RefreshCw}
-      />}
     </div>
   );
 
@@ -65,13 +46,7 @@ const Logs = () => {
         description="Server output and per-service diagnostics, without leaving the console."
         actions={logOptions}
       />
-      {logUnit !== "app_log" ? (
-        <Card title={`${logUnit} Logs`}>
-          <LogViewer content={logs} />
-        </Card>
-      ) : (
-        <AppLogs />
-      )}
+      <AppLogs unit={logUnit === "app_log" ? null : logUnit} />
     </div>
   );
 };

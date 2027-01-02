@@ -27,6 +27,7 @@ pub struct AppState {
     pub application: Arc<ApplicationServices>,
     /// Image builds in a virtual machine on this server.
     pub server_builds: ServerBuilds,
+    pub health_cache: Arc<crate::api::handlers::system_health::HealthCache>,
 }
 
 impl AppState {
@@ -47,6 +48,7 @@ impl AppState {
             ssh_executor: Arc::new(SshExecutor::new()),
             application: Arc::new(ApplicationServices::new(pool)),
             server_builds: ServerBuilds::default(),
+            health_cache: Default::default(),
         }
     }
 
@@ -173,6 +175,7 @@ impl AppState {
             ssh_executor: Arc::new(SshExecutor::new()),
             application,
             server_builds: ServerBuilds::default(),
+            health_cache: Default::default(),
         };
         if let Err(error) = state.application.images.recover_image_storage().await {
             warn!("Image storage recovery could not be checked: {error:#}");

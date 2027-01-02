@@ -1,35 +1,73 @@
 import { getLogs } from "@/api/modules/logs";
-import { useToastStore } from "@/store/useToastStore";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-export const useLogs = () => {
-  const [logs, setLogs] = useState(null);
-  const { error } = useToastStore();
+export function useVisiblePolling(load, interval) {
+  const active = useRef(null);
+  const refreshRef = useRef(null);
 
-  const fetchLogs = useCallback(
-    async (unit, lines = 50) => {
-      if (!unit) return;
+  useEffect(() => {
+    let disposed = false;
+    let timer;
+    let waiting = false;
+    let started = false;
+
+    async function run() {
+      timer = undefined;
+      if (disposed || document.hidden || waiting) return;
+      waiting = true;
+      if (active.current) await active.current;
+      waiting = false;
+      if (disposed || document.hidden) return;
+
+      started = true;
+      const request = load(() => !disposed);
+      active.current = request;
       try {
-        console.log("Fetching logs for unit:", unit, "lines:", lines);
-        const response = await getLogs(unit, lines);
-        console.log("Logs response:", response);
-        const logText = response?.text || response || "";
-        console.log("Extracted log text:", logText);
-        setLogs(logText);
-      } catch (err) {
-        console.error("Error fetching logs:", err);
-        error(
-          `Failed to fetch logs: ${
-            err?.message || String(err) || "Unknown error"
-          }`
-        );
+        await request;
+      } finally {
+        if (active.current === request) active.current = null;
+        if (!disposed && !document.hidden && interval && !waiting && timer === undefined) {
+          timer = setTimeout(run, interval);
+        }
       }
-    },
-    [error]
-  );
+    }
 
-  return {
-    logs,
-    fetchLogs,
-  };
-};
+    function refresh() {
+      clearTimeout(timer);
+      timer = setTimeout(run, 0);
+    }
+
+    function onVisibility() {
+      clearTimeout(timer);
+      timer = undefined;
+      if (!document.hidden && (!started || interval)) refresh();
+    }
+
+    refreshRef.current = refresh;
+    refresh();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      disposed = true;
+      refreshRef.current = null;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [load, interval]);
+
+  return useCallback(() => refreshRef.current?.(), []);
+}
+
+export function useLogs(unit, lines, date, follow) {
+  const [result, setResult] = useState(null);
+  const query = JSON.stringify([unit, lines, date]);
+  const load = useCallback(async (isCurrent) => {
+    try {
+      const response = await getLogs(unit, lines, date);
+      if (isCurrent()) setResult({ query, text: response?.text ?? response ?? "" });
+    } catch (error) {
+      if (isCurrent()) setResult({ query, text: "", error: error.message });
+    }
+  }, [unit, lines, date, query]);
+  const refresh = useVisiblePolling(load, follow ? 3000 : 0);
+  return { result: result?.query === query ? result : null, refresh };
+}

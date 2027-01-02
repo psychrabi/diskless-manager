@@ -13,6 +13,7 @@ import ServicesStatus from "./ServicesStatus";
 import SparePrewarmCard from "./SparePrewarmCard";
 import StorageCard from "./StorageCard";
 import StorageMaintenanceCard from "./StorageMaintenanceCard";
+import SystemHealthCard from "./SystemHealthCard";
 
 export default function Dashboard() {
   const { error } = useMetricsStatus();
@@ -75,6 +76,7 @@ export default function Dashboard() {
         </div>
         <div className="flex min-w-0 flex-col gap-5">
           <ServicesStatus />
+          <SystemHealthCard />
           <StorageMaintenanceCard />
         </div>
       </div>

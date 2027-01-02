@@ -988,6 +988,7 @@ mod error_contract_tests {
         }
         super::AppState {
             server_builds: Default::default(),
+            health_cache: Default::default(),
             config: crate::config::RuntimeConfig::default(),
             client_mutations: crate::state::ClientMutationLocks::default(),
             settings: std::sync::Arc::new(tokio::sync::RwLock::new(
