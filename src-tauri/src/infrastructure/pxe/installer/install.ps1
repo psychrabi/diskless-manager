@@ -994,6 +994,7 @@ try {
         $ImageBytes = [Int64]([string]@($Available.Headers['Content-Length'])[0])
         if ($ImageBytes -le 0) { throw 'install.wim has no size, refusing to repartition the target' }
     }
+@@ANSWER_FILE_DOWNLOAD@@
     $UsedLetters = @(
         Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name }
         Get-Volume | ForEach-Object { [string]$_.DriveLetter }
@@ -1204,6 +1205,7 @@ try {
         try { Add-SavedNetworkCard $Card }
         catch { throw "The saved network card '$($Card.name)' was not added: $($_.Exception.Message)" }
     }
+@@ANSWER_FILE_INSTALL@@
     Remove-Item 'X:\drivers' -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($Mount in $TemporaryMounts) { Remove-PartitionAccessPath @Mount }
     $TemporaryMounts = @()

@@ -290,7 +290,9 @@ pub async fn verify_normal_boot(
     if session.attempt != report.attempt {
         return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
     }
-    if session.state == "published" && session.published_image_id.is_some() {
+    if session.first_boot_state.is_some()
+        || (session.state == "published" && session.published_image_id.is_some())
+    {
         return Ok((StatusCode::OK, Json(json!({"status":"verified"}))));
     }
     let (verification_client, next_client) =
@@ -388,6 +390,18 @@ pub async fn verify_normal_boot(
     let Some(draft) = session.draft_image_id.as_deref() else {
         return Ok((StatusCode::NO_CONTENT, Json(Value::Null)));
     };
+    if session.has_windows_profile() {
+        let message = format!(
+            "{} finished the first Windows boot ({}). Its disk becomes the image once it has shut down; do not power it on again.",
+            client.name, report.boot_nic_ids[0]
+        );
+        repository
+            .begin_first_boot_takeover(&session, &result, &message)
+            .await
+            .map_err(service_error)?;
+        InstallationService::new(state).resume_saving(session.id);
+        return Ok((StatusCode::OK, Json(json!({"status":"verified"}))));
+    }
     let into = publication_target(&session.config_json).map_err(service_error)?;
     let config: Value =
         serde_json::from_str(&session.config_json).map_err(|error| service_error(error.into()))?;

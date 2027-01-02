@@ -92,7 +92,13 @@ impl ImageBackend for FakeImages {
             .insert(format!("{dataset}@{snapshot}"));
         Ok(())
     }
-    fn adopt_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+    fn adopt_clone_release(
+        &self,
+        origin: &str,
+        source: &str,
+        destination: &str,
+        _: Option<&str>,
+    ) -> Result<()> {
         anyhow::ensure!(
             !self.fail_receive.swap(false, Ordering::SeqCst),
             "injected incremental receive failure"

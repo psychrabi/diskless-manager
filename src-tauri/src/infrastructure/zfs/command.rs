@@ -11,7 +11,7 @@ fn split_snapshot(name: &str) -> Result<(&str, &str)> {
         .with_context(|| format!("'{name}' is not a snapshot"))
 }
 
-fn retired_name(image: &str, release: &str) -> String {
+pub(crate) fn retired_name(image: &str, release: &str) -> String {
     format!("{image}-retired-{release}")
 }
 
@@ -64,8 +64,15 @@ impl ZfsCommand {
     /// is promoted, which moves the image's snapshots to it, and then takes the
     /// image's name. Snapshot names and the clones made from them are unchanged.
     /// `source` is `clone@release`; that clone no longer exists afterwards.
-    /// Call [`Self::finish_interrupted_release`] first when retrying.
-    pub fn adopt_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+    /// Call [`Self::finish_interrupted_release`] first when retrying. With
+    /// `retired_guid`, the replaced volume is destroyed only if it has this GUID.
+    pub fn adopt_clone_release(
+        &self,
+        origin: &str,
+        source: &str,
+        destination: &str,
+        retired_guid: Option<&str>,
+    ) -> Result<()> {
         let (image, base) = split_snapshot(origin)?;
         let (clone, release) = split_snapshot(source)?;
         anyhow::ensure!(
@@ -98,7 +105,7 @@ impl ZfsCommand {
                 .with_context(|| format!("failed to restore '{image}' after: {error:#}"))?;
             return Err(error);
         }
-        self.discard_retired(image, &retired);
+        self.discard_retired_or_warn(image, &retired, retired_guid);
         Ok(())
     }
 
@@ -109,23 +116,28 @@ impl ZfsCommand {
         origin: &str,
         source: &str,
         destination: &str,
+        retired_guid: Option<&str>,
     ) -> Result<()> {
         let (image, base) = split_snapshot(origin)?;
         let (clone, release) = split_snapshot(source)?;
         let retired = retired_name(image, release);
         if !self.dataset_exists(clone)? {
             if self.dataset_exists(image)? && self.dataset_exists(&retired)? {
-                self.discard_retired(image, &retired);
+                self.discard_retired_or_warn(image, &retired, retired_guid);
             }
             return Ok(());
         }
         let interrupted = if self.dataset_exists(image)? {
             self.get_property("origin", image)? == Some(format!("{clone}@{base}"))
         } else {
-            self.dataset_exists(&retired)?
+            let retired_exists = self.dataset_exists(&retired)?;
+            if retired_exists {
+                self.ensure_guid(&retired, retired_guid)?;
+            }
+            retired_exists
         };
         if interrupted {
-            self.adopt_clone_release(origin, source, destination)?;
+            self.adopt_clone_release(origin, source, destination, retired_guid)?;
         }
         Ok(())
     }
@@ -174,31 +186,50 @@ impl ZfsCommand {
 
     /// Destroy the replaced volume. The release is already published, so a
     /// failure here is only logged.
-    fn discard_retired(&self, image: &str, retired: &str) {
-        let result = (|| -> Result<()> {
-            let reservation = self.execute_output([
-                "zfs",
-                "get",
-                "-Hp",
-                "-o",
-                "value",
-                "-s",
-                "local",
-                "refreservation",
-                retired,
-            ])?;
-            self.execute(["zfs", "destroy", retired])?;
-            match reservation.trim() {
-                "" => Ok(()),
-                bytes => self.set_property("refreservation", bytes, image),
-            }
-        })();
-        if let Err(error) = result {
+    fn discard_retired_or_warn(&self, image: &str, retired: &str, guid: Option<&str>) {
+        if let Err(error) = self.discard_retired(image, retired, guid) {
             tracing::warn!(
                 image,
                 retired,
                 "could not finish replacing the volume: {error:#}"
             );
+        }
+    }
+
+    fn ensure_guid(&self, volume: &str, expected: Option<&str>) -> Result<()> {
+        if let Some(expected) = expected {
+            anyhow::ensure!(
+                self.get_property("guid", volume)?.as_deref() == Some(expected),
+                "'{volume}' is not the volume that was replaced"
+            );
+        }
+        Ok(())
+    }
+
+    /// Destroy the replaced volume and move its reservation to the image. The
+    /// GUID is compared last, right before the volume is destroyed by name.
+    pub(crate) fn discard_retired(
+        &self,
+        image: &str,
+        retired: &str,
+        guid: Option<&str>,
+    ) -> Result<()> {
+        let reservation = self.execute_output([
+            "zfs",
+            "get",
+            "-Hp",
+            "-o",
+            "value",
+            "-s",
+            "local",
+            "refreservation",
+            retired,
+        ])?;
+        self.ensure_guid(retired, guid)?;
+        self.execute(["zfs", "destroy", retired])?;
+        match reservation.trim() {
+            "" => Ok(()),
+            bytes => self.set_property("refreservation", bytes, image),
         }
     }
 
@@ -251,7 +282,8 @@ mod tests {
         let [base_guid, staged_guid] = [get("guid", &base), get("guid", &staged)];
         let reservation = get("refreservation", &image);
 
-        zfs.adopt_clone_release(&base, &staged, &release).unwrap();
+        zfs.adopt_clone_release(&base, &staged, &release, None)
+            .unwrap();
 
         assert_eq!(get("guid", &base), base_guid);
         assert_eq!(get("guid", &release), staged_guid);
@@ -269,13 +301,21 @@ mod tests {
         run(&["zfs", "promote", &working]);
         run(&["zfs", "rename", &image, &retired_name(&image, "second")]);
 
-        zfs.finish_interrupted_release(&release, &staged, &second)
+        zfs.finish_interrupted_release(&release, &staged, &second, None)
             .unwrap();
-        zfs.finish_interrupted_release(&release, &staged, &second)
+        zfs.finish_interrupted_release(&release, &staged, &second, None)
             .unwrap();
 
         assert_eq!(get("origin", &client), Some(base));
         assert!(get("guid", &second).is_some());
         assert!(!zfs.dataset_exists(&retired_name(&image, "second")).unwrap());
+
+        // Another volume took the name: recovery and disposal leave it alone.
+        let foreign = retired_name(&image, "second");
+        run(&["zfs", "create", "-V", "16M", &foreign]);
+        zfs.finish_interrupted_release(&release, &staged, &second, Some("1"))
+            .unwrap();
+        assert!(zfs.discard_retired(&image, &foreign, Some("1")).is_err());
+        assert!(zfs.dataset_exists(&foreign).unwrap());
     }
 }

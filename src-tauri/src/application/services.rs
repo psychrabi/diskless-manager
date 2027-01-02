@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::client_messages::ClientMessages;
 use super::image_copy_service::ImageCopyRegistry;
 use super::image_service::ImageService;
+use super::installation_service::WindowsProfiles;
 use super::linux_image_builder_service::LinuxImageBuilderService;
 use super::BootHistoryService;
 use super::ClientService;
@@ -46,6 +47,8 @@ pub struct ApplicationServices {
     pub image_copies: ImageCopyRegistry,
     /// Messages on their way to the users of clients.
     pub client_messages: ClientMessages,
+    /// First-run answers of running Windows installations, with their passwords.
+    pub(crate) windows_profiles: WindowsProfiles,
 }
 
 impl ApplicationServices {
@@ -121,6 +124,7 @@ impl ApplicationServices {
             nvmeof_boot,
             image_copies: ImageCopyRegistry::default(),
             client_messages: ClientMessages::default(),
+            windows_profiles: WindowsProfiles::default(),
             pxe_download: tokio::sync::Mutex::new(()),
         }
     }

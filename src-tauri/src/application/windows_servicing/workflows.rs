@@ -444,6 +444,7 @@ pub(crate) async fn assignment_workflow(
                     raw_capture_source: None,
                     raw_capture_sparse: false,
                     profile: None,
+                    windows_profile: None,
                     recipe: "windows".into(),
                     media_id,
                     windows_image_index: None,

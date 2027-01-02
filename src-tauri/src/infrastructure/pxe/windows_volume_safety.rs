@@ -208,9 +208,9 @@ pub fn check_offline_volume(root: &Path) -> Result<WindowsVolumeSafetyResult> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    fn hive(path: &Path, dirty: bool) {
+    pub(in crate::infrastructure::pxe) fn hive(path: &Path, dirty: bool) {
         let mut bytes = [0u8; 512];
         bytes[..4].copy_from_slice(b"regf");
         for (offset, value) in [

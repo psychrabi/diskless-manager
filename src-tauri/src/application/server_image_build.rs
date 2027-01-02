@@ -8,7 +8,7 @@
 
 use crate::{
     application::installation_service::{CreateInstallation, InstallationService},
-    domain::{client::CreateClient, Client, PxeMode},
+    domain::{client::CreateClient, Client, PxeMode, WindowsProfile},
     infrastructure::build_machine::{BuildMachineHost, LibvirtHost, MachineSpec},
     persistence::repositories::installation::InstallationSession,
     state::AppState,
@@ -62,6 +62,8 @@ pub struct ServerBuildRequest {
     pub publish_snapshot: Option<String>,
     #[serde(default)]
     pub saved_network_cards: Vec<i64>,
+    /// A new image only: answers to the first-run questions of Windows.
+    pub windows_profile: Option<WindowsProfile>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,7 +99,8 @@ fn next_step(session_state: Option<&str>, running: bool) -> Step {
         (None, _) => Step::Remove,
         (Some("waiting" | "verifying"), false) => Step::PowerOn,
         (Some("installing" | "adapting"), false) => Step::Fail,
-        // The verified disk is a disposable copy, so cutting the power is safe.
+        // The verified disk is a disposable copy, so cutting the power is safe. A
+        // first boot that becomes the image is published only once it is off.
         (Some("published" | "failed" | "verification_failed" | "recovery_required"), true) => {
             Step::PowerOff
         }
@@ -149,6 +152,7 @@ impl ServerBuildService {
             request.source_image_id.is_none() || !request.saved_network_cards.is_empty(),
             "choose the network cards to add to the image"
         );
+        let windows_profile = request.windows_profile.clone();
         let mut request: CreateInstallation = serde_json::from_value(serde_json::json!({
             "recipe": "windows",
             "media_id": request.media_id,
@@ -162,6 +166,8 @@ impl ServerBuildService {
             "confirm_erase": true,
         }))?;
         request.unattended = true;
+        // Not part of the JSON above, which would drop its password.
+        request.windows_profile = windows_profile;
         let client = self.register_client(&bridge).await?;
         let client_id = client.id.to_string();
         let result = self.prepare(&client, bridge, request).await;
@@ -532,6 +538,35 @@ mod tests {
         // The failed session keeps its client until an administrator closes it.
         service.advance().await.unwrap();
         assert!(service.current().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_first_boot_is_switched_off_only_after_it_failed() {
+        let (service, host) = build(Some("saving"), true).await;
+        let set = |state: &'static str, first_boot: Option<&'static str>| {
+            sqlx::query("UPDATE installation_sessions SET state=?, first_boot_state=?")
+                .bind(state)
+                .bind(first_boot)
+                .execute(&service.state.db_pool)
+        };
+        set("saving", Some("shutting_down")).await.unwrap();
+        service.advance().await.unwrap();
+        assert!(host.calls.lock().unwrap().is_empty());
+        set("verification_failed", None).await.unwrap();
+        service.advance().await.unwrap();
+        assert_eq!(*host.calls.lock().unwrap(), ["off diskless-build-1"]);
+    }
+
+    #[test]
+    fn a_build_request_does_not_print_the_account_password() {
+        let request = request(serde_json::json!({
+            "media_id": "m", "image_name": "image", "size_gb": 64,
+            "windows_profile": {"username": "lab", "password": "synthetic-password",
+                "locale": "en-US", "input_locale": "en-US", "timezone": "UTC"},
+        }));
+        let printed = format!("{request:?}");
+        assert!(printed.contains("[redacted]"));
+        assert!(!printed.contains("synthetic-password"));
     }
 
     #[tokio::test]

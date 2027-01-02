@@ -336,9 +336,15 @@ impl ImageBackend for ZfsImageBackend {
             .context("failed to destroy ZFS image")
     }
 
-    fn adopt_clone_release(&self, origin: &str, source: &str, destination: &str) -> Result<()> {
+    fn adopt_clone_release(
+        &self,
+        origin: &str,
+        source: &str,
+        destination: &str,
+        retired_guid: Option<&str>,
+    ) -> Result<()> {
         self.command
-            .adopt_clone_release(origin, source, destination)
+            .adopt_clone_release(origin, source, destination, retired_guid)
     }
 
     fn finish_interrupted_release(
@@ -346,9 +352,10 @@ impl ImageBackend for ZfsImageBackend {
         origin: &str,
         source: &str,
         destination: &str,
+        retired_guid: Option<&str>,
     ) -> Result<()> {
         self.command
-            .finish_interrupted_release(origin, source, destination)
+            .finish_interrupted_release(origin, source, destination, retired_guid)
     }
 
     fn rename(&self, old_name: &str, new_name: &str) -> Result<()> {
@@ -398,6 +405,18 @@ impl ImageBackend for ZfsImageBackend {
             dataset,
         ])?;
         Ok(snapshots.lines().last().map(str::trim) == Some(snapshot))
+    }
+
+    fn retired_volume(&self, image: &str, release: &str) -> Result<String> {
+        Ok(crate::infrastructure::zfs::retired_name(image, release))
+    }
+
+    fn discard_retired_volume(&self, image: &str, retired: &str, guid: &str) -> Result<()> {
+        self.command.discard_retired(image, retired, Some(guid))
+    }
+
+    fn verify_first_boot(&self, volume: &str) -> Result<()> {
+        crate::infrastructure::pxe::windows_first_boot::verify_first_boot_disk(self, volume)
     }
 
     fn is_same_snapshot(&self, first: &str, second: &str) -> Result<bool> {

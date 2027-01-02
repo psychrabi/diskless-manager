@@ -2039,7 +2039,7 @@ impl ImageService {
         let release = format!("{}@{name}", image.name);
         let staged = format!("{working}@{name}");
         self.backend
-            .finish_interrupted_release(&origin, &staged, &release)?;
+            .finish_interrupted_release(&origin, &staged, &release, None)?;
         if !self.backend.exists(&release)? {
             self.backend.validate_unmounted(&image.name)?;
             self.verify_super_working_volume(working, &origin)?;
@@ -2048,7 +2048,7 @@ impl ImageService {
                 self.backend.create_snapshot(working, name)?;
             }
             self.backend
-                .adopt_clone_release(&origin, &staged, &release)?;
+                .adopt_clone_release(&origin, &staged, &release, None)?;
             self.backend.settle_device_changes(&[&image.name])?;
             anyhow::ensure!(
                 self.backend.exists(&release)?,
@@ -2114,17 +2114,38 @@ impl ImageService {
         clone: &str,
         release: &str,
     ) -> Result<Publication> {
-        let (id, origin, clone, release) = (
+        self.publish_replacing(id, origin, clone, release, None)
+            .await
+    }
+
+    /// As [`Self::publish_into_source`], but the replaced volume is destroyed
+    /// only if its identity is `retired_guid`.
+    pub(crate) async fn publish_replacing(
+        &self,
+        id: &str,
+        origin: &str,
+        clone: &str,
+        release: &str,
+        retired_guid: Option<&str>,
+    ) -> Result<Publication> {
+        let (id, origin, clone, release, retired_guid) = (
             id.to_owned(),
             origin.to_owned(),
             clone.to_owned(),
             release.to_owned(),
+            retired_guid.map(str::to_owned),
         );
         // Sending the changes can take minutes, and must finish once started.
         self.run_blocking(move |service| {
             Box::pin(async move {
                 service
-                    .publish_into_source_blocking(&id, &origin, &clone, &release)
+                    .publish_into_source_blocking(
+                        &id,
+                        &origin,
+                        &clone,
+                        &release,
+                        retired_guid.as_deref(),
+                    )
                     .await
             })
         })
@@ -2147,14 +2168,19 @@ impl ImageService {
         origin: &str,
         clone: &str,
         release: &str,
+        retired_guid: Option<&str>,
     ) -> Result<Publication> {
         let _guard = self.lock_master_mutations().await;
         let image = self.get(id).await?;
+        if let Some(guid) = retired_guid {
+            let retired = self.backend.retired_volume(&image.name, release)?;
+            self.retired_volume_remains_blocking(&retired, guid)?;
+        }
         let base = format!("{}@{origin}", image.name);
         let target = format!("{}@{release}", image.name);
         let staged = format!("{clone}@{release}");
         self.backend
-            .finish_interrupted_release(&base, &staged, &target)?;
+            .finish_interrupted_release(&base, &staged, &target, retired_guid)?;
         if self.backend.exists(&target)? {
             // Ours from an earlier attempt, or a name taken in the meantime.
             // Publishing consumes the working copy, so without one it is ours.
@@ -2187,7 +2213,10 @@ impl ImageService {
                 self.backend.create_snapshot(clone, release)?;
             }
             // A refused receive leaves the image as it was.
-            if let Err(error) = self.backend.adopt_clone_release(&base, &staged, &target) {
+            if let Err(error) =
+                self.backend
+                    .adopt_clone_release(&base, &staged, &target, retired_guid)
+            {
                 self.remove_super_checkpoint(clone, release)?;
                 return Ok(Publication::Refused(format!("{error:#}")));
             }
@@ -2197,15 +2226,126 @@ impl ImageService {
                 "published snapshot is missing"
             );
         }
-        if !self
-            .snapshots(&image.id)
-            .await?
-            .iter()
-            .any(|snapshot| snapshot.name == release)
-        {
-            self.record_snapshot(&image, release, false).await?;
+        let recorded = self.repository.list().await?.iter().any(|snapshot| {
+            snapshot.kind == ImageKind::Snapshot
+                && snapshot.parent_id.as_deref() == Some(image.id.as_str())
+                && snapshot.name == release
+        });
+        if !recorded {
+            // A private draft keeps its snapshot private until it is published.
+            self.record_snapshot(&image, release, image.status == "draft")
+                .await?;
         }
         Ok(Publication::Added)
+    }
+
+    /// Check offline that a verified first boot left a disk that can be published.
+    pub(crate) async fn verify_first_boot(&self, volume: &str) -> Result<()> {
+        let volume = volume.to_owned();
+        self.run_blocking(move |service| {
+            Box::pin(async move { service.backend.verify_first_boot(&volume) })
+        })
+        .await
+    }
+
+    /// The name and storage identity `image` will have once `release` replaced it.
+    pub(crate) async fn plan_retirement(
+        &self,
+        image: &str,
+        release: &str,
+    ) -> Result<(String, String)> {
+        let (image, release) = (image.to_owned(), release.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                let retired = service.backend.retired_volume(&image, &release)?;
+                anyhow::ensure!(
+                    !service.backend.exists(&retired)?,
+                    "'{retired}' already exists and does not belong to this installation"
+                );
+                Ok((retired, service.backend.volume_guid(&image)?))
+            })
+        })
+        .await
+    }
+
+    /// Whether the replaced volume is still there. Fails if another volume has
+    /// taken its name.
+    pub(crate) async fn retired_volume_remains(&self, retired: &str, guid: &str) -> Result<bool> {
+        let (retired, guid) = (retired.to_owned(), guid.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move { service.retired_volume_remains_blocking(&retired, &guid) })
+        })
+        .await
+    }
+
+    fn retired_volume_remains_blocking(&self, retired: &str, guid: &str) -> Result<bool> {
+        if !self.backend.exists(retired)? {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            self.backend.volume_guid(retired)? == guid,
+            "'{retired}' is not the volume this installation replaced"
+        );
+        Ok(true)
+    }
+
+    /// Whether `clone` is still an unused working copy of `origin`, so that a
+    /// refused publication changed nothing.
+    pub(crate) async fn is_clone_of(&self, clone: &str, origin: &str) -> Result<bool> {
+        let (clone, origin) = (clone.to_owned(), origin.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                Ok(service.backend.clone_origin(&clone)?.as_deref() == Some(origin.as_str()))
+            })
+        })
+        .await
+    }
+
+    /// Destroy the volume `image` replaced and the snapshot both came from, and
+    /// confirm that neither is left. Safe to retry.
+    pub(crate) async fn discard_replaced_draft(
+        &self,
+        image: &Image,
+        origin: &str,
+        retired: &str,
+        guid: &str,
+    ) -> Result<()> {
+        let (name, volume, guid) = (image.name.clone(), retired.to_owned(), guid.to_owned());
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                let _guard = service.lock_master_mutations().await;
+                if service.retired_volume_remains_blocking(&volume, &guid)? {
+                    service
+                        .backend
+                        .discard_retired_volume(&name, &volume, &guid)?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+        self.delete_session_snapshot(&image.id, origin).await?;
+        let gone = [retired.to_owned(), format!("{}@{origin}", image.name)];
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                for name in &gone {
+                    anyhow::ensure!(!service.backend.exists(name)?, "'{name}' is still there");
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// See [`ImageRepository::publish_first_boot`].
+    pub(crate) async fn publish_first_boot(
+        &self,
+        session_id: &str,
+        draft_id: &str,
+        snapshot: &str,
+    ) -> Result<()> {
+        self.repository
+            .publish_first_boot(session_id, draft_id, snapshot)
+            .await
     }
 
     /// Publish an in-place Super save as a new release snapshot.
@@ -2470,7 +2610,12 @@ impl ImageService {
         let mut imported_snapshots = 0;
 
         let pending = self.repository.image_storage_recovery().await?;
+        let retired = self.repository.retired_volumes().await?;
         for volume in &volumes {
+            // A replaced draft still holds an answer file with a password.
+            if retired.contains(&volume.name) {
+                continue;
+            }
             // Writable Super volumes belong to their session journal.
             if volume
                 .name
