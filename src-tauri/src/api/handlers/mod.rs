@@ -26,6 +26,7 @@ pub mod game_disks;
 pub mod hardware_identity;
 pub mod image_copy;
 pub mod image_ssh;
+pub mod image_upload;
 pub mod images;
 pub mod installation;
 pub mod license;

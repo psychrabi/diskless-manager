@@ -158,6 +158,12 @@ impl AppState {
         .reconcile_storage()
         .await?;
 
+        let import_root = config_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::application::image_service::ImageService::reconcile_import_stages(&import_root)
+        })
+        .await??;
+
         info!("Database initialized at {}", db_path.display());
 
         // Load all client IPs from database

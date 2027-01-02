@@ -34,6 +34,7 @@ it("loads image datasets when opened directly", async () => {
   render(<ImageManagement />);
   await waitFor(() => expect(state.fetchDatasets).toHaveBeenCalledWith("diskless"));
   expect(screen.getByRole("button", { name: "Create Image" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Upload image" })).toBeDisabled();
 });
 
 it("keeps the image page actions inside a responsive action group", () => {
@@ -64,6 +65,7 @@ it("shows an image load error and retry action instead of the empty state", () =
 it("shows admin-only image tools as disabled with an explanation for other users", () => {
   state.role = "user";
   render(<ImageManagement />);
+  expect(screen.queryByRole("button", { name: "Upload image" })).not.toBeInTheDocument();
   const hint = screen.getByText(/Administrator required for Windows Servicing and Linux Image Builder/);
   for (const name of ["Windows Servicing", "Linux Image Builder"]) {
     const button = screen.getByRole("button", { name });

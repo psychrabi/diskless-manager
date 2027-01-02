@@ -183,7 +183,7 @@ impl ZfsImageBackend {
         let device = format!("/dev/zvol/{destination}");
         let result = self.settle_device_changes(&[destination]).and_then(|()| {
             if format != ImageFormat::Raw {
-                return QemuImgBackend::new().convert_to_raw(source, Path::new(&device));
+                return QemuImgBackend::new().convert_to_raw(source, format, Path::new(&device));
             }
             let source = source.to_str().context("source path is not valid UTF-8")?;
             let output = std::process::Command::new("dd")
@@ -436,7 +436,13 @@ impl ImageBackend for ZfsImageBackend {
     }
 
     fn import_converted(&self, source: &Path, destination: &str, size_bytes: u64) -> Result<()> {
-        self.import_to_volume(source, ImageFormat::Qcow2, destination, size_bytes, None)
+        {
+            use crate::infrastructure::image::conversion::{
+                ImageConversionBackend, QemuImgBackend,
+            };
+            let format = QemuImgBackend::new().info(source)?.format;
+            self.import_to_volume(source, format, destination, size_bytes, None)
+        }
     }
 
     fn import_recoverable(

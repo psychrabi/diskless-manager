@@ -18,6 +18,21 @@ use crate::{
     validation::validate_zfs_name,
 };
 
+const IMPORT_STAGE_PREFIX: &str = ".disk-image-upload-";
+const IMPORT_STAGE_ID_LENGTH: usize = 16;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ImageImportError {
+    #[error("An image with that name already exists")]
+    Exists,
+    #[error("Insufficient server storage for the disk image")]
+    NoSpace,
+    #[error("Configure an image pool before importing a disk image")]
+    NoPool,
+    #[error("Invalid image name or OS type")]
+    InvalidMetadata,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("Master image is reserved for Super Client. Select a snapshot to boot this image.")]
 pub(crate) struct SuperMasterAssignmentReserved;
@@ -1153,44 +1168,133 @@ impl ImageService {
         Ok(newer_ids.len())
     }
 
-    pub async fn import(&self, request: ImportImageRequest) -> Result<Image> {
+    pub(crate) fn import_stage(root: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
+        let root = root.canonicalize()?;
+        let fs = rustix::fs::statfs(&root)?;
+        anyhow::ensure!(
+            !root.starts_with("/tmp")
+                && !root.starts_with("/var/tmp")
+                && !matches!(fs.f_type as u64, 0x01021994 | 0x858458f6),
+            "disk image staging requires persistent storage"
+        );
+        let stage = tempfile::Builder::new()
+            .prefix(IMPORT_STAGE_PREFIX)
+            .rand_bytes(IMPORT_STAGE_ID_LENGTH)
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(root)
+            .context("failed to create disk image stage")?;
+        let source = stage.path().join(Uuid::new_v4().to_string());
+        Ok((stage, source))
+    }
+
+    pub(crate) fn staging_capacity(path: &Path) -> Result<u64> {
+        Ok(fs2::available_space(path)?.saturating_sub(64 * 1024 * 1024))
+    }
+
+    pub(crate) fn reconcile_import_stages(root: &Path) -> Result<()> {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .strip_prefix(IMPORT_STAGE_PREFIX.as_bytes())
+                    .is_some_and(|id| {
+                        id.len() == IMPORT_STAGE_ID_LENGTH
+                            && id.iter().all(u8::is_ascii_alphanumeric)
+                    })
+            {
+                std::fs::remove_dir_all(entry.path())
+                    .context("failed to remove abandoned disk image stage")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn import(
+        &self,
+        request: ImportImageRequest,
+        stage: tempfile::TempDir,
+        source: PathBuf,
+    ) -> Result<Image> {
         self.run_blocking(move |service| {
-            Box::pin(async move { service.import_blocking(request).await })
+            Box::pin(async move {
+                let result = service.import_blocking(request, &source).await;
+                if let Err(error) = stage.close() {
+                    tracing::error!(%error, "Could not clean up disk image staging");
+                }
+                result
+            })
         })
         .await
     }
 
-    async fn import_blocking(&self, request: ImportImageRequest) -> Result<Image> {
-        let _guard = self.lock_master_mutations().await;
-        use crate::infrastructure::image::{ImageConversionBackend, QemuImgBackend};
+    pub async fn import_path(&self, request: ImportImageRequest) -> Result<Image> {
+        self.run_blocking(move |service| {
+            Box::pin(async move {
+                let source = PathBuf::from(&request.source_path);
+                service.import_blocking(request, &source).await
+            })
+        })
+        .await
+    }
 
-        validate_zfs_name(&request.name)?;
+    pub(crate) async fn preflight_import(&self, name: String) -> Result<()> {
+        self.run_blocking(move |service| {
+            Box::pin(async move { service.import_destination(&name).map(|_| ()) })
+        })
+        .await
+    }
 
-        let source = std::path::Path::new(&request.source_path);
-
-        if !source.exists() {
-            bail!("source image '{}' does not exist", request.source_path);
-        }
-
-        request.os_type.parse::<OsType>()?;
-
-        let converter = QemuImgBackend::new();
-
-        let source_info = converter.info(source)?;
-
-        let parent = self.backend.image_parent()?;
-
-        let destination = format!("{}/{}", parent, request.name);
-
+    fn import_destination(&self, name: &str) -> Result<(String, u64)> {
+        validate_zfs_name(name).map_err(|_| ImageImportError::InvalidMetadata)?;
+        let parent = self
+            .backend
+            .image_parent()
+            .context(ImageImportError::NoPool)?;
+        let destination = format!("{parent}/{name}");
         if self.backend.exists(&destination)? {
-            bail!("image '{}' already exists", destination);
+            bail!(ImageImportError::Exists);
         }
+        let pool = parent.split('/').next().context(ImageImportError::NoPool)?;
+        let free = crate::infrastructure::zfs::pool_free_bytes(pool)?;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        anyhow::ensure!(free >= GIB, ImageImportError::NoSpace);
+        Ok((destination, free / GIB))
+    }
 
+    async fn import_blocking(&self, request: ImportImageRequest, source: &Path) -> Result<Image> {
+        use crate::infrastructure::image::conversion::ImageSourceError;
+        use crate::infrastructure::image::{ImageConversionBackend, QemuImgBackend};
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let _guard = self.lock_master_mutations().await;
+        request
+            .os_type
+            .parse::<OsType>()
+            .map_err(|_| ImageImportError::InvalidMetadata)?;
+        let (destination, available_gib) = self.import_destination(&request.name)?;
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(source)
+            .context(ImageSourceError::Invalid)?;
+        anyhow::ensure!(input.metadata()?.is_file(), ImageSourceError::Invalid);
+
+        // Pin the inode across probing, conversion and raw copying. The PID
+        // makes this descriptor path usable by the existing external tools.
+        let pinned = PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            input.as_raw_fd()
+        ));
+        let source_info = QemuImgBackend::new().info(&pinned)?;
         let size_bytes = source_info.virtual_size;
-
-        if size_bytes == 0 {
-            bail!("source image has zero virtual size");
-        }
+        anyhow::ensure!(size_bytes != 0, ImageSourceError::Invalid);
+        anyhow::ensure!(
+            size_bytes.div_ceil(1024 * 1024 * 1024) <= available_gib,
+            ImageImportError::NoSpace
+        );
 
         let image_id = Uuid::new_v4().to_string();
         self.repository
@@ -1199,7 +1303,7 @@ impl ImageService {
         let result = self
             .import_volume(
                 &request,
-                source,
+                &pinned,
                 source_info.format,
                 &destination,
                 size_bytes,

@@ -375,14 +375,11 @@ pub async fn import_image(
     }
     let service = image_service(&state);
 
-    service.import(request).await.map(Json).map_err(|error| {
-        log::error!("Failed to import image: {error:#}");
-
-        image_api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to import image; see the server log",
-        )
-    })
+    service
+        .import_path(request)
+        .await
+        .map(Json)
+        .map_err(super::image_upload::import_error)
 }
 
 /// Scan the ZFS pool for existing image ZVOLs and snapshots and register any

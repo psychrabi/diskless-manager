@@ -1,4 +1,4 @@
-import { apiRequest } from "../client";
+import { apiRequest, apiUpload } from "../client";
 
 export async function listImages() {
   return apiRequest("/api/images");
@@ -139,4 +139,12 @@ export function saveImageSshSettings(id, settings) {
     method: "PUT",
     body: JSON.stringify(settings),
   });
+}
+
+export function uploadImage({ name, osType, file }, onProgress) {
+  const body = new FormData();
+  body.append("name", name);
+  body.append("os_type", osType);
+  body.append("file", file);
+  return apiUpload("/api/images/upload", body, { onProgress });
 }

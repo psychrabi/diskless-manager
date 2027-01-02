@@ -130,6 +130,7 @@ fn request_timeout_for(path: &str) -> Duration {
         | "/api/pxe/windows/prepare-image/remote"
         | "/api/pxe/windows/prepare-image/remote/catalog"
         | "/api/pxe/windows/prepare-image/managed" => Duration::from_secs(3900),
+        "/api/images/upload" | "/api/images/import" => Duration::from_secs(3900),
         "/api/installer-media/upload" => Duration::from_secs(900),
         path if path.starts_with("/api/clients/") && path.ends_with("/legacy-super/exit") => {
             Duration::from_secs(900)
@@ -179,6 +180,14 @@ fn runs_on_blocking_pool(path: &str) -> bool {
 
 async fn apply_request_timeout(request: Request<Body>, next: Next) -> Response {
     let path = request.uri().path();
+    // Cancel an incomplete upload on timeout or disconnect. Once conversion
+    // starts, its blocking worker owns both staging and the mutation lock.
+    if path == "/api/images/upload" {
+        return match tokio::time::timeout(request_timeout_for(path), next.run(request)).await {
+            Ok(response) => response,
+            Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+        };
+    }
     let timeout = request_timeout_for(path);
     let task = if runs_on_blocking_pool(path) {
         let runtime = tokio::runtime::Handle::current();
@@ -352,7 +361,7 @@ pub fn create_app(state: AppState) -> Router {
             get(crate::api::handlers::remote_console::credentials),
         )
         .merge(client_routes())
-        .merge(image_routes())
+        .merge(image_routes(media_body_limit))
         .merge(installer_media_routes(media_body_limit))
         .merge(system_routes())
         .merge(network_driver_routes())
@@ -511,7 +520,7 @@ fn client_routes() -> Router<AppState> {
         .route("/api/scheduled-operations", get(get_scheduled_operations))
 }
 
-fn image_routes() -> Router<AppState> {
+fn image_routes(media_body_limit: usize) -> Router<AppState> {
     Router::new()
         .route("/api/images", get(list_images).post(create_image))
         .route(
@@ -530,6 +539,11 @@ fn image_routes() -> Router<AppState> {
         )
         .route("/api/images/{id}/rename", put(rename_image))
         .route("/api/images/import", post(import_image))
+        .route(
+            "/api/images/upload",
+            post(crate::api::handlers::image_upload::upload)
+                .layer(DefaultBodyLimit::max(media_body_limit)),
+        )
         .route("/api/images/import-scan", post(import_existing_images))
         .route("/api/images/{id}/clone", post(clone_image))
         .route("/api/images/copies", get(list_copies))

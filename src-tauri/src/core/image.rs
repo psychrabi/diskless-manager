@@ -77,6 +77,8 @@ pub enum ImageFormat {
     Raw,
     Qcow2,
     Vmdk,
+    Vhd,
+    Vhdx,
     Vdi,
     None,
 }
@@ -87,6 +89,8 @@ impl std::fmt::Display for ImageFormat {
             Self::Raw => write!(f, "raw"),
             Self::Qcow2 => write!(f, "qcow2"),
             Self::Vmdk => write!(f, "vmdk"),
+            Self::Vhd => write!(f, "vhd"),
+            Self::Vhdx => write!(f, "vhdx"),
             Self::Vdi => write!(f, "vdi"),
             Self::None => write!(f, "none"),
         }
@@ -101,6 +105,8 @@ impl std::str::FromStr for ImageFormat {
             "raw" | "img" => Ok(Self::Raw),
             "qcow2" => Ok(Self::Qcow2),
             "vmdk" => Ok(Self::Vmdk),
+            "vhd" | "vpc" => Ok(Self::Vhd),
+            "vhdx" => Ok(Self::Vhdx),
             "vdi" => Ok(Self::Vdi),
             "none" => Ok(Self::None),
             _ => Err(anyhow::anyhow!("invalid image format: {}", value)),
