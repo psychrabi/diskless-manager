@@ -727,7 +727,7 @@ pub async fn run(state: AppState, mut shutdown: tokio::sync::watch::Receiver<boo
     }
 }
 
-async fn tick(state: &AppState) -> Result<()> {
+pub(super) async fn tick(state: &AppState) -> Result<()> {
     // Close expired boot handoffs first: an expired window is what allows the
     // offline timer to run again for the client in this same sweep.
     let probe: Arc<dyn super::boot_handoff_service::SessionProbe> = Arc::new(
@@ -764,6 +764,12 @@ async fn process_locked(state: AppState, client_id: String) -> Result<()> {
     let Some(_guard) = state.client_mutations.try_lock_client(&client_id).await else {
         return Ok(());
     };
+    // Whoever turned persistence off held this lock until it was confirmed.
+    crate::persistence::repositories::client::restore_unverified_policy(
+        &state.db_pool,
+        Some(&client_id),
+    )
+    .await?;
     let id = crate::domain::ClientId::from_string(client_id.clone())?;
     let repository = ClientRepository::new(state.db_pool.clone());
     let current = repository

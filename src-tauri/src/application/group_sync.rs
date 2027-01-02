@@ -12,11 +12,14 @@ use anyhow::{Context, Result};
 
 use crate::{
     application::{
-        client_groups::{has_disk, member_defaults, MemberDefaults},
-        saved_changes::{loses_nothing, Loss},
+        client_groups::{
+            has_disk, member_defaults, stop_keeping_changes, GroupError, MemberDefaults,
+        },
+        saved_changes::{examine, Blocked, Check, Loss},
     },
     core::client::UpdateClientRequest,
     domain::Client,
+    persistence::repositories::client::restore_unverified_policy,
     state::AppState,
 };
 
@@ -43,13 +46,8 @@ fn group_update(
         }
     }
     if client.keep_writeback != defaults.keep_writeback {
-        if client.keep_writeback && has_saved_changes {
-            tracing::warn!(
-                client = %client.name,
-                group = %defaults.group_name,
-                "the group does not keep changes, but this client stays persistent: it has, or may have, saved changes; reset it to apply the group's policy"
-            );
-        } else {
+        // A client that may have saved changes stays persistent.
+        if !(client.keep_writeback && has_saved_changes) {
             update.keep_writeback = Some(defaults.keep_writeback);
         }
     }
@@ -78,8 +76,8 @@ fn is_empty(update: &UpdateClientRequest) -> bool {
         && update.ip.is_none()
 }
 
-/// Applies the group's settings to one member. Returns whether anything
-/// changed.
+/// Applies the group's settings to one member. Returns what the member keeps
+/// instead of its group's setting, why, and what to do about it.
 ///
 /// The caller holds the client's mutation lock (with `allow_ip`, also the
 /// address lock) and has established that the client has no active iSCSI session.
@@ -87,14 +85,17 @@ pub async fn sync_client_with_group(
     state: &AppState,
     client_id: &str,
     allow_ip: bool,
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     sync_member(state, client_id, allow_ip, false).await
 }
 
 /// Applies the group's settings right after a member's disk was reset. This is
 /// how a persistent member moves to its group's current image. Same
 /// preconditions as [`sync_client_with_group`].
-pub async fn sync_reset_client_with_group(state: &AppState, client_id: &str) -> Result<bool> {
+pub async fn sync_reset_client_with_group(
+    state: &AppState,
+    client_id: &str,
+) -> Result<Vec<String>> {
     sync_member(state, client_id, false, true).await
 }
 
@@ -117,38 +118,51 @@ async fn sync_member(
     client_id: &str,
     allow_ip: bool,
     disk_is_clean: bool,
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     // Only a boot and an enrollment, whose client has no disk, keep the address
     // of a client that was not just reset.
     let booting = !allow_ip && !disk_is_clean;
+    restore_unverified_policy(&state.db_pool, Some(client_id)).await?;
     let Some(defaults) = member_defaults(&state.db_pool, client_id).await? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
-    let client = state
+    let mut client = state
         .application
         .clients
         .get_by_string(client_id)
         .await?
         .context("client disappeared while applying its group")?;
     if in_super_session(state, &client).await? {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let mut disk_is_clean = disk_is_clean;
-    let stops_keeping = client.keep_writeback && !defaults.keep_writeback;
-    if stops_keeping {
+    let mut still_keeps = None;
+    if client.keep_writeback && !defaults.keep_writeback {
         // A client can reconnect and write right after its reset, so that
         // alone proves nothing. Measuring is too slow for a boot; there the
-        // policy of a client with a disk just stays.
-        disk_is_clean = loses_nothing(state, client_id, &Loss::Persistence, !booting).await;
+        // policy of a client with a disk just stays. This is stored and verified
+        // before the steps below may delete a disk.
+        match stop_keeping_changes(state, client_id, !booting).await {
+            Ok(()) => client.keep_writeback = false,
+            Err(GroupError::SavedChanges(mut blocked)) => {
+                disk_is_clean = false;
+                still_keeps = blocked.pop();
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
-    let mut update = group_update(&client, &defaults, allow_ip, disk_is_clean);
-    if stops_keeping && !disk_is_clean {
-        // Also without a disk of its own: its game disks may hold changes.
-        update.keep_writeback = None;
+    let plan = Plan {
+        allow_ip,
+        disk_is_clean,
+        still_keeps,
+        measure: !booting,
+    };
+    let (update, kept) = plan.make(state, &client, &defaults).await;
+    for note in &kept {
+        tracing::warn!(client_id, "{note}");
     }
-    keep_changed_game_disks(state, &client, &mut update, !booting).await;
     if is_empty(&update) {
-        return Ok(false);
+        return Ok(kept);
     }
     tracing::info!(
         client = %client.name,
@@ -158,22 +172,97 @@ async fn sync_member(
         "applying group settings to member"
     );
     crate::api::handlers::clients::apply_assignment_locked(state, client_id, update).await?;
-    Ok(true)
+    Ok(kept)
+}
+
+/// What a running member will keep at its next boot instead of its group's
+/// setting. Changes nothing.
+pub async fn kept_at_next_boot(
+    state: &AppState,
+    client: &Client,
+    defaults: &MemberDefaults,
+) -> Vec<String> {
+    let mut still_keeps = None;
+    if client.keep_writeback && !defaults.keep_writeback {
+        let check = Check {
+            loss: &Loss::Persistence,
+            keeps: true,
+            measure: false,
+        };
+        still_keeps = examine(state, client.id.as_str(), check).await.err();
+    }
+    let plan = Plan {
+        allow_ip: false,
+        disk_is_clean: false,
+        still_keeps,
+        measure: false,
+    };
+    plan.make(state, client, defaults).await.1
+}
+
+/// How a member is brought in line with its group.
+struct Plan {
+    allow_ip: bool,
+    disk_is_clean: bool,
+    /// Why the member stays persistent although its group is not.
+    still_keeps: Option<Blocked>,
+    measure: bool,
+}
+
+impl Plan {
+    /// The change to make, and what the member keeps instead.
+    async fn make(
+        self,
+        state: &AppState,
+        client: &Client,
+        defaults: &MemberDefaults,
+    ) -> (UpdateClientRequest, Vec<String>) {
+        let (name, group) = (&client.name, &defaults.group_name);
+        let mut kept = Vec::new();
+        let mut update = group_update(client, defaults, self.allow_ip, self.disk_is_clean);
+        if let Some(blocked) = self.still_keeps {
+            // Also without a disk of its own: its game disks may hold changes.
+            update.keep_writeback = None;
+            kept.push(format!(
+                "{name} still keeps its changes, unlike group '{group}'. {blocked}"
+            ));
+        }
+        let image_allowed = update.master.is_some();
+        if let Some(blocked) =
+            keep_changed_game_disks(state, client, &mut update, self.measure).await
+        {
+            kept.push(format!(
+                "{name} keeps its game disks as they are instead of those of group '{group}'. {blocked}"
+            ));
+        }
+        if let Some((master, snapshot)) = &defaults.image {
+            let current = client.snapshot.as_deref().unwrap_or(&client.master);
+            let differs = client.master != *master || client.snapshot.as_ref() != Some(snapshot);
+            if differs && update.master.is_none() {
+                let remedy = if image_allowed {
+                    "The image follows once the game disk no longer stands in the way."
+                } else {
+                    "Changing it would delete what the client saved on its own disk. Reset it to take the group's image."
+                };
+                kept.push(format!(
+                    "{name} keeps its image {current} instead of {snapshot} of group '{group}'. {remedy}"
+                ));
+            }
+        }
+        (update, kept)
+    }
 }
 
 /// Drops those parts of `update` that would remove a game disk with changes:
 /// first the group's game selection, then an image change, which also removes
-/// clones left over from an earlier selection.
+/// clones left over from an earlier selection. Returns why.
 async fn keep_changed_game_disks(
     state: &AppState,
     client: &Client,
     update: &mut UpdateClientRequest,
     measure: bool,
-) {
-    if update.keep_writeback == Some(false) && client.keep_writeback {
-        // Checked already, together with the policy.
-        return;
-    }
+) -> Option<Blocked> {
+    let mut reason = None;
     while update.use_game_disk.is_some() || update.master.is_some() {
         let loss = Loss::GameDisks {
             use_game_disk: update.use_game_disk.unwrap_or(client.use_game_disk),
@@ -182,13 +271,15 @@ async fn keep_changed_game_disks(
                 .clone()
                 .unwrap_or_else(|| client.game_disks.clone()),
         };
-        if loses_nothing(state, client.id.as_str(), &loss, measure).await {
-            return;
-        }
-        tracing::warn!(
-            client = %client.name,
-            "a game disk that the group does not select stays: it has, or may have, saved changes; turn it off for the client to apply the group's settings"
-        );
+        let check = Check {
+            loss: &loss,
+            keeps: client.keep_writeback,
+            measure,
+        };
+        let Err(blocked) = examine(state, client.id.as_str(), check).await else {
+            break;
+        };
+        reason.get_or_insert(blocked);
         if update.use_game_disk.take().is_some() {
             update.game_disks = None;
         } else {
@@ -196,6 +287,7 @@ async fn keep_changed_game_disks(
             update.snapshot = None;
         }
     }
+    reason
 }
 
 /// Replaces a non-persistent client's game clones that were created from an
@@ -233,6 +325,10 @@ async fn refresh_game_versions(state: &AppState, client_id: &str) -> Result<()> 
 /// ready. Failures are logged and never block the boot: the client then
 /// starts with the assignment it already has.
 pub async fn prepare_boot(state: &AppState, client_id: &str) {
+    if let Err(error) = restore_unverified_policy(&state.db_pool, Some(client_id)).await {
+        tracing::error!(client_id, %error, "could not turn persistence back on; group settings and game disks stay as they are");
+        return;
+    }
     if let Err(error) = sync_client_with_group(state, client_id, false).await {
         tracing::warn!(client_id, error = %format!("{error:#}"), "could not apply group settings before boot");
     }

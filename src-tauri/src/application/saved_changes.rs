@@ -7,14 +7,16 @@
 //!
 //! The check leaves the client's access alone. LIO and the NVMe target pass
 //! every write straight to the volume, so once no session is open a flush
-//! makes all of them count. A session that starts after the check simply runs
-//! under the new policy.
+//! makes all of them count. A client can still log in between the check and the
+//! moment its new policy is stored, so the disks are measured once more after
+//! that, and the change is undone when they differ. Nothing is deleted before
+//! this second check passed: the mutation lock is held all along.
 
 use anyhow::{Context, Result};
 
 use super::{
     client_groups::has_disk,
-    client_lifecycle,
+    client_lifecycle::{self, PendingRecoverySafetyError},
     storage_service::{resolve_game_selection, CloneBaseline, GameCloneRecord, StorageService},
 };
 use crate::{domain::Client, state::AppState};
@@ -31,87 +33,192 @@ pub enum Loss {
     },
 }
 
-/// Those `client_ids` that lose no saved changes to `loss`.
-///
-/// The caller holds the mutation lock of every client.
-pub async fn unchanged(state: &AppState, client_ids: &[String], loss: &Loss) -> Vec<String> {
-    let mut unchanged = Vec::new();
-    for id in client_ids {
-        if loses_nothing(state, id, loss, true).await {
-            unchanged.push(id.clone());
-        }
-    }
-    unchanged
+/// Why a client was not allowed to lose what it stood to lose.
+#[derive(Debug, Clone, Default)]
+pub struct Blocked {
+    /// The client's name.
+    pub client: String,
+    /// The disks could not be checked, for this reason.
+    unchecked: Option<String>,
+    /// The client's own disk has, or may have, saved changes.
+    disk: bool,
+    /// So have these game disks.
+    games: Vec<String>,
+    /// Game disks with an open update session.
+    updates: Vec<String>,
 }
 
-/// Whether `loss` costs the client no saved changes. Without `measure`, which
-/// is too slow for a boot, only a client without an affected disk qualifies.
-pub(super) async fn loses_nothing(
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let client = &self.client;
+        let mut sentences = Vec::new();
+        if let Some(reason) = &self.unchecked {
+            sentences.push(format!(
+                "{client} could not be checked for saved changes: {reason}. Shut it down and try again."
+            ));
+        }
+        if self.disk {
+            sentences.push(format!(
+                "{client} has, or may have, saved changes on its own disk. Shut it down and reset it first."
+            ));
+        }
+        for game in &self.games {
+            sentences.push(format!(
+                "{client} has, or may have, saved changes on game disk {game}. Resetting the client does not help. Turning that game disk off for the client does, but deletes its saved changes."
+            ));
+        }
+        for game in &self.updates {
+            sentences.push(format!(
+                "{client} has an open update of game disk {game}. Save or discard it first."
+            ));
+        }
+        f.write_str(&sentences.join(" "))
+    }
+}
+
+/// How to look for saved changes.
+#[derive(Debug, Clone, Copy)]
+pub struct Check<'a> {
+    pub loss: &'a Loss,
+    /// The client keeps its changes, or did before the change being checked. A
+    /// client that keeps nothing can only lose an open game update.
+    pub keeps: bool,
+    /// Measuring is too slow for a boot. Without it, any affected disk counts.
+    pub measure: bool,
+}
+
+/// Those of `clients`, as `(id, name)`, that would lose saved changes to `loss`.
+///
+/// The caller holds the mutation lock of every client, and they keep their
+/// changes or did until the caller's own change.
+pub async fn blocked(state: &AppState, clients: &[(String, String)], loss: &Loss) -> Vec<Blocked> {
+    let check = Check {
+        loss,
+        keeps: true,
+        measure: true,
+    };
+    let mut blocked = Vec::new();
+    for (id, _) in clients {
+        blocked.extend(examine(state, id, check).await.err());
+    }
+    blocked
+}
+
+/// Whether the client loses no saved changes; same preconditions as [`blocked`].
+pub(super) async fn examine(
     state: &AppState,
     client_id: &str,
-    loss: &Loss,
-    measure: bool,
-) -> bool {
-    match check(state, client_id, loss, measure).await {
-        Ok(()) => true,
-        Err(reason) => {
-            tracing::info!(
-                client_id,
-                "client counts as having saved changes: {reason:#}"
-            );
-            false
-        }
+    check: Check<'_>,
+) -> Result<(), Blocked> {
+    let mut found = Blocked {
+        client: client_id.to_owned(),
+        ..Default::default()
+    };
+    if let Err(error) = inspect(state, client_id, check, &mut found).await {
+        tracing::info!(client_id, "could not check for saved changes: {error:#}");
+        // Other errors can carry command output, which belongs in the log.
+        let known = error.is::<InUse>() || error.is::<PendingRecoverySafetyError>();
+        found.unchecked = Some(if known {
+            error.to_string()
+        } else {
+            "its state could not be read, see the server log".to_owned()
+        });
+    }
+    if found.unchecked.is_none()
+        && !found.disk
+        && found.games.is_empty()
+        && found.updates.is_empty()
+    {
+        Ok(())
+    } else {
+        Err(found)
     }
 }
 
-async fn check(state: &AppState, client_id: &str, loss: &Loss, measure: bool) -> Result<()> {
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct InUse(&'static str);
+
+/// Notes disks with saved changes in `found`. An error means that they could
+/// not be checked.
+async fn inspect(
+    state: &AppState,
+    client_id: &str,
+    check: Check<'_>,
+    found: &mut Blocked,
+) -> Result<()> {
     let client = state
         .application
         .clients
         .get_by_string(client_id)
         .await?
         .context("client no longer exists")?;
+    found.client.clone_from(&client.name);
     let disk = client
         .writeback
         .clone()
-        .filter(|disk| matches!(loss, Loss::Persistence) && has_disk(Some(disk)));
-    anyhow::ensure!(measure || disk.is_none(), "its disk is not measured now");
-    let games = affected_game_clones(state, &client, loss).await?;
+        .filter(|disk| matches!(check.loss, Loss::Persistence) && has_disk(Some(disk)));
+    let games = affected_game_clones(state, &client, check).await?;
     if disk.is_none() && games.is_empty() {
         return Ok(());
     }
-    anyhow::ensure!(measure, "its game disks are not measured now");
-
-    let disk = match disk {
-        Some(disk) => Some((disk, disk_baseline(state, client_id).await?)),
-        None => None,
+    let game_name = |clone: &GameCloneRecord| {
+        let master = &clone.master_dataset;
+        master.rsplit('/').next().unwrap_or(master).to_owned()
     };
+    let (updates, games): (Vec<_>, Vec<_>) =
+        games.into_iter().partition(|clone| clone.update_session);
+    found.updates = updates.iter().map(game_name).collect();
+    if !check.measure {
+        found.disk = disk.is_some();
+        found.games = games.iter().map(game_name).collect();
+        return Ok(());
+    }
+
     client_lifecycle::ensure_storage_idle(state, &client).await?;
     ensure_offline(state, &client).await?;
+    let baseline = match &disk {
+        Some(_) => disk_baseline(state, client_id).await?,
+        None => None,
+    };
     let storage = state.application.storage.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Some((dataset, baseline)) = &disk {
-            storage.ensure_unchanged(dataset, baseline)?;
-        }
-        for clone in &games {
-            storage.ensure_game_clone_unchanged(clone)?;
-        }
-        anyhow::Ok(())
+    let id = client_id.to_owned();
+    (found.disk, found.games) = tokio::task::spawn_blocking(move || {
+        let changed = |dataset: &str, result: Result<()>| {
+            if let Err(reason) = &result {
+                tracing::info!(client_id = %id, dataset, "disk counts as changed: {reason:#}");
+            }
+            result.is_err()
+        };
+        let disk = disk.is_some_and(|dataset| {
+            let result = baseline
+                .context("it was not measured when it was made")
+                .and_then(|baseline| storage.ensure_unchanged(&dataset, &baseline));
+            changed(&dataset, result)
+        });
+        let games = games
+            .iter()
+            .filter(|clone| {
+                let result = storage.ensure_game_clone_unchanged(clone);
+                changed(&clone.clone_dataset, result)
+            })
+            .map(game_name)
+            .collect();
+        (disk, games)
     })
-    .await??;
+    .await?;
     // Nobody logged in while the disks were being measured.
     ensure_offline(state, &client).await
 }
 
-/// The client's game clones that `loss` affects. A client that keeps nothing
-/// can only lose the working copy of an open game update.
+/// The client's game clones that the loss affects.
 async fn affected_game_clones(
     state: &AppState,
     client: &Client,
-    loss: &Loss,
+    check: Check<'_>,
 ) -> Result<Vec<GameCloneRecord>> {
     let storage = state.application.storage.clone();
-    let (id, persistent, loss) = (client.id.to_string(), client.keep_writeback, loss.clone());
+    let (id, keeps, loss) = (client.id.to_string(), check.keeps, check.loss.clone());
     tokio::task::spawn_blocking(move || {
         let wanted = match &loss {
             Loss::Persistence => Vec::new(),
@@ -121,7 +228,7 @@ async fn affected_game_clones(
             } => wanted_masters(&storage, *use_game_disk, selected)?,
         };
         let mut clones = storage.game_clones_except(&id, &wanted)?;
-        clones.retain(|clone| persistent || clone.update_session);
+        clones.retain(|clone| keeps || clone.update_session);
         Ok(clones)
     })
     .await?
@@ -143,19 +250,19 @@ fn wanted_masters(
     Ok(resolve_game_selection(true, selected, &discovered))
 }
 
-async fn disk_baseline(state: &AppState, client_id: &str) -> Result<CloneBaseline> {
+async fn disk_baseline(state: &AppState, client_id: &str) -> Result<Option<CloneBaseline>> {
     let (guid, written): (Option<String>, Option<i64>) =
         sqlx::query_as("SELECT reset_clone_guid, reset_clone_written FROM clients WHERE id = ?")
             .bind(client_id)
             .fetch_one(&state.db_pool)
             .await?;
     let (Some(guid), Some(written)) = (guid, written) else {
-        anyhow::bail!("its disk was not measured when it was made");
+        return Ok(None);
     };
-    Ok(CloneBaseline {
+    Ok(Some(CloneBaseline {
         guid,
         written: u64::try_from(written)?,
-    })
+    }))
 }
 
 async fn ensure_offline(state: &AppState, client: &Client) -> Result<()> {
@@ -167,7 +274,7 @@ async fn ensure_offline(state: &AppState, client: &Client) -> Result<()> {
             chrono::Utc::now().timestamp()
         )
         .await?,
-        "client is booting"
+        InUse("it is booting")
     );
     if let Some(target) = client
         .target_iqn
@@ -178,7 +285,7 @@ async fn ensure_offline(state: &AppState, client: &Client) -> Result<()> {
         anyhow::ensure!(
             !tokio::task::spawn_blocking(move || storage.target_connected_if_present(&target))
                 .await??,
-            "client is connected"
+            InUse("it is connected to its disk")
         );
     }
     anyhow::ensure!(
@@ -188,7 +295,7 @@ async fn ensure_offline(state: &AppState, client: &Client) -> Result<()> {
             .boot_connection(&client.id)
             .await?
             != Some(true),
-        "client is connected to its NVMe disk"
+        InUse("it is connected to its disk")
     );
     Ok(())
 }

@@ -11,6 +11,8 @@ const GroupMembersModal = ({ group, groups, clients, isOpen, onClose, refresh, o
   const { success, error, warning } = useToastStore();
   const [selected, setSelected] = useState(() => new Set(group.client_ids));
   const [saving, setSaving] = useState(false);
+  const unapplied = new Set(group.unapplied_client_ids);
+  const keepsImage = new Set(group.overriding_client_ids);
 
   const otherGroupOf = (clientId) =>
     groups.find((other) => other.id !== group.id && other.client_ids.includes(clientId));
@@ -30,9 +32,12 @@ const GroupMembersModal = ({ group, groups, clients, isOpen, onClose, refresh, o
     let unfinished = false;
     try {
       for (const client of clients) {
-        if (selected.has(client.id) === before.has(client.id)) continue;
+        const stays = selected.has(client.id) && before.has(client.id);
+        if (stays ? !unapplied.has(client.id) : selected.has(client.id) === before.has(client.id)) continue;
         try {
-          const joined = await setClientGroup(client.id, selected.has(client.id) ? group.id : null);
+          const joined = stays
+            ? await setClientGroup(client.id, group.id, !keepsImage.has(client.id))
+            : await setClientGroup(client.id, selected.has(client.id) ? group.id : null);
           if (joined?.note) notes.push(joined.note);
           if (joined?.needs_attention) unfinished = true;
         } catch (e) {
@@ -79,6 +84,7 @@ const GroupMembersModal = ({ group, groups, clients, isOpen, onClose, refresh, o
                 <FieldDescription className="text-xs">
                   {client.ip}
                   {other && ` · currently in ${other.name}`}
+                  {unapplied.has(client.id) && " · lacks some group settings; saving applies them again"}
                 </FieldDescription>
               </FieldContent>
             </Field>

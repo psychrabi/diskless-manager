@@ -90,11 +90,9 @@ impl StorageService {
         }
     }
 
-    /// [`Self::ensure_unchanged`] for a game clone. The working copy of an open
-    /// update session always counts as changed.
+    /// [`Self::ensure_unchanged`] for a game clone.
     pub fn ensure_game_clone_unchanged(&self, clone: &GameCloneRecord) -> Result<()> {
         let dataset = &clone.clone_dataset;
-        anyhow::ensure!(!clone.update_session, "'{dataset}' has an open game update");
         let recorded = self
             .zfs_get_prop(dataset, Self::GAME_BASELINE_PROP)?
             .with_context(|| format!("'{dataset}' was not measured when it was made"))?;

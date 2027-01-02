@@ -19,7 +19,8 @@ type ApiError = (StatusCode, Json<Value>);
 
 pub(crate) fn group_error(error: GroupError) -> ApiError {
     let status = match &error {
-        GroupError::SavedChanges(names) => {
+        GroupError::SavedChanges(blocked) => {
+            let names: Vec<&str> = blocked.iter().map(|one| one.client.as_str()).collect();
             let (status, Json(mut body)) = api_error(
                 StatusCode::CONFLICT,
                 error.to_string(),
@@ -28,6 +29,7 @@ pub(crate) fn group_error(error: GroupError) -> ApiError {
             body["code"] = json!("group_saved_changes");
             return (status, Json(body));
         }
+        GroupError::NotUndone(_) => StatusCode::INTERNAL_SERVER_ERROR,
         GroupError::Invalid(_) => StatusCode::BAD_REQUEST,
         GroupError::Conflict(_) => StatusCode::CONFLICT,
         GroupError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -163,6 +165,7 @@ async fn apply_group_now(state: &AppState, client_id: &str) -> Option<MemberNote
         client.target_iqn.as_deref().unwrap_or_default(),
     )
     .unwrap_or(true);
+    let mut kept = Vec::new();
     if !running {
         match group_sync::in_super_session(state, &client).await {
             Ok(false) => {}
@@ -174,40 +177,47 @@ async fn apply_group_now(state: &AppState, client_id: &str) -> Option<MemberNote
             }
             Err(error) => return not_applied(&client.name, &error),
         }
-        if let Err(error) = group_sync::sync_client_with_group(state, client_id, true).await {
-            return not_applied(&client.name, &error);
+        match group_sync::sync_client_with_group(state, client_id, true).await {
+            Ok(notes) => kept = notes,
+            Err(error) => return not_applied(&client.name, &error),
         }
     }
     let defaults = match client_groups::member_defaults(&state.db_pool, client_id).await {
         Ok(defaults) => defaults?,
         Err(error) => return not_applied(&client.name, &error.into()),
     };
+    if running {
+        kept = group_sync::kept_at_next_boot(state, &client, &defaults).await;
+    }
     if defaults.range_full {
-        let running = if running {
-            " It is running and takes the other settings at its next boot."
-        } else {
-            ""
-        };
-        return MemberNote::attention(format!(
-            "{} keeps its address {} because the IP range of group '{}' has no free address. Enlarge the range or free an address, then retry.{running}",
+        kept.push(format!(
+            "{} keeps its address {} because the IP range of group '{}' has no free address. Enlarge the range or free an address, then retry.",
             client.name, client.ip, defaults.group_name
         ));
-    }
-    if !running {
-        return None;
-    }
-    if defaults.ip.is_some() {
-        return MemberNote::attention(format!(
-            "{} is running and takes the group's settings at its next boot, but keeps its address {}. Shut it down and retry to move it into the group's IP range.",
+    } else if running && defaults.ip.is_some() {
+        kept.push(format!(
+            "{} keeps its address {}. Shut it down and retry to move it into the group's IP range.",
             client.name, client.ip
         ));
     }
-    Some(MemberNote {
-        text: format!(
-            "{} is running and takes the group's settings at its next boot",
-            client.name
-        ),
-        needs_attention: false,
+    let needs_attention = !kept.is_empty();
+    if running {
+        let settings = if needs_attention {
+            "other settings"
+        } else {
+            "settings"
+        };
+        kept.insert(
+            0,
+            format!(
+                "{} is running and takes the group's {settings} at its next boot",
+                client.name
+            ) + if needs_attention { "." } else { "" },
+        );
+    }
+    (!kept.is_empty()).then(|| MemberNote {
+        text: kept.join(" "),
+        needs_attention,
     })
 }
 

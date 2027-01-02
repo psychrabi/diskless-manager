@@ -486,13 +486,9 @@ impl ClientRepository {
 
     pub async fn update(&self, client: &Client) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
-        clear_idle_reset_on_policy_change(
-            &mut transaction,
-            client.id.as_str(),
-            client.keep_writeback,
-        )
-        .await
-        .context("failed to clear idle reset tracking")?;
+        prepare_policy_change(&mut transaction, client.id.as_str(), client.keep_writeback)
+            .await
+            .context("failed to clear idle reset tracking")?;
 
         sqlx::query(
             r#"
@@ -814,7 +810,11 @@ pub(crate) async fn deletion_blocker(
 /// Discards the idle reset deadline of a client whose writeback policy is about
 /// to change to `keep_writeback`. Call it before storing the policy, in the same
 /// transaction. A pending storage operation is kept.
-pub(crate) async fn clear_idle_reset_on_policy_change(
+///
+/// Persistence that is turned off is marked as unverified. Whoever turns it off
+/// must measure the disks once more and then call [`confirm_policy`]; otherwise
+/// [`restore_unverified_policy`] turns it back on.
+pub(crate) async fn prepare_policy_change(
     connection: &mut sqlx::SqliteConnection,
     client_id: &str,
     keep_writeback: bool,
@@ -826,6 +826,8 @@ pub(crate) async fn clear_idle_reset_on_policy_change(
         format!(
             "UPDATE client_offline_resets SET offline_since = NULL, completed = 0 WHERE {CHANGES}"
         ),
+        "UPDATE clients SET policy_unverified = NOT ?2 WHERE id = ?1 AND ?2 <> keep_writeback"
+            .to_owned(),
     ] {
         sqlx::query(&statement)
             .bind(client_id)
@@ -834,6 +836,44 @@ pub(crate) async fn clear_idle_reset_on_policy_change(
             .await?;
     }
     Ok(())
+}
+
+/// Accept that persistence was turned off, once the disks proved unchanged.
+pub(crate) async fn confirm_policy(
+    connection: &mut sqlx::SqliteConnection,
+    client_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clients SET policy_unverified = 0 WHERE id = ?")
+        .bind(client_id)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Turn persistence back on for `client_id`, or for every client, where turning
+/// it off was never confirmed. Returns whether there was such a client.
+///
+/// The caller holds the client's mutation lock, or runs before anything else.
+pub(crate) async fn restore_unverified_policy(
+    executor: impl sqlx::SqliteExecutor<'_>,
+    client_id: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let restored = sqlx::query(
+        "UPDATE clients SET keep_writeback = 1, policy_unverified = 0
+         WHERE policy_unverified <> 0 AND (?1 IS NULL OR id = ?1)",
+    )
+    .bind(client_id)
+    .execute(executor)
+    .await?
+    .rows_affected();
+    if restored > 0 {
+        tracing::warn!(
+            client_id,
+            clients = restored,
+            "turned persistence back on: turning it off was interrupted before the disks were measured again"
+        );
+    }
+    Ok(restored > 0)
 }
 
 /// Store the measurement of a client's new disk. Without one, the client counts

@@ -773,12 +773,20 @@ pub async fn update_client(
     tokio::task::spawn_blocking(move || {
         let _client_guard = _client_guard;
         runtime.block_on(async move {
-            if request.keep_writeback == Some(false)
-                && existing_client.keep_writeback != Some(false)
-            {
-                refuse_saved_changes(&state, &id).await?;
+            let stops_keeping = request.keep_writeback == Some(false)
+                && existing_client.keep_writeback != Some(false);
+            let update = update_client_assignment(
+                state.clone(),
+                manager,
+                id.clone(),
+                existing_client,
+                request,
+            );
+            if stops_keeping {
+                update_stopping_persistence(&state, &id, update).await
+            } else {
+                update.await
             }
-            update_client_assignment(state, manager, id, existing_client, request).await
         })
     })
     .await
@@ -792,15 +800,37 @@ pub async fn update_client(
     })?
 }
 
-/// Refuse to turn off the persistence of a client that has saved changes. The
-/// caller holds the client's mutation lock.
-pub(super) async fn refuse_saved_changes(
+/// Run an update that turns a client's persistence off. Refused when the client
+/// has saved changes; when it turns out to have written until the update was
+/// stored, persistence is turned back on. The caller holds the client's
+/// mutation lock.
+pub(super) async fn update_stopping_persistence(
     state: &AppState,
     id: &str,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    crate::application::client_groups::refuse_saved_changes(state, id)
-        .await
-        .map_err(super::client_groups::group_error)
+    update: impl std::future::Future<Output = ApiResult<Json<Client>>>,
+) -> ApiResult<Json<Client>> {
+    use crate::application::client_groups::{refuse_saved_changes, verify_stopped, GroupError};
+    let group_error = super::client_groups::group_error;
+    refuse_saved_changes(state, id).await.map_err(group_error)?;
+    let result = update.await;
+    if result.is_err() {
+        if let Err(error) = client::restore_unverified_policy(&state.db_pool, Some(id)).await {
+            tracing::error!(client_id = %id, %error, "could not turn persistence back on after a failed update; the next lifecycle check does");
+        }
+        return result;
+    }
+    verify_stopped(state, id).await.map_err(|error| {
+        let refused = matches!(error, GroupError::SavedChanges(_));
+        let (status, Json(mut body)) = group_error(error);
+        if refused {
+            let message = body["message"].as_str().unwrap_or_default();
+            body["message"] = Value::from(format!(
+                "{message} Persistence stays on; any other changes in this request were saved."
+            ));
+        }
+        (status, Json(body))
+    })?;
+    result
 }
 
 fn client_master_reservation_conflict() -> (StatusCode, Json<Value>) {

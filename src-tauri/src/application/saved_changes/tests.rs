@@ -57,6 +57,10 @@ struct Pool {
     connected: Mutex<HashSet<String>>,
     /// `pc1` logs in while its disk is being measured.
     login_while_measuring: AtomicBool,
+    /// How often a session was looked for, and the disk a client logs in to,
+    /// writes and leaves again just before one of those looks.
+    session_checks: AtomicU64,
+    visit: Mutex<Option<(u64, String)>>,
     events: Mutex<Vec<String>>,
 }
 
@@ -70,6 +74,11 @@ impl Pool {
     }
     fn write(&self, client: &str) {
         self.write_to(&disk(client));
+    }
+    /// From now on, write to `dataset` just before session check `number`.
+    fn visit_before_check(&self, number: u64, dataset: &str) {
+        self.session_checks.store(0, SeqCst);
+        *self.visit.lock().unwrap() = Some((number, dataset.into()));
     }
     fn write_to(&self, dataset: &str) {
         self.volume(dataset, |volume| volume.pending += ONE_WRITE)
@@ -193,6 +202,12 @@ impl Targets {
 
 impl IscsiProvisioner for Targets {
     fn target_connected(&self, target: &str) -> Result<bool> {
+        let check = self.pool.session_checks.fetch_add(1, SeqCst) + 1;
+        let mut visit = self.pool.visit.lock().unwrap();
+        if visit.as_ref().is_some_and(|(number, _)| *number == check) {
+            self.pool.write_to(&visit.take().unwrap().1);
+        }
+        drop(visit);
         Ok(self.pool.connected.lock().unwrap().contains(target))
     }
     fn create_target(&self, spec: &IscsiTargetSpec) -> Result<()> {
@@ -491,7 +506,9 @@ fn assert_refused(status: StatusCode, body: &Value, clients: &[&str]) {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "group_saved_changes");
     assert_eq!(body["details"]["clients"], json!(clients));
-    assert!(body["message"].as_str().unwrap().contains("reset"));
+    for client in clients {
+        assert!(body["message"].as_str().unwrap().contains(client), "{body}");
+    }
     assert!(body["operation_id"].is_string());
 }
 
@@ -506,7 +523,7 @@ async fn a_client_can_move_after_a_reset_and_the_check_touches_nothing() {
     lab.assert_join_works("pc1").await;
     assert_eq!(
         *lab.pool.events.lock().unwrap(),
-        ["flush", "written"],
+        ["flush", "written", "flush", "written"],
         "the check leaves the client's access alone"
     );
 }
@@ -1059,4 +1076,206 @@ async fn an_enrolled_client_gets_a_baseline_with_its_first_disk() {
     assert_eq!(lab.baseline("pc1").await.1, Some(FRESH as i64));
     let (status, body) = lab.join("pc1", "dropping").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_short_visit_between_measuring_and_storing_undoes_a_join() {
+    let lab = Lab::new(1).await;
+    lab.reset("pc1").await;
+    lab.sql("UPDATE clients SET group_id = 'keeping', follow_group_image = 0")
+        .await;
+    lab.pool.visit_before_check(2, &disk("pc1"));
+    let (status, body) = lab.join("pc1", "dropping").await;
+    assert_refused(status, &body, &["pc1"]);
+    let stored: (Option<String>, bool, bool) =
+        sqlx::query_as("SELECT group_id, keep_writeback, follow_group_image FROM clients")
+            .fetch_one(&lab.state.db_pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, (Some("keeping".into()), true, false));
+}
+
+#[tokio::test]
+async fn a_short_visit_to_a_game_disk_undoes_a_join() {
+    let lab = Lab::new(1).await;
+    let game = game_clone_dataset("pc1", GAME);
+    lab.select_games("pc1", &[GAME]).await;
+    lab.pool.visit_before_check(2, &game);
+    let (status, body) = lab.join("pc1", "keeping").await;
+    assert_refused(status, &body, &["pc1"]);
+    assert_eq!(lab.stored("pc1").await, (None, true));
+    assert!(lab.pool.exists(&game).unwrap());
+}
+
+#[tokio::test]
+async fn a_member_that_writes_while_others_are_measured_undoes_a_group_edit() {
+    let lab = Lab::new(2).await;
+    lab.sql("UPDATE clients SET group_id = 'keeping'").await;
+    lab.reset("pc1").await;
+    lab.reset("pc2").await;
+    // Checks 1 and 2 belong to pc1, the third to pc2.
+    lab.pool.visit_before_check(3, &disk("pc1"));
+    let (status, body) = lab
+        .put(
+            "/api/groups/keeping",
+            json!({ "name": "Renamed", "keep_writeback": false, "use_game_disk": true, "game_disks": [GAME] }),
+        )
+        .await;
+    assert_refused(status, &body, &["pc1"]);
+    for client in ["pc1", "pc2"] {
+        assert_eq!(lab.stored(client).await, (Some("keeping".into()), true));
+    }
+    let group: (String, bool, bool, i64) = sqlx::query_as("SELECT name, keep_writeback, use_game_disk, (SELECT COUNT(*) FROM client_group_game_disks) FROM client_groups WHERE id = 'keeping'")
+        .fetch_one(&lab.state.db_pool)
+        .await
+        .unwrap();
+    assert_eq!(group, ("keeping".into(), true, false, 0));
+}
+
+#[tokio::test]
+async fn a_short_visit_undoes_turning_persistence_off_directly() {
+    for body in [
+        json!({ "keep_writeback": false }),
+        json!({ "keep_writeback": false, "name": "pc1" }),
+    ] {
+        let lab = Lab::new(1).await;
+        lab.reset("pc1").await;
+        lab.pool.visit_before_check(2, &disk("pc1"));
+        let (status, body) = lab.put("/api/clients/pc1", body).await;
+        assert_refused(status, &body, &["pc1"]);
+        assert!(lab.stored("pc1").await.1);
+    }
+}
+
+#[tokio::test]
+async fn a_policy_that_was_never_verified_is_taken_back() {
+    // As a crash leaves it, and as a failed undo leaves it.
+    for crashed in [true, false] {
+        let lab = Lab::new(1).await;
+        lab.reset("pc1").await;
+        lab.state
+            .settings
+            .write()
+            .await
+            .client_lifecycle
+            .non_persistent_reset_delay_minutes = 0;
+        if crashed {
+            lab.sql("UPDATE clients SET keep_writeback = 0, policy_unverified = 1")
+                .await;
+        } else {
+            lab.sql("CREATE TRIGGER no_undo BEFORE UPDATE OF keep_writeback ON clients WHEN OLD.keep_writeback = 0 AND NEW.keep_writeback = 1 BEGIN SELECT RAISE(FAIL, 'disk full'); END").await;
+            lab.pool.visit_before_check(2, &disk("pc1"));
+            let (status, body) = lab.join("pc1", "dropping").await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(body["message"].as_str().unwrap().contains("pc1"), "{body}");
+            lab.sql("DROP TRIGGER no_undo").await;
+        }
+        for _ in 0..3 {
+            crate::application::client_lifecycle::tick(&lab.state)
+                .await
+                .unwrap();
+        }
+        assert!(lab.pool.exists(&disk("pc1")).unwrap());
+        assert!(lab.stored("pc1").await.1);
+    }
+}
+
+#[tokio::test]
+async fn a_policy_that_was_never_verified_does_not_let_a_client_join() {
+    let lab = Lab::new(1).await;
+    lab.sql("UPDATE clients SET keep_writeback = 0, policy_unverified = 1")
+        .await;
+    let (status, body) = lab.join("pc1", "dropping").await;
+    assert_refused(status, &body, &["pc1"]);
+    assert!(lab.pool.exists(&disk("pc1")).unwrap());
+    assert!(lab.stored("pc1").await.1);
+}
+
+#[tokio::test]
+async fn a_verified_policy_is_final() {
+    let lab = Lab::new(1).await;
+    lab.reset("pc1").await;
+    lab.assert_join_works("pc1").await;
+    lab.boot().await.unwrap();
+    crate::application::client_lifecycle::tick(&lab.state)
+        .await
+        .unwrap();
+    assert!(!lab.stored("pc1").await.1);
+}
+
+/// An image for the group `keeping`; `pc1` boots `pool/master@ready`.
+const NEXT_IMAGE: &str = "UPDATE client_groups SET master = 'pool/master', snapshot = 'pool/master@next' WHERE id = 'keeping'";
+
+async fn unapplied(lab: &Lab, group: &str) -> Value {
+    let (_, groups) = lab.send(Method::GET, "/api/groups", json!({})).await;
+    let groups = groups.as_array().unwrap().clone();
+    let group = groups.into_iter().find(|one| one["id"] == group).unwrap();
+    group["unapplied_client_ids"].clone()
+}
+
+#[tokio::test]
+async fn joining_reports_an_image_the_client_did_not_take() {
+    let lab = Lab::new(1).await;
+    lab.sql(NEXT_IMAGE).await;
+    let (status, body) = lab.join("pc1", "keeping").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["needs_attention"], true, "{body}");
+    let note = body["note"].as_str().unwrap();
+    assert!(
+        note.contains("pool/master@next") && note.contains("Reset it"),
+        "{note}"
+    );
+    assert_eq!(unapplied(&lab, "keeping").await, json!(["pc1"]));
+
+    lab.reset("pc1").await;
+    let (_, body) = lab.join("pc1", "keeping").await;
+    assert_eq!(body, json!({ "needs_attention": false, "note": null }));
+    assert_eq!(unapplied(&lab, "keeping").await, json!([]));
+}
+
+#[tokio::test]
+async fn a_client_with_its_own_image_needs_no_attention() {
+    let lab = Lab::new(1).await;
+    lab.sql(NEXT_IMAGE).await;
+    let (_, body) = lab
+        .put(
+            "/api/clients/pc1/group",
+            json!({ "group_id": "keeping", "follow_group_image": false }),
+        )
+        .await;
+    assert_eq!(body, json!({ "needs_attention": false, "note": null }));
+    assert_eq!(unapplied(&lab, "keeping").await, json!([]));
+}
+
+#[tokio::test]
+async fn saving_again_reports_a_game_disk_that_was_kept() {
+    let lab = Lab::new(1).await;
+    lab.select_games("pc1", &[GAME]).await;
+    lab.pool.write_to(&game_clone_dataset("pc1", GAME));
+    lab.sql("UPDATE clients SET group_id = 'keeping'").await;
+    let (status, body) = lab.join("pc1", "keeping").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["needs_attention"], true, "{body}");
+    assert!(
+        body["note"].as_str().unwrap().contains("game disk a"),
+        "{body}"
+    );
+    assert_eq!(unapplied(&lab, "keeping").await, json!(["pc1"]));
+}
+
+#[tokio::test]
+async fn a_refusal_names_the_disk_and_what_helps() {
+    let lab = Lab::new(1).await;
+    let message = |body: &Value| body["message"].as_str().unwrap().to_owned();
+    let (_, body) = lab.join("pc1", "dropping").await;
+    assert!(message(&body).contains("reset it"), "{body}");
+    assert!(!message(&body).contains("game disk"), "{body}");
+
+    lab.select_games("pc1", &[GAME]).await;
+    lab.pool.write_to(&game_clone_dataset("pc1", GAME));
+    lab.reset("pc1").await;
+    let (_, body) = lab.join("pc1", "dropping").await;
+    assert!(message(&body).contains("game disk a"), "{body}");
+    assert!(message(&body).contains("deletes"), "{body}");
+    assert!(!message(&body).contains("reset it"), "{body}");
 }

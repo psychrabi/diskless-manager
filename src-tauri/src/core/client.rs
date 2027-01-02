@@ -1,5 +1,5 @@
 use crate::domain::storage::CloneBaseline;
-use crate::persistence::repositories::client::{clear_idle_reset_on_policy_change, store_baseline};
+use crate::persistence::repositories::client::{prepare_policy_change, store_baseline};
 use chrono::{DateTime, Utc};
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -435,7 +435,7 @@ impl ClientManager {
 
         let mut transaction = self.pool.begin().await?;
         if let Some(keep_writeback) = client.keep_writeback {
-            clear_idle_reset_on_policy_change(&mut transaction, &client.id, keep_writeback).await?;
+            prepare_policy_change(&mut transaction, &client.id, keep_writeback).await?;
         }
         Self::upsert_client(&mut *transaction, &client).await?;
         if baseline.is_some() {

@@ -25,3 +25,23 @@ it("applies the remaining membership changes after a writeback refusal", async (
   expect(setClientGroup).toHaveBeenNthCalledWith(1, "blocked", "lab");
   expect(setClientGroup).toHaveBeenNthCalledWith(2, "remove", null);
 });
+
+it("applies the group again to members that lack some of its settings", async () => {
+  vi.mocked(setClientGroup).mockReset().mockResolvedValue({ note: null, needs_attention: false });
+  const group = {
+    id: "lab", name: "Lab", client_ids: ["done", "waiting", "own"],
+    unapplied_client_ids: ["waiting", "own"], overriding_client_ids: ["own"],
+  };
+  const clients = [
+    { id: "done", name: "Done PC" }, { id: "waiting", name: "Waiting PC" }, { id: "own", name: "Own image PC" },
+  ];
+  const onClose = vi.fn();
+  render(<GroupMembersModal group={group} groups={[group]} clients={clients} isOpen
+    onClose={onClose} refresh={vi.fn()} onNotes={vi.fn()} />);
+
+  expect(screen.getAllByText(/lacks some group settings/i)).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Save members" }));
+
+  await waitFor(() => expect(onClose).toHaveBeenCalled());
+  expect(vi.mocked(setClientGroup).mock.calls).toEqual([["waiting", "lab", true], ["own", "lab", false]]);
+});

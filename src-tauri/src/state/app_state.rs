@@ -143,6 +143,7 @@ impl AppState {
 
         // Run migrations
         Self::init_database(&pool).await?;
+        crate::persistence::repositories::client::restore_unverified_policy(&pool, None).await?;
         let runtime_config = crate::config::RuntimeConfig::default();
         let (config, settings) = crate::config::load_settings(&pool)
             .await
