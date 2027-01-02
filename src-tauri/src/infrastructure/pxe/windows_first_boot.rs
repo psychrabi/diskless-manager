@@ -77,7 +77,7 @@ fn ensure_no_answer_files(root: &Path) -> Result<()> {
             .iter()
             .any(|extension| name.ends_with(extension));
         if text && entry.file_type()?.is_file() {
-            ensure_not_answer_file(&entry.path(), &name).context(AnswerFileLeftAlone)?;
+            ensure_no_password_element(&entry.path()).context(AnswerFileLeftAlone)?;
         }
     }
     for folder in SETUP_FOLDERS {
@@ -93,11 +93,12 @@ fn ensure_no_answer_files(root: &Path) -> Result<()> {
                     pending.push(entry.path());
                 } else if kind.is_file() {
                     let name = entry.file_name().to_string_lossy().to_lowercase();
-                    let check = ensure_not_answer_file(&entry.path(), &name);
                     if cleaned {
-                        check?;
+                        ensure_not_answer_file(&entry.path(), &name)?;
                     } else {
-                        check.context(AnswerFileLeftAlone)?;
+                        // Some Windows media bring an answer file of their own
+                        // here. Without a password it is an ordinary file.
+                        ensure_no_password_element(&entry.path()).context(AnswerFileLeftAlone)?;
                     }
                 }
             }
@@ -112,6 +113,10 @@ fn ensure_not_answer_file(path: &Path, name: &str) -> Result<()> {
         "the answer file '{}' is still present",
         path.display()
     );
+    ensure_no_password_element(path)
+}
+
+fn ensure_no_password_element(path: &Path) -> Result<()> {
     let file =
         std::fs::File::open(path).with_context(|| format!("cannot check '{}'", path.display()))?;
     ensure!(
@@ -208,9 +213,10 @@ mod tests {
             ("Windows/panther/Unattend/Unattend.xml", b""),
             (
                 "Windows/System32/sysprep/Panther/unattend-original.xml",
-                b"",
+                element,
             ),
-            ("AutoUnattend.xml", b""),
+            ("Windows/System32/Sysprep/autounattend.xml", element),
+            ("AutoUnattend.xml", element),
             ("answers.xml", element),
             ("Windows/Panther/setupact.log", element),
             ("Windows/Panther/UnattendGC/setuperr.log", &utf16),
@@ -221,6 +227,17 @@ mod tests {
             let cleaned = name.to_lowercase().starts_with("windows/panther/");
             assert_eq!(error.is::<AnswerFileLeftAlone>(), !cleaned, "{name}");
         }
+    }
+
+    #[test]
+    fn an_answer_file_of_the_media_without_a_password_passes() {
+        let media =
+            b"<unattend><HideOnlineAccountScreens>true</HideOnlineAccountScreens></unattend>";
+        let root = windows(&[
+            ("Windows/System32/Sysprep/autounattend.xml", media),
+            ("AutoUnattend.xml", media),
+        ]);
+        ensure_no_answer_files(root.path()).unwrap();
     }
 
     #[test]
