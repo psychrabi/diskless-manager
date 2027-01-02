@@ -754,7 +754,9 @@ impl InstallationRepository {
         if changed != 1 {
             bail!("installation session changed; refresh before retrying");
         }
-        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,created_at) VALUES (?,?,?,?,?)").bind(&s.id).bind(state).bind(progress).bind(message).bind(now).execute(&mut *tx).await?;
+        // A long step repeats one message with a rising percentage. Its first
+        // report is the event; the session row carries the current percentage.
+        sqlx::query("INSERT INTO installation_events(session_id,state,progress,message,created_at) SELECT ?1,?2,?3,?4,?5 WHERE NOT (?2='installing' AND EXISTS (SELECT 1 FROM installation_events WHERE sequence=(SELECT MAX(sequence) FROM installation_events WHERE session_id=?1) AND state=?2 AND message=?4))").bind(&s.id).bind(state).bind(progress).bind(message).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1192,6 +1194,35 @@ mod tests {
         }
         let saved = r.get(&s.id).await.unwrap().unwrap();
         assert_eq!((saved.state.as_str(), saved.progress), ("saving", 88));
+    }
+
+    #[tokio::test]
+    async fn rising_progress_of_one_step_is_recorded_as_one_event() {
+        let r = database().await;
+        let s = session();
+        r.insert(&s).await.unwrap();
+        for (state, progress, message) in [
+            ("waiting", 5, "ready"),
+            ("installing", 35, "downloading"),
+            ("installing", 36, "downloading"),
+            ("installing", 54, "downloading"),
+            ("installing", 55, "applying"),
+            ("installing", 70, "applying"),
+        ] {
+            let current = r.get(&s.id).await.unwrap().unwrap();
+            r.transition(&current, state, progress, message)
+                .await
+                .unwrap();
+            let saved = r.get(&s.id).await.unwrap().unwrap();
+            assert_eq!(saved.progress, progress);
+        }
+        let events = r.events(&s.id).await.unwrap();
+        let steps = events
+            .iter()
+            .filter(|event| event.state == "installing")
+            .map(|event| (event.progress, event.message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(steps, [(55, "applying"), (35, "downloading")]);
     }
 
     #[tokio::test]

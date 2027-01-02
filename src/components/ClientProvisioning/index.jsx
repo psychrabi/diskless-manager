@@ -4,6 +4,7 @@ import { Button, Input, PageHeader } from "@/components/ui";
 import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Progress } from "@/components/ui/progress";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { useConfirm } from "@/contexts/confirmDialog";
 import { useAppStore } from "@/store/useAppStore";
@@ -40,6 +41,7 @@ const windowsRecipes = ["windows", "windows_adapt", "windows_capture", "windows_
 const MAX_SAVED_CARDS = 16;
 const factoryPhases = ["Prepare", "Install", "Adapt", "Save", "Verify", "Publish"];
 const factoryPhaseIndex = { preparing: 0, waiting: 1, installing: 1, adapting: 2, saving: 3, verifying: 4, published: 5 };
+const runningStates = new Set(["installing", "adapting", "saving", "verifying"]);
 const activeIdentityStates = new Set(["preparing", "applying", "deleting"]);
 const canClearSession = (session) =>
   Boolean(session?.closed_at) &&
@@ -695,6 +697,9 @@ export default function ClientProvisioning() {
                           </ol>
                         )}
                         {session.kind === "factory" && <p className="break-all font-mono-data text-xs text-muted-foreground">Image: {session.image_name || "preparing"} · Verification attempt: {session.attempt} · Cleanup: {session.cleanup_state}</p>}
+                        {runningStates.has(session.state) && <Progress value={session.progress} aria-label="Installation progress" />}
+                        {/* The newest event names the step; its percentage is not announced. */}
+                        {(session.state === "installing" || session.state === "adapting") && events?.[0]?.message && <p role="status" className="text-xs">{events[0].message}</p>}
                         {session.state === "verifying" && <p className="text-xs">{events?.find((event) => event.state === "verifying")?.message}</p>}
                         {session.state === "saving" && <p className="text-xs">{previousCheck?.message || (watchingBuild ? "Preparing the verification disk." : `Preparing the verification disk. Do not power on ${verificationClient.name} yet.`)}</p>}
                         {session.phase_deadline && !session.closed_at && <p className="text-xs text-muted-foreground">Phase deadline: {new Date(session.phase_deadline).toLocaleString()}</p>}

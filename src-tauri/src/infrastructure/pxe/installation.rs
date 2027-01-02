@@ -1177,8 +1177,21 @@ mod tests {
         // real image, while sources/install.wim is several gigabytes.
         assert!(!fresh.contains("X:\\install.wim"));
         assert!(fresh.contains("$ImagePath = Join-Path $WindowsRoot 'install.wim'"));
-        assert!(fresh.contains("DownloadFile(\"$Base/install.wim\", $ImagePath)"));
-        let download = fresh.find("DownloadFile").unwrap();
+        assert!(fresh.contains("Receive-WindowsImage \"$Base/install.wim\" $ImagePath $ImageBytes"));
+        let receive = script
+            .split_once("function Receive-WindowsImage")
+            .unwrap()
+            .1;
+        let receive = receive.split_once("\nfunction ").unwrap().0;
+        assert!(receive.contains("$Client.OpenRead($Uri)"));
+        assert!(
+            !receive
+                .lines()
+                .any(|line| !line.trim_start().starts_with('#')
+                    && line.contains("Invoke-WebRequest")),
+            "the image must be streamed, not buffered in memory"
+        );
+        let download = fresh.find("Receive-WindowsImage").unwrap();
         let apply = fresh.find("/Apply-Image").unwrap();
         assert!(download < apply);
         assert!(fresh.contains("/ImageFile:$ImagePath"));
@@ -1193,6 +1206,27 @@ mod tests {
             .unwrap()
             .1
             .contains("Could not remove the downloaded image from the private target"));
+    }
+
+    #[test]
+    fn winpe_reports_progress_during_the_long_steps_without_risking_the_install() {
+        let script = include_str!("installer/install.ps1");
+        let update = script
+            .split_once("function Update-InstallProgress")
+            .unwrap()
+            .1;
+        let update = update.split_once("\nfunction ").unwrap().0;
+        assert!(update.contains("try { Report 'installing' $Percent $Message } catch"));
+        // Progress must never fall: the server refuses a lower percentage.
+        assert!(update.contains("if ($Percent -le $script:LastProgress) { return }"));
+        let dism = script
+            .split_once("function Invoke-DismWithProgress")
+            .unwrap()
+            .1;
+        let dism = dism.split_once("\nfunction ").unwrap().0;
+        assert!(dism.contains("if ($LASTEXITCODE -ne 0) { throw"));
+        assert!(!script.contains("Run 'dism.exe' @('/Apply-Image'"));
+        assert!(!script.contains("Run 'dism.exe' @('/Capture-Image'"));
     }
 
     #[test]

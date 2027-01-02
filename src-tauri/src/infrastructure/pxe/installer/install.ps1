@@ -57,6 +57,47 @@ function Report([string]$State, [int]$Progress, [string]$Message) {
     Invoke-RestMethod -Uri "$Base/report" -Method Post -ContentType 'application/json' -Body (@{state=$State;progress=$Progress;message=$Message} | ConvertTo-Json -Compress) | Out-Null
     if ($OperatorGui) { Write-Output "DISKLESS_GUI_STATUS $Message" }
 }
+# Map one long step onto the session progress between $From and $To. Each whole
+# percent is sent once. A lost report never stops the installation.
+$LastProgress = 0
+function Update-InstallProgress([int]$From, [int]$To, [double]$Fraction, [string]$Message) {
+    $Percent = $From + [int][Math]::Floor(($To - $From) * [Math]::Max(0, [Math]::Min(1, $Fraction)))
+    if ($Percent -le $script:LastProgress) { return }
+    $script:LastProgress = $Percent
+    try { Report 'installing' $Percent $Message } catch { Write-Warning "Could not report progress: $($_.Exception.Message)" }
+}
+function Receive-WindowsImage([string]$Uri, [string]$Destination, [UInt64]$ExpectedLength) {
+    # Stream straight to disk; Invoke-WebRequest buffers the whole image in memory.
+    $Client = New-Object System.Net.WebClient
+    $Source = $null
+    $Target = $null
+    try {
+        $Source = $Client.OpenRead($Uri)
+        $Target = [IO.File]::Create($Destination)
+        $Buffer = New-Object byte[] 1048576
+        $Copied = [UInt64]0
+        while (($Count = $Source.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+            $Target.Write($Buffer, 0, $Count)
+            $Copied += $Count
+            Update-InstallProgress 35 55 ($Copied / [Math]::Max(1, $ExpectedLength)) 'Downloading the Windows image'
+        }
+    } finally {
+        if ($Target) { $Target.Dispose() }
+        if ($Source) { $Source.Dispose() }
+        $Client.Dispose()
+    }
+}
+function Invoke-DismWithProgress([string[]]$Arguments, [int]$From, [int]$To, [string]$Message) {
+    # DISM redraws one line such as "[=====  58.0%  ]"; each redraw arrives as a line here.
+    & 'dism.exe' @Arguments | ForEach-Object {
+        if ($_ -match '^\s*\[[=\s]*(\d{1,3})[.,]?\d*%') {
+            $Fraction = [int]$Matches[1] / 100
+            Write-Host -NoNewline "`r$_"
+            Update-InstallProgress $From $To $Fraction $Message
+        } elseif ($_) { Write-Host $_ }
+    }
+    if ($LASTEXITCODE -ne 0) { throw "dism.exe failed with exit code $LASTEXITCODE" }
+}
 function Receive-WinPeFile([string]$Uri, [string]$Destination, [string]$Description) {
     for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
         try {
@@ -1046,20 +1087,19 @@ try {
         $ImagePath = Join-Path $Scratch 'capture.wim'
         New-Item -ItemType Directory -Path $Scratch | Out-Null
         Report 'installing' 35 'Capturing the local Windows volume into the private draft'
-        Run 'dism.exe' @('/Capture-Image',"/ImageFile:$ImagePath","/CaptureDir:$($CaptureSource.Root)",'/Name:Captured Windows','/Compress:fast',"/ScratchDir:$Scratch",'/Verify')
+        Invoke-DismWithProgress @('/Capture-Image',"/ImageFile:$ImagePath","/CaptureDir:$($CaptureSource.Root)",'/Name:Captured Windows','/Compress:fast',"/ScratchDir:$Scratch",'/Verify') 35 49 'Capturing the local Windows volume'
         Report 'installing' 50 'Applying the captured Windows volume to the private draft'
     } else {
         Report 'installing' 35 ('Assigned target partitioned; downloading and applying Windows image index ' + $ImageIndex)
         $ImagePath = Join-Path $WindowsRoot 'install.wim'
         $Scratch = Join-Path $WindowsRoot 'dism-scratch'
         New-Item -ItemType Directory -Path $Scratch -Force | Out-Null
-        # WebClient streams straight to disk; Invoke-WebRequest buffers the whole image in memory.
-        $Client = New-Object System.Net.WebClient
-        try { $Client.DownloadFile("$Base/install.wim", $ImagePath) } finally { $Client.Dispose() }
+        Receive-WindowsImage "$Base/install.wim" $ImagePath $ImageBytes
         $Received = (Get-Item -LiteralPath $ImagePath).Length
         if ($Received -ne $ImageBytes) { throw "install.wim download is incomplete: $Received of $ImageBytes bytes" }
     }
-    Run 'dism.exe' @('/Apply-Image',"/ImageFile:$ImagePath","/Index:$ImageIndex","/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch",'/Verify')
+    $ApplyFrom = if ($CaptureWindows) { 50 } else { 55 }
+    Invoke-DismWithProgress @('/Apply-Image',"/ImageFile:$ImagePath","/Index:$ImageIndex","/ApplyDir:$WindowsRoot","/ScratchDir:$Scratch",'/Verify') $ApplyFrom 77 'Copying Windows to the disk'
     # The staged image and DISM scratch are not part of the installed system.
     Remove-Item $ImagePath -Force
     Remove-Item $Scratch -Recurse -Force

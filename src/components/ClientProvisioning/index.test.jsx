@@ -772,6 +772,23 @@ describe("Client provisioning page", () => {
     );
   });
 
+  it("shows how far a running installation is and what it is doing", async () => {
+    const user = userEvent.setup();
+    const running = installation("installing", 63);
+    running.events = [
+      { sequence: 2, state: "installing", message: "Copying Windows to the disk", created_at: "2026-10-25T08:05:00Z" },
+      { sequence: 1, state: "installing", message: "Downloading the Windows image", created_at: "2026-10-25T08:00:00Z" },
+    ];
+    api.list.mockResolvedValue([running, installation("cancelled", 40)]);
+    renderPage();
+    await selectClient(user);
+
+    const [active, cancelled] = await screen.findAllByRole("article");
+    expect(within(active).getByRole("progressbar", { name: "Installation progress" })).toHaveAttribute("aria-valuenow", "63");
+    expect(within(active).getByRole("status")).toHaveTextContent("Copying Windows to the disk");
+    expect(within(cancelled).queryByRole("progressbar")).not.toBeInTheDocument();
+  });
+
   it("shows recorded session errors and its events", async () => {
     const user = userEvent.setup();
     api.list.mockResolvedValue([
