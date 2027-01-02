@@ -57,3 +57,4 @@ echo "  1. Run Privileged Access setup from the app wizard (writes /etc/sudoers.
 echo "  2. Set a JWT secret for the service user."
 echo "  3. systemctl enable --now diskless-manager"
 echo "  4. Open http://localhost:8080 (LAN: DISKLESS_API_ADDR=0.0.0.0:8080 via systemctl edit)."
+echo "     For HTTPS, set DISKLESS_HTTPS_ADDR=0.0.0.0:8443 the same way; see HTTPS in the README."

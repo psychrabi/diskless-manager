@@ -315,7 +315,6 @@ export default function WindowsServicingModal({ isOpen, onClose, onPrepared }) {
           new_name: form.newName.trim(), portal: form.portal.trim(), commit, boot_arm: bootArm(),
           driver_install_strategy: driverInstallStrategy,
           ...(personalizationPlan ? { personalization: personalizationPlan } : {}),
-          ...(commit ? { report_server_url: window.location.origin } : {}),
           ...(driverSource === "catalog" ? { driver_ids: selectedDriverIds } : { driver_root: form.driverRoot.trim() }),
         });
         if (commit) onPrepared?.();

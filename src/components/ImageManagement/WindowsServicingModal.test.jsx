@@ -31,9 +31,18 @@ it("services a selected managed snapshot and refreshes images after saving",asyn
   render(<WindowsServicingModal isOpen onPrepared={onPrepared}/>);
   await fillForm();
   fireEvent.click(screen.getByRole("button",{name:"Prepare and Commit"}));
-  await waitFor(() => expect(mocks.prepare).toHaveBeenCalledWith(expect.objectContaining({host:"192.168.123.10",image_id:"win",source_snapshot:"installed",new_name:"windows11-serviced",portal:"192.168.123.1",driver_ids:["netkvm"],commit:true,report_server_url:window.location.origin})));
+  await waitFor(() => expect(mocks.prepare).toHaveBeenCalledWith(expect.objectContaining({host:"192.168.123.10",image_id:"win",source_snapshot:"installed",new_name:"windows11-serviced",portal:"192.168.123.1",driver_ids:["netkvm"],commit:true})));
+  // The server fills in the address; this page's own may be HTTPS.
+  expect(mocks.prepare.mock.calls[0][0]).not.toHaveProperty("report_server_url");
   expect(await screen.findByText(/Saved windows11-serviced@serviced-test/)).toBeInTheDocument();
   expect(onPrepared).toHaveBeenCalledOnce();
+});
+it("shows when the server needs a report server URL",async () => {
+  mocks.prepare.mockRejectedValue(new Error("enter a Report server URL in System Settings"));
+  render(<WindowsServicingModal isOpen/>);
+  await fillForm();
+  fireEvent.click(screen.getByRole("button",{name:"Prepare and Commit"}));
+  await waitFor(() => expect(JSON.stringify(mocks.error.mock.calls)).toContain("Report server URL"));
 });
 it("submits the selected NIC installation strategy for managed image preparation", async () => {
   render(<WindowsServicingModal isOpen/>);
