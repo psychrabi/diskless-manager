@@ -3,7 +3,7 @@
 # Expects `cargo build --release --locked` to have run for both
 # tools/windows-servicer/Cargo.toml and tools/windows-servicer/early-boot/Cargo.toml,
 # and once more for the WinPE helper: static C runtime, `--no-default-features
-# --features service,operator-gui --target-dir target/winpe`.
+# --features service,winpe --target-dir target/winpe`.
 # Writes:
 #   target/diskless-windows-client.zip  (helper, GUI, install scripts, docs)
 #   target/servicer-artifact/           (diskless-windows-servicer.exe, diskless-early-boot.exe, install.ps1)
@@ -23,7 +23,7 @@ if (-not (Test-Path $winpeHelper)) { throw "missing build output $winpeHelper" }
 # The servicing helper runs in WinPE, which does not start a program that needs
 # these libraries (exit code 0xC0000135). Import names are plain ASCII.
 $imports = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $winpeHelper)))
-foreach ($dll in 'VCRUNTIME140.dll', 'api-ms-win-crt-', 'dcomp.dll', 'd3d11.dll', 'dwmapi.dll') {
+foreach ($dll in 'VCRUNTIME140', 'MSVCP140', 'api-ms-win-crt-', 'dcomp.dll', 'd3d11.dll', 'dxgi.dll', 'dwmapi.dll') {
     if ($imports.IndexOf($dll, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$winpeHelper needs $dll, which WinPE does not have" }
 }
 

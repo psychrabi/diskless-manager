@@ -100,9 +100,9 @@ jobs:
           cargo build --release --locked --manifest-path tools/windows-servicer/early-boot/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # WinPE has no Visual C++ runtime and no graphics libraries, so the
-          # helper that the server hands to WinPE is built without the desktop GUI.
+          # helper that the server hands to WinPE has only the small WinPE dialog.
           $env:RUSTFLAGS = '-C target-feature=+crt-static'
-          cargo build --release --locked --manifest-path tools/windows-servicer/Cargo.toml --no-default-features --features service,operator-gui --target-dir tools/windows-servicer/target/winpe
+          cargo build --release --locked --manifest-path tools/windows-servicer/Cargo.toml --no-default-features --features service,winpe --target-dir tools/windows-servicer/target/winpe
       - name: Package Windows client and servicing helper
         shell: pwsh
         run: ./tools/windows-servicer/package.ps1

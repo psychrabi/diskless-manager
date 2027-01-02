@@ -193,11 +193,12 @@ builds the native WinPE dialog; use that binary in WinPE images.
 The server hands `/srv/tftp/tools/windows-servicer/diskless-windows-servicer.exe`
 to WinPE and to installed clients. WinPE has no Visual C++ runtime and no
 graphics libraries, so the default build stops there with exit code
-`-1073741515` (0xC0000135). Build that file without the GUI, as the release does:
+`-1073741515` (0xC0000135). Build that file with the WinPE dialog instead, as the
+release does:
 
 ```powershell
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
-cargo build --release --locked --manifest-path tools\windows-servicer\Cargo.toml --no-default-features --features service,operator-gui --target-dir tools\windows-servicer\target\winpe
+cargo build --release --locked --manifest-path tools\windows-servicer\Cargo.toml --no-default-features --features service,winpe --target-dir tools\windows-servicer\target\winpe
 ```
 
 `install-client.ps1` installs the console executable and configures optional
