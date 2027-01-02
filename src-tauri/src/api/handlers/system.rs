@@ -282,7 +282,11 @@ pub async fn save_settings(
     Json(mut settings): Json<crate::core::config::Settings>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let _client_guard = state.client_mutations.lock().await;
-    settings.enrollment.open_until = state.settings.read().await.enrollment.open_until;
+    {
+        let current = state.settings.read().await;
+        settings.enrollment.open_until = current.enrollment.open_until;
+        settings.follow_server_address(&current.server.ip_address);
+    }
     settings.validate().map_err(|error| {
         tracing::warn!(error = %error, "rejected unsafe settings");
         StatusCode::BAD_REQUEST

@@ -689,6 +689,16 @@ impl Default for StorageConfig {
 }
 
 impl Settings {
+    /// Move TFTP and HTTP along when the server gets a new address, if they
+    /// used the `previous` one. An address chosen just for them is kept.
+    pub fn follow_server_address(&mut self, previous: &str) {
+        for address in [&mut self.tftp.server_ip, &mut self.http.server_ip] {
+            if address == previous {
+                address.clone_from(&self.server.ip_address);
+            }
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.installer_media.max_upload_bytes > 0,
@@ -888,6 +898,17 @@ mod compatibility_tests {
         ] {
             assert!(serde_json::from_value::<Settings>(serde_json::json!({"client_lifecycle": {"non_persistent_reset_delay_minutes": delay}})).is_err());
         }
+    }
+
+    #[test]
+    fn boot_file_servers_follow_the_server_address_unless_set_apart() {
+        let mut settings = Settings::default();
+        let previous = settings.server.ip_address.clone();
+        settings.server.ip_address = "192.0.2.50".into();
+        settings.http.server_ip = "192.0.2.60".into();
+        settings.follow_server_address(&previous);
+        assert_eq!(settings.tftp.server_ip, "192.0.2.50");
+        assert_eq!(settings.http.server_ip, "192.0.2.60");
     }
 
     #[test]
