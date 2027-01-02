@@ -297,6 +297,7 @@ pub(crate) fn is_setup_package(package: &str) -> bool {
             | "wakeonlan"
             | "zfsutils-linux"
             | "iftop"
+            | "7zip"
             | "qemu-img"
             | "targetcli"
             | "dhcp-server"

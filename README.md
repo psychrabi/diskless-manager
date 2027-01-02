@@ -51,7 +51,8 @@ once after rotating them. Failed storage cleanup retains the client record for r
 The setup wizard checks distribution-specific packages and can install them
 through the authorized backend account. Core tools include OpenZFS, `targetcli`,
 `qemu-img`, ISC DHCP, TFTP, Apache, and Samba. NFS tools are required when NFS is
-enabled. Wake-on-LAN and `iftop` are optional for setup readiness.
+enabled. Wake-on-LAN, `iftop`, and 7-Zip are optional for setup readiness, but
+building Windows images needs 7-Zip.
 
 | Service/tool | Debian/Ubuntu package | Fedora/RHEL package | Arch package |
 | --- | --- | --- | --- |
@@ -62,6 +63,7 @@ enabled. Wake-on-LAN and `iftop` are optional for setup readiness.
 | TFTP | `tftpd-hpa` | `tftp-server` | `tftp-hpa` |
 | HTTP boot files | `apache2` | `httpd` | `apache` |
 | Samba | `samba` | `samba` | `samba` |
+| Reading Windows ISOs | `7zip` | `7zip` | `7zip` |
 | NFS | `nfs-kernel-server` | `nfs-utils` | `nfs-utils` |
 | Building Windows images on the server (optional) | `qemu-system-x86 libvirt-daemon-system ovmf` | `qemu-kvm libvirt edk2-ovmf` | `qemu-base libvirt edk2-ovmf` |
 

@@ -25,9 +25,9 @@ echo "Detected distribution family: $DISTRO"
 
 install_deps() {
   case "$DISTRO" in
-    debian) apt-get update && apt-get install -y isc-dhcp-server tftpd-hpa samba apache2 wakeonlan targetcli-fb zfsutils-linux ntfs-3g libwin-hivex-perl iputils-arping ;;
-    redhat) dnf install -y dhcp-server tftp-server samba httpd wol targetcli zfs ntfs-3g perl-hivex iputils ;;
-    arch) pacman -Sy --noconfirm dhcp tftp-hpa samba apache wakeonlan targetcli-fb zfs-dkms zfs-utils ntfs-3g hivex iputils ;;
+    debian) apt-get update && apt-get install -y isc-dhcp-server tftpd-hpa samba apache2 wakeonlan targetcli-fb zfsutils-linux ntfs-3g libwin-hivex-perl iputils-arping qemu-utils 7zip unzip rsync parted dosfstools smartmontools ;;
+    redhat) dnf install -y dhcp-server tftp-server samba httpd wol targetcli zfs ntfs-3g perl-hivex iputils qemu-img 7zip unzip rsync parted dosfstools smartmontools ;;
+    arch) pacman -Sy --noconfirm dhcp tftp-hpa samba apache wakeonlan targetcli-fb zfs-dkms zfs-utils ntfs-3g hivex iputils qemu-img 7zip unzip rsync parted dosfstools smartmontools ;;
     *) echo "Unknown distribution; install DHCP/TFTP/Samba/HTTPD/WOL/targetcli/ZFS equivalents manually." ;;
   esac
 }
