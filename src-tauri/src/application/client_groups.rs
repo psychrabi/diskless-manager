@@ -13,8 +13,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
+use super::saved_changes::{loses_nothing, unchanged, Loss};
 use crate::{
-    persistence::repositories::image::stored_image_status, validation::validate_dataset_name,
+    persistence::repositories::{
+        client::clear_idle_reset_on_policy_change, image::stored_image_status,
+    },
+    state::AppState,
+    validation::validate_dataset_name,
 };
 
 const MAX_NAME_CHARS: usize = 64;
@@ -28,6 +33,9 @@ pub enum GroupError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
+    /// Names of the clients that would lose changes.
+    #[error("These clients have, or may have, saved disk changes that would be lost: {}. Shut them down and reset them first. A reset keeps game disks: turn a changed game disk off for the client itself.", .0.join(", "))]
+    SavedChanges(Vec<String>),
     #[error("{0} not found")]
     NotFound(&'static str),
     #[error(transparent)]
@@ -414,18 +422,177 @@ pub async fn create(pool: &SqlitePool, input: GroupInput) -> Result<GroupView, G
     view(pool, &id).await
 }
 
+/// Whether a client record names a disk.
+pub(super) fn has_disk(writeback: Option<&str>) -> bool {
+    writeback.is_some_and(|dataset| !dataset.trim().is_empty())
+}
+
+/// Persistent clients with disks that `loss` may affect, as `(id, name)`:
+/// `client_id` itself, or every member of `group_id`.
+async fn persistent_clients(
+    tx: &mut Transaction<'_, Sqlite>,
+    group_id: Option<&str>,
+    client_id: Option<&str>,
+    loss: &Loss,
+) -> Result<Vec<(String, String)>, GroupError> {
+    let rows: Vec<(String, String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT id, name, writeback, COALESCE(use_game_disk, 0) <> 0 FROM clients
+         WHERE COALESCE(keep_writeback, 1) <> 0 AND (group_id = ? OR id = ?) ORDER BY name, id",
+    )
+    .bind(group_id)
+    .bind(client_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, writeback, games)| {
+            *games || (matches!(loss, Loss::Persistence) && has_disk(writeback.as_deref()))
+        })
+        .map(|(id, name, _, _)| (id, name))
+        .collect())
+}
+
+/// Turn off persistence for clients without saved changes (see
+/// [`super::saved_changes`]), as part of the caller's transaction.
+async fn disable_persistence(
+    tx: &mut Transaction<'_, Sqlite>,
+    client_ids: &[String],
+) -> Result<(), sqlx::Error> {
+    for id in client_ids {
+        clear_idle_reset_on_policy_change(&mut *tx, id, false).await?;
+        sqlx::query("UPDATE clients SET keep_writeback = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// [`GroupError::SavedChanges`] for any of `clients` not in `unchanged`.
+fn refuse_changed(clients: Vec<(String, String)>, unchanged: &[String]) -> Result<(), GroupError> {
+    let names: Vec<String> = clients
+        .into_iter()
+        .filter(|(id, _)| !unchanged.contains(id))
+        .map(|(_, name)| name)
+        .collect();
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(GroupError::SavedChanges(names))
+    }
+}
+
+/// Refuse to turn off the persistence of a client that has saved changes.
+///
+/// Same preconditions as [`unchanged`].
+pub async fn refuse_saved_changes(state: &AppState, client_id: &str) -> Result<(), GroupError> {
+    if loses_nothing(state, client_id, &Loss::Persistence, true).await {
+        return Ok(());
+    }
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM clients WHERE id = ?")
+        .bind(client_id)
+        .fetch_optional(&state.db_pool)
+        .await?;
+    Err(name.map_or(GroupError::NotFound("Client"), |name| {
+        GroupError::SavedChanges(vec![name])
+    }))
+}
+
+/// Save a group. Turning its persistence off also turns it off for its
+/// members. That, and taking game disks away, is refused while a member would
+/// lose saved changes.
+///
+/// The caller holds the fleet-wide mutation lock and runs in a task that a
+/// dropped request cannot cancel.
 pub async fn update(
-    pool: &SqlitePool,
+    state: &AppState,
     id: &str,
     input: GroupInput,
 ) -> Result<GroupView, GroupError> {
+    let pool = &state.db_pool;
     let group = validate(input)?;
     ensure_assignable_image(pool, &group).await?;
     let mut tx = pool.begin().await?;
     ensure_no_conflicts(&mut tx, &group, Some(id)).await?;
-    write_group(&mut tx, id, &group, false).await?;
-    tx.commit().await?;
+    let loss = update_loss(&mut tx, id, &group).await?;
+    let members = match &loss {
+        Some(loss) => persistent_clients(&mut tx, Some(id), None, loss).await?,
+        None => Vec::new(),
+    };
+    tx.rollback().await?;
+
+    let mut stopping = Vec::new();
+    if let Some(loss) = &loss {
+        let ids: Vec<String> = members.iter().map(|(id, _)| id.clone()).collect();
+        let unchanged = unchanged(state, &ids, loss).await;
+        refuse_changed(members, &unchanged)?;
+        if matches!(loss, Loss::Persistence) {
+            stopping = unchanged;
+        }
+    }
+    store_update(pool, id, &group, &stopping).await?;
     view(pool, id).await
+}
+
+/// What members may lose when the group is saved as `group`.
+async fn update_loss(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    group: &ValidGroup,
+) -> Result<Option<Loss>, GroupError> {
+    let Some((keeps, games)) = group_policy(tx, id).await? else {
+        return Ok(None);
+    };
+    if keeps && !group.keep_writeback {
+        return Ok(Some(Loss::Persistence));
+    }
+    let new_games = Loss::GameDisks {
+        use_game_disk: group.use_game_disk,
+        selected: group.game_disks.iter().cloned().collect(),
+    };
+    Ok((games != new_games).then_some(new_games))
+}
+
+/// Whether a group keeps changes, and its game disks; `None` for no such group.
+async fn group_policy(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+) -> Result<Option<(bool, Loss)>, GroupError> {
+    let policy: Option<(bool, bool)> =
+        sqlx::query_as("SELECT keep_writeback, use_game_disk FROM client_groups WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((keeps, use_game_disk)) = policy else {
+        return Ok(None);
+    };
+    let selected = sqlx::query_scalar(
+        "SELECT master_dataset FROM client_group_game_disks WHERE group_id = ? ORDER BY master_dataset",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(Some((
+        keeps,
+        Loss::GameDisks {
+            use_game_disk,
+            selected,
+        },
+    )))
+}
+
+async fn store_update(
+    pool: &SqlitePool,
+    id: &str,
+    group: &ValidGroup,
+    unchanged: &[String],
+) -> Result<(), GroupError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    ensure_no_conflicts(&mut tx, group, Some(id)).await?;
+    disable_persistence(&mut tx, unchanged).await?;
+    write_group(&mut tx, id, group, false).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Deletes a group. Its members stay as they are and become ungrouped.
@@ -462,20 +629,85 @@ pub async fn delete(pool: &SqlitePool, id: &str) -> Result<(), GroupError> {
 /// `follow_group_image` says whether the member boots the group's image
 /// (`true`) or keeps an image of its own. Only the membership is stored here;
 /// the group's settings reach the client through [`member_defaults`].
+///
+/// A persistent client with a disk is refused by a group that does not keep
+/// changes, or that may take its game disks away; [`join_group`] first checks
+/// whether the disks have any.
 pub async fn set_client_group(
     pool: &SqlitePool,
     client_id: &str,
     group_id: Option<&str>,
     follow_group_image: bool,
 ) -> Result<(), GroupError> {
+    store_membership(pool, client_id, group_id, follow_group_image, &[]).await
+}
+
+/// [`set_client_group`] for a client that may have a disk. Joining a group that
+/// does not keep changes turns off the client's persistence together with the
+/// membership, and is refused when the client has saved changes.
+///
+/// Same preconditions as [`unchanged`].
+pub async fn join_group(
+    state: &AppState,
+    client_id: &str,
+    group_id: Option<&str>,
+    follow_group_image: bool,
+) -> Result<(), GroupError> {
+    let pool = &state.db_pool;
     let mut tx = pool.begin().await?;
-    if let Some(group_id) = group_id {
-        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM client_groups WHERE id=?")
-            .bind(group_id)
-            .fetch_optional(&mut *tx)
+    let at_risk = clients_at_risk(&mut tx, client_id, group_id).await?;
+    tx.rollback().await?;
+    let unchanged = match at_risk {
+        Some((clients, loss)) => {
+            let ids: Vec<String> = clients.into_iter().map(|(id, _)| id).collect();
+            unchanged(state, &ids, &loss).await
+        }
+        None => Vec::new(),
+    };
+    store_membership(pool, client_id, group_id, follow_group_image, &unchanged).await
+}
+
+/// Clients as `(id, name)` and what they may lose.
+type AtRisk = (Vec<(String, String)>, Loss);
+
+/// What a persistent client may lose by newly joining a group: everything when
+/// the group does not keep changes, else the game disks it does not select.
+async fn clients_at_risk(
+    tx: &mut Transaction<'_, Sqlite>,
+    client_id: &str,
+    group_id: Option<&str>,
+) -> Result<Option<AtRisk>, GroupError> {
+    let Some(group_id) = group_id else {
+        return Ok(None);
+    };
+    let (keeps, games) = group_policy(tx, group_id)
+        .await?
+        .ok_or(GroupError::NotFound("Group"))?;
+    let current: Option<Option<String>> =
+        sqlx::query_scalar("SELECT group_id FROM clients WHERE id=?")
+            .bind(client_id)
+            .fetch_optional(&mut **tx)
             .await?;
-        if exists.is_none() {
-            return Err(GroupError::NotFound("Group"));
+    if current.flatten().as_deref() == Some(group_id) {
+        return Ok(None);
+    }
+    let loss = if keeps { games } else { Loss::Persistence };
+    let clients = persistent_clients(tx, None, Some(client_id), &loss).await?;
+    Ok(Some((clients, loss)))
+}
+
+async fn store_membership(
+    pool: &SqlitePool,
+    client_id: &str,
+    group_id: Option<&str>,
+    follow_group_image: bool,
+    unchanged: &[String],
+) -> Result<(), GroupError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some((clients, loss)) = clients_at_risk(&mut tx, client_id, group_id).await? {
+        refuse_changed(clients, unchanged)?;
+        if matches!(loss, Loss::Persistence) {
+            disable_persistence(&mut tx, unchanged).await?;
         }
     }
     let updated = sqlx::query("UPDATE clients SET group_id=?, follow_group_image=? WHERE id=?")

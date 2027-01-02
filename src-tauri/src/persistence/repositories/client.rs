@@ -1,3 +1,4 @@
+use crate::domain::storage::CloneBaseline;
 use crate::domain::{BootMode, Client, ClientId, ClientStatus, MacAddress, PxeMode};
 use crate::infrastructure::nvmeof::HostId;
 use anyhow::{Context, Result};
@@ -354,6 +355,15 @@ impl ClientRepository {
     }
 
     pub async fn insert(&self, client: &Client) -> Result<()> {
+        self.insert_measured(client, None).await
+    }
+
+    /// Insert a client together with the baseline of its new disk.
+    pub async fn insert_measured(
+        &self,
+        client: &Client,
+        baseline: Option<&CloneBaseline>,
+    ) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             r#"
@@ -424,6 +434,9 @@ impl ClientRepository {
                 .await
                 .context("failed to insert client game selection")?;
         }
+        if baseline.is_some() {
+            store_baseline(&mut transaction, client.id.as_str(), baseline).await?;
+        }
         transaction.commit().await?;
         Ok(())
     }
@@ -473,14 +486,11 @@ impl ClientRepository {
 
     pub async fn update(&self, client: &Client) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
-        sqlx::query(
-            "DELETE FROM client_offline_resets WHERE client_id = ? AND operation IS NULL
-             AND ? <> (SELECT keep_writeback FROM clients WHERE id = ?)",
+        clear_idle_reset_on_policy_change(
+            &mut transaction,
+            client.id.as_str(),
+            client.keep_writeback,
         )
-        .bind(client.id.as_str())
-        .bind(client.keep_writeback)
-        .bind(client.id.as_str())
-        .execute(&mut *transaction)
         .await
         .context("failed to clear idle reset tracking")?;
 
@@ -787,21 +797,47 @@ pub(crate) async fn deletion_blocker(
     })
 }
 
-/// Discards idle reset tracking after a writeback policy change.
+/// Discards the idle reset deadline of a client whose writeback policy is about
+/// to change to `keep_writeback`. Call it before storing the policy, in the same
+/// transaction. A pending storage operation is kept.
 pub(crate) async fn clear_idle_reset_on_policy_change(
-    pool: &SqlitePool,
+    connection: &mut sqlx::SqliteConnection,
     client_id: &str,
-    keep_writeback: Option<bool>,
-    previous_keep_writeback: Option<bool>,
+    keep_writeback: bool,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "DELETE FROM client_offline_resets WHERE client_id = ? AND operation IS NULL AND ? <> ?",
-    )
-    .bind(client_id)
-    .bind(keep_writeback)
-    .bind(previous_keep_writeback)
-    .execute(pool)
-    .await?;
+    const CHANGES: &str =
+        "client_id = ?1 AND ?2 <> (SELECT keep_writeback FROM clients WHERE id = ?1)";
+    for statement in [
+        format!("DELETE FROM client_offline_resets WHERE operation IS NULL AND {CHANGES}"),
+        format!(
+            "UPDATE client_offline_resets SET offline_since = NULL, completed = 0 WHERE {CHANGES}"
+        ),
+    ] {
+        sqlx::query(&statement)
+            .bind(client_id)
+            .bind(keep_writeback)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Store the measurement of a client's new disk. Without one, the client counts
+/// as having saved changes.
+pub(crate) async fn store_baseline(
+    connection: &mut sqlx::SqliteConnection,
+    client_id: &str,
+    baseline: Option<&CloneBaseline>,
+) -> Result<()> {
+    let written = baseline
+        .map(|baseline| i64::try_from(baseline.written))
+        .transpose()?;
+    sqlx::query("UPDATE clients SET reset_clone_guid = ?, reset_clone_written = ? WHERE id = ?")
+        .bind(baseline.map(|baseline| &baseline.guid))
+        .bind(written)
+        .bind(client_id)
+        .execute(connection)
+        .await?;
     Ok(())
 }
 

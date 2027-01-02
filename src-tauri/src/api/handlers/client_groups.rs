@@ -14,8 +14,17 @@ use crate::{
 
 type ApiError = (StatusCode, Json<Value>);
 
-fn group_error(error: GroupError) -> ApiError {
+pub(crate) fn group_error(error: GroupError) -> ApiError {
     let status = match &error {
+        GroupError::SavedChanges(names) => {
+            let (status, Json(mut body)) = api_error(
+                StatusCode::CONFLICT,
+                error.to_string(),
+                json!({ "clients": names }),
+            );
+            body["code"] = json!("group_saved_changes");
+            return (status, Json(body));
+        }
         GroupError::Invalid(_) => StatusCode::BAD_REQUEST,
         GroupError::Conflict(_) => StatusCode::CONFLICT,
         GroupError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -29,6 +38,21 @@ fn group_error(error: GroupError) -> ApiError {
         }
     };
     api_error(status, error.to_string(), json!({}))
+}
+
+/// Run a change in a task that a dropped request cannot cancel, so a client is
+/// never left without its disk and no lock is released early.
+async fn detached<T: Send + 'static>(
+    change: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(change).await.map_err(|error| {
+        tracing::error!(%error, "client group task failed");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not finish the client group change",
+            json!({}),
+        )
+    })?
 }
 
 pub async fn list_client_groups(
@@ -57,20 +81,28 @@ pub async fn update_client_group(
     Path(id): Path<String>,
     Json(input): Json<GroupInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let group = client_groups::update(&state.db_pool, &id, input)
-        .await
-        .map_err(group_error)?;
-    let mut notes = Vec::new();
-    for client_id in &group.client_ids {
-        notes.extend(apply_group_now(&state, client_id).await);
-    }
-    Ok(Json(json!({ "group": group, "notes": notes })))
+    detached(async move {
+        let group = {
+            let _guard = state.client_mutations.lock().await;
+            client_groups::update(&state, &id, input)
+                .await
+                .map_err(group_error)?
+        };
+        let mut notes = Vec::new();
+        for client_id in &group.client_ids {
+            let _guard = state.client_mutations.lock_client(client_id).await;
+            notes.extend(apply_group_now(&state, client_id).await);
+        }
+        Ok(Json(json!({ "group": group, "notes": notes })))
+    })
+    .await
 }
 
 pub async fn delete_client_group(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let _guard = state.client_mutations.lock().await;
     client_groups::delete(&state.db_pool, &id)
         .await
         .map(|()| StatusCode::NO_CONTENT)
@@ -92,9 +124,9 @@ fn follow_by_default() -> bool {
 
 /// Applies the group's settings to a member that is powered off. A running
 /// member is left alone and takes them at its next boot. Returns a note for
-/// the operator when the settings could not be applied now.
+/// the operator when the settings could not be applied now. The caller holds
+/// the client's mutation lock.
 async fn apply_group_now(state: &AppState, client_id: &str) -> Option<String> {
-    let _guard = state.client_mutations.lock_client(client_id).await;
     let client = match state.application.clients.get_by_string(client_id).await {
         Ok(Some(client)) => client,
         _ => return None,
@@ -126,19 +158,23 @@ pub async fn set_client_group(
     Path(id): Path<String>,
     Json(assignment): Json<ClientGroupAssignment>,
 ) -> Result<Json<Value>, ApiError> {
-    client_groups::set_client_group(
-        &state.db_pool,
-        &id,
-        assignment.group_id.as_deref(),
-        assignment.follow_group_image,
-    )
+    detached(async move {
+        let _guard = state.client_mutations.lock_client(&id).await;
+        client_groups::join_group(
+            &state,
+            &id,
+            assignment.group_id.as_deref(),
+            assignment.follow_group_image,
+        )
+        .await
+        .map_err(group_error)?;
+        let note = match assignment.group_id {
+            Some(_) => apply_group_now(&state, &id).await,
+            None => None,
+        };
+        Ok(Json(json!({ "note": note })))
+    })
     .await
-    .map_err(group_error)?;
-    let note = match assignment.group_id {
-        Some(_) => apply_group_now(&state, &id).await,
-        None => None,
-    };
-    Ok(Json(json!({ "note": note })))
 }
 
 #[cfg(test)]

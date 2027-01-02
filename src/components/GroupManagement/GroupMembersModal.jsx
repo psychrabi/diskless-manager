@@ -26,18 +26,22 @@ const GroupMembersModal = ({ group, groups, clients, isOpen, onClose, refresh, o
     setSaving(true);
     const before = new Set(group.client_ids);
     const notes = [];
+    let failed = false;
     try {
       for (const client of clients) {
-        if (selected.has(client.id) !== before.has(client.id)) {
+        if (selected.has(client.id) === before.has(client.id)) continue;
+        try {
           const joined = await setClientGroup(client.id, selected.has(client.id) ? group.id : null);
           if (joined?.note) notes.push(joined.note);
+        } catch (e) {
+          failed = true;
+          notes.push(e?.message || String(e));
         }
       }
       onNotes?.(notes);
-      success("Groups", `Members of ${group.name} saved.`);
+      if (failed) error("Groups", `Some members of ${group.name} could not be changed.`);
+      else success("Groups", `Members of ${group.name} saved.`);
       onClose();
-    } catch (e) {
-      error("Groups", e);
     } finally {
       setSaving(false);
       await refresh();

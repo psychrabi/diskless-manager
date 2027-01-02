@@ -270,9 +270,9 @@ impl ProvisioningService {
             _ => None,
         };
         storage_spec.client_id = client.id.to_string();
-        let storage = self
+        let (storage, baseline) = self
             .storage
-            .create_client_storage(&storage_spec)
+            .create_measured_client_storage(&storage_spec, client.keep_writeback)
             .with_context(|| format!("failed to provision storage for client '{}'", client.name))?;
 
         client.block_store = Some(storage.backstore().to_string());
@@ -320,7 +320,11 @@ impl ProvisioningService {
             };
         }
 
-        if let Err(error) = self.clients.insert(&client).await {
+        if let Err(error) = self
+            .clients
+            .insert_measured(&client, baseline.as_ref())
+            .await
+        {
             let boot_rollback = self.boot.remove(&reservation).await.err();
             let storage_rollback = self.storage.destroy_client_storage(&storage).err();
             let mut message = format!("failed to persist provisioned client: {error}");

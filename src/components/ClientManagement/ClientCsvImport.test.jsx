@@ -31,8 +31,9 @@ it("previews rows, creates only valid rows and reports partial group failures", 
   expect(screen.getByText(/2 ready · 1 invalid/)).toBeInTheDocument();
   expect(addClient).not.toHaveBeenCalled();
   expect(fileInput.value).toBe("");
-  expect(confirm).toBeDisabled();
-  fireEvent.click(screen.getByRole("checkbox", { name: /I understand/ }));
+  expect(confirm).toBeEnabled();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(screen.getByText("Row 2 · PC1")).toBeInTheDocument();
   fireEvent.click(confirm);
   const results = await screen.findByRole("list", { name: "CSV import results" });
   expect(addClient).toHaveBeenNthCalledWith(1, expect.objectContaining({

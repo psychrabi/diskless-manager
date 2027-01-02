@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { Modal } from "@/components/ui";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { updateClient } from "@/api/modules/clients";
@@ -20,7 +19,6 @@ const actions = {
 export default function ClientBulkActions({ selection, hiddenCount, groups, memberships, onClear, refresh }) {
   const [action, setAction] = useState(null);
   const [destination, setDestination] = useState("");
-  const [acknowledged, setAcknowledged] = useState("");
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState(null);
   const moving = action === "Change group";
@@ -38,15 +36,13 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
   });
   const eligible = entries.filter(({ skip }) => !skip);
   const atRisk = group?.keep_writeback === false
-    ? selection.filter((client) => client.keep_writeback !== false && memberships.get(client.id)?.id !== group.id)
+    ? selection.filter((client) => client.keep_writeback !== false && client.writeback?.trim() && memberships.get(client.id)?.id !== group.id)
     : [];
-  const warningKey = JSON.stringify([destination, ...atRisk.map(({ id }) => id)]);
   const close = () => {
     if (busy) return;
     setReport(null);
     setAction(null);
     setDestination("");
-    setAcknowledged("");
   };
   const run = async () => {
     setBusy(true);
@@ -90,7 +86,7 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
             <>
               {moving && (
                 <>
-                  <NativeSelect aria-label="Destination group" value={destination} disabled={busy} onChange={(event) => { setDestination(event.target.value); setAcknowledged(""); }}>
+                  <NativeSelect aria-label="Destination group" value={destination} disabled={busy} onChange={(event) => setDestination(event.target.value)}>
                     <NativeSelectOption value="" disabled>Choose a destination</NativeSelectOption>
                     <NativeSelectOption value="none">No group</NativeSelectOption>
                     {groups?.map(({ id, name }) => <NativeSelectOption key={id} value={id}>{name}</NativeSelectOption>)}
@@ -101,14 +97,9 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
                     An image change can replace a non-persistent writeback disk. A group that keeps persistence enabled leaves a persistent disk with saved changes on its current image until reset. Removing membership leaves the current settings in place.
                   </p>
                   {atRisk.length > 0 && (
-                    <div className="space-y-2 rounded-md border border-destructive p-3 text-sm text-destructive">
-                      <p>This group disables persistence. These clients will lose any saved disk changes when their disks reset or are replaced.</p>
+                    <div className="space-y-2 rounded-md border p-3 text-sm">
+                      <p>This group does not keep disk changes. The server refuses these clients if they have saved changes; reset them first.</p>
                       <ul className="list-disc pl-5">{atRisk.map(({ id, name }) => <li key={id}>{name}</li>)}</ul>
-                      <label className="flex items-center gap-2">
-                        <Checkbox checked={acknowledged === warningKey} disabled={busy}
-                          onCheckedChange={(checked) => setAcknowledged(checked ? warningKey : "")} />
-                        I understand that saved disk changes will be lost
-                      </label>
                     </div>
                   )}
                 </>
@@ -121,7 +112,7 @@ export default function ClientBulkActions({ selection, hiddenCount, groups, memb
           )}
           <div className="flex justify-end gap-2">
             <Button variant="outline" disabled={busy} onClick={close}>{report ? "Close" : "Cancel"}</Button>
-            {!report && <Button disabled={busy || !eligible.length || (moving && !targetChosen) || (!!atRisk.length && acknowledged !== warningKey)} onClick={run}>{action}</Button>}
+            {!report && <Button disabled={busy || !eligible.length || (moving && !targetChosen)} onClick={run}>{action}</Button>}
           </div>
         </Modal>
       )}

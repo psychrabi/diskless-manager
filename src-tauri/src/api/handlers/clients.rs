@@ -769,13 +769,14 @@ pub async fn update_client(
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _client_guard = _client_guard;
-        runtime.block_on(update_client_assignment(
-            state,
-            manager,
-            id,
-            existing_client,
-            request,
-        ))
+        runtime.block_on(async move {
+            if request.keep_writeback == Some(false)
+                && existing_client.keep_writeback != Some(false)
+            {
+                refuse_saved_changes(&state, &id).await?;
+            }
+            update_client_assignment(state, manager, id, existing_client, request).await
+        })
     })
     .await
     .map_err(|error| {
@@ -786,6 +787,17 @@ pub async fn update_client(
             Value::Null,
         )
     })?
+}
+
+/// Refuse to turn off the persistence of a client that has saved changes. The
+/// caller holds the client's mutation lock.
+pub(super) async fn refuse_saved_changes(
+    state: &AppState,
+    id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    crate::application::client_groups::refuse_saved_changes(state, id)
+        .await
+        .map_err(super::client_groups::group_error)
 }
 
 fn client_master_reservation_conflict() -> (StatusCode, Json<Value>) {

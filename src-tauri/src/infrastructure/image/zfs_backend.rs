@@ -300,6 +300,22 @@ impl ImageBackend for ZfsImageBackend {
             .context("volume GUID is unavailable")
     }
 
+    fn flush(&self, name: &str) -> Result<()> {
+        let pool = name.split('/').next().unwrap_or(name);
+        self.command.execute(["zpool", "sync", pool])
+    }
+
+    fn written(&self, name: &str) -> Result<u64> {
+        self.command.written(name)
+    }
+
+    fn has_snapshots(&self, name: &str) -> Result<bool> {
+        let snapshots = self.command.execute_output([
+            "zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-o", "name", name,
+        ])?;
+        Ok(!snapshots.trim().is_empty())
+    }
+
     fn create_volume(&self, name: &str, size_gb: u64) -> Result<()> {
         self.volumes
             .create(name, &format!("{}G", size_gb), IMAGE_BLOCK_SIZE)

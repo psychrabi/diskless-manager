@@ -5,12 +5,16 @@
 //! ordinary client assignment path, and only while the client is not
 //! connected: at the start of its PXE boot, or when it joins a group while
 //! powered off. A persistent client that already has a disk keeps its image
-//! until an administrator resets it, so saved changes are never deleted here.
+//! and its persistence until an administrator resets it, and its game disks
+//! until they are proven unchanged, so saved changes are never deleted here.
 
 use anyhow::{Context, Result};
 
 use crate::{
-    application::client_groups::{member_defaults, MemberDefaults},
+    application::{
+        client_groups::{has_disk, member_defaults, MemberDefaults},
+        saved_changes::{loses_nothing, Loss},
+    },
     core::client::UpdateClientRequest,
     domain::Client,
     state::AppState,
@@ -29,11 +33,7 @@ fn group_update(
     disk_is_clean: bool,
 ) -> UpdateClientRequest {
     let mut update = UpdateClientRequest::default();
-    let has_saved_changes = !disk_is_clean
-        && client
-            .writeback
-            .as_deref()
-            .is_some_and(|dataset| !dataset.trim().is_empty());
+    let has_saved_changes = !disk_is_clean && has_disk(client.writeback.as_deref());
     if let Some((master, snapshot)) = &defaults.image {
         let differs =
             client.master != *master || client.snapshot.as_deref() != Some(snapshot.as_str());
@@ -43,7 +43,15 @@ fn group_update(
         }
     }
     if client.keep_writeback != defaults.keep_writeback {
-        update.keep_writeback = Some(defaults.keep_writeback);
+        if client.keep_writeback && has_saved_changes {
+            tracing::warn!(
+                client = %client.name,
+                group = %defaults.group_name,
+                "the group does not keep changes, but this client stays persistent: it has, or may have, saved changes; reset it to apply the group's policy"
+            );
+        } else {
+            update.keep_writeback = Some(defaults.keep_writeback);
+        }
     }
     let mut stored = client.game_disks.clone();
     stored.sort();
@@ -96,6 +104,9 @@ async fn sync_member(
     allow_ip: bool,
     disk_is_clean: bool,
 ) -> Result<bool> {
+    // Only a boot and an enrollment, whose client has no disk, keep the address
+    // of a client that was not just reset.
+    let booting = !allow_ip && !disk_is_clean;
     let Some(defaults) = member_defaults(&state.db_pool, client_id).await? else {
         return Ok(false);
     };
@@ -118,7 +129,20 @@ async fn sync_member(
     {
         return Ok(false);
     }
-    let update = group_update(&client, &defaults, allow_ip, disk_is_clean);
+    let mut disk_is_clean = disk_is_clean;
+    let stops_keeping = client.keep_writeback && !defaults.keep_writeback;
+    if stops_keeping {
+        // A client can reconnect and write right after its reset, so that
+        // alone proves nothing. Measuring is too slow for a boot; there the
+        // policy of a client with a disk just stays.
+        disk_is_clean = loses_nothing(state, client_id, &Loss::Persistence, !booting).await;
+    }
+    let mut update = group_update(&client, &defaults, allow_ip, disk_is_clean);
+    if stops_keeping && !disk_is_clean {
+        // Also without a disk of its own: its game disks may hold changes.
+        update.keep_writeback = None;
+    }
+    keep_changed_game_disks(state, &client, &mut update, !booting).await;
     if is_empty(&update) {
         return Ok(false);
     }
@@ -131,6 +155,43 @@ async fn sync_member(
     );
     crate::api::handlers::clients::apply_assignment_locked(state, client_id, update).await?;
     Ok(true)
+}
+
+/// Drops those parts of `update` that would remove a game disk with changes:
+/// first the group's game selection, then an image change, which also removes
+/// clones left over from an earlier selection.
+async fn keep_changed_game_disks(
+    state: &AppState,
+    client: &Client,
+    update: &mut UpdateClientRequest,
+    measure: bool,
+) {
+    if update.keep_writeback == Some(false) && client.keep_writeback {
+        // Checked already, together with the policy.
+        return;
+    }
+    while update.use_game_disk.is_some() || update.master.is_some() {
+        let loss = Loss::GameDisks {
+            use_game_disk: update.use_game_disk.unwrap_or(client.use_game_disk),
+            selected: update
+                .game_disks
+                .clone()
+                .unwrap_or_else(|| client.game_disks.clone()),
+        };
+        if loses_nothing(state, client.id.as_str(), &loss, measure).await {
+            return;
+        }
+        tracing::warn!(
+            client = %client.name,
+            "a game disk that the group does not select stays: it has, or may have, saved changes; turn it off for the client to apply the group's settings"
+        );
+        if update.use_game_disk.take().is_some() {
+            update.game_disks = None;
+        } else {
+            update.master = None;
+            update.snapshot = None;
+        }
+    }
 }
 
 /// Replaces a non-persistent client's game clones that were created from an
@@ -257,6 +318,25 @@ mod tests {
                 .snapshot
                 .as_deref(),
             Some("win11@v2")
+        );
+    }
+
+    #[test]
+    fn a_group_never_turns_off_persistence_over_saved_changes() {
+        let persistent = client(serde_json::json!({
+            "snapshot": "win11@v1", "keep_writeback": true, "writeback": "pool/clients/pc1",
+        }));
+        assert!(is_empty(&group_update(
+            &persistent,
+            &defaults(),
+            false,
+            false
+        )));
+        // Without a disk there is nothing to lose.
+        let fresh = client(serde_json::json!({ "keep_writeback": true, "writeback": " " }));
+        assert_eq!(
+            group_update(&fresh, &defaults(), false, false).keep_writeback,
+            Some(false)
         );
     }
 

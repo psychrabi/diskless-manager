@@ -81,8 +81,31 @@ fn is_booted_peer(nvme_boot: bool, client_ip: &str, peer: IpAddr, connected: boo
     nvme_boot && connected && client_ip.parse() == Ok(peer.to_canonical())
 }
 
+/// The part of the NVMe target that releasing an export needs.
+pub(crate) trait NvmeExports: Send + Sync {
+    fn connected_peers(&self) -> std::io::Result<std::collections::HashSet<String>>;
+    /// Remove an export; `false` when there was none.
+    fn remove(&self, nqn: &str) -> Result<bool, String>;
+}
+
+struct KernelNvmeExports;
+
+impl NvmeExports for KernelNvmeExports {
+    fn connected_peers(&self) -> std::io::Result<std::collections::HashSet<String>> {
+        connected_peers()
+    }
+
+    fn remove(&self, nqn: &str) -> Result<bool, String> {
+        if !export_exists(nqn) {
+            return Ok(false);
+        }
+        remove_export(nqn).map(|()| true)
+    }
+}
+
 #[derive(Clone)]
 pub struct NvmeOfBootService {
+    target: Arc<dyn NvmeExports>,
     clients: ClientRepository,
     sessions: SuperSessionRepository,
     /// Held while exports and the port's address list change together.
@@ -92,10 +115,17 @@ pub struct NvmeOfBootService {
 impl NvmeOfBootService {
     pub fn new(clients: ClientRepository, sessions: SuperSessionRepository) -> Self {
         Self {
+            target: Arc::new(KernelNvmeExports),
             clients,
             sessions,
             exports: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_target(mut self, target: Arc<dyn NvmeExports>) -> Self {
+        self.target = target;
+        self
     }
 
     async fn client(
@@ -133,12 +163,12 @@ impl NvmeOfBootService {
         let nqn = nqn_for_client(name);
         let guard = self.exports.clone().lock_owned().await;
         let clients = self.clients.nvme_addresses().await?;
+        let target = self.target.clone();
         configfs(move || {
             let _guard = guard;
-            if !export_exists(&nqn) {
+            if !target.remove(&nqn)? {
                 return Ok(());
             }
-            remove_export(&nqn)?;
             // The export is gone, so an address left in the list opens nothing.
             if let Err(error) = restrict_port(&allowed_addresses(&clients, |_, name| {
                 export_exists(&nqn_for_client(name))
@@ -212,7 +242,7 @@ impl NvmeOfBootService {
         if !is_booted_peer(client.nvme_boot, &client.ip, peer, true) {
             return Ok(false);
         }
-        let connected = Self::is_connected(&client.ip).await?;
+        let connected = self.is_connected(&client.ip).await?;
         Ok(is_booted_peer(
             client.nvme_boot,
             &client.ip,
@@ -227,9 +257,10 @@ impl NvmeOfBootService {
     }
 
     /// Whether this machine has an open connection to the NVMe/TCP target.
-    async fn is_connected(ip: &str) -> Result<bool> {
+    async fn is_connected(&self, ip: &str) -> Result<bool> {
         let address: std::net::IpAddr = ip.parse().context("client has no valid IP address")?;
-        let peers = tokio::task::spawn_blocking(connected_peers)
+        let target = self.target.clone();
+        let peers = tokio::task::spawn_blocking(move || target.connected_peers())
             .await
             .context("NVMe connection check failed")?
             .context("could not inspect NVMe connections")?;
@@ -243,7 +274,7 @@ impl NvmeOfBootService {
         if !client.nvme_boot {
             return Ok(None);
         }
-        Self::is_connected(&client.ip).await.map(Some)
+        self.is_connected(&client.ip).await.map(Some)
     }
 
     /// Drop the export of an NVMe-booting client that is not connected, so
@@ -254,7 +285,7 @@ impl NvmeOfBootService {
         if !client.nvme_boot {
             return Ok(true);
         }
-        if Self::is_connected(&client.ip).await? {
+        if self.is_connected(&client.ip).await? {
             return Ok(false);
         }
         self.remove_client_export(&client.name).await?;
@@ -302,7 +333,7 @@ impl NvmeOfBootService {
     /// migration or destructive reprovisioning step.
     pub async fn prepare(&self, id: &ClientId, server_ip: &str) -> Result<NvmeOfBootPreparation> {
         let client = self.client(id).await?;
-        let running = Self::is_connected(&client.ip).await?;
+        let running = self.is_connected(&client.ip).await?;
         let (prepared, _) = self.export(id, server_ip, running).await?;
         Ok(prepared)
     }
@@ -386,7 +417,7 @@ impl NvmeOfBootService {
     pub async fn remove(&self, id: &ClientId) -> Result<()> {
         let client = self.client(id).await?;
 
-        if client.nvme_boot && Self::is_connected(&client.ip).await? {
+        if client.nvme_boot && self.is_connected(&client.ip).await? {
             bail!(
                 "client '{}' is still connected to its NVMe disk; shut it down and retry in two minutes",
                 client.name

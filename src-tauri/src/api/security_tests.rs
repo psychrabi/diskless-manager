@@ -17,6 +17,13 @@ use crate::{
 };
 
 pub(crate) async fn setup() -> (AppState, Router, String, String) {
+    setup_with(|_| {}).await
+}
+
+/// [`setup`] with fakes put into the state before the router takes a copy.
+pub(crate) async fn setup_with(
+    configure: impl FnOnce(&mut AppState),
+) -> (AppState, Router, String, String) {
     let pool = crate::test_support::migrated_memory_pool().await;
     let password_hash = bcrypt::hash("StrongPass1", 4).unwrap();
     for (id, role) in [("admin", "admin"), ("operator", "user")] {
@@ -31,7 +38,8 @@ pub(crate) async fn setup() -> (AppState, Router, String, String) {
         .await
         .unwrap()
         .token;
-    let state = AppState::for_tests(pool);
+    let mut state = AppState::for_tests(pool);
+    configure(&mut state);
     let app = super::routes::create_app(state.clone());
     (state, app, admin, user)
 }

@@ -65,6 +65,21 @@ pub trait ImageBackend: Send + Sync {
         anyhow::bail!("volume identity inspection is unavailable")
     }
 
+    /// Commit every write the volume has accepted to the pool.
+    fn flush(&self, _name: &str) -> Result<()> {
+        anyhow::bail!("volume flush is unavailable")
+    }
+
+    /// Committed bytes that `name` holds beyond its newest snapshot or origin.
+    fn written(&self, _name: &str) -> Result<u64> {
+        anyhow::bail!("written size inspection is unavailable")
+    }
+
+    /// Whether `name` has snapshots of its own, not counting its origin.
+    fn has_snapshots(&self, _name: &str) -> Result<bool> {
+        anyhow::bail!("snapshot inspection is unavailable")
+    }
+
     fn create_volume(&self, name: &str, size_gb: u64) -> Result<()>;
 
     fn destroy(&self, name: &str) -> Result<()>;

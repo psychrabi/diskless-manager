@@ -429,6 +429,17 @@ pub(super) async fn reset_client_clean(
     crate::application::client_lifecycle::reset_storage(state, &client.id)
         .await
         .map_err(|error| {
+            use crate::application::client_lifecycle::PendingRecoverySafetyError;
+            if matches!(
+                error.downcast_ref(),
+                Some(PendingRecoverySafetyError::ClientConnected)
+            ) {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "The client is connected to its disk. Shut it down, wait two minutes and reset it again",
+                    Value::Null,
+                );
+            }
             client_internal_error(&client.id, "Failed to reset client storage", error)
         })?;
     crate::application::group_sync::sync_reset_client_with_group(state, &client.id)

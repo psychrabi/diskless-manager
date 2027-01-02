@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { Modal } from "@/components/ui";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { addClient } from "@/api/modules/clients";
@@ -13,7 +12,6 @@ import ClientBatchResults from "./ClientBatchResults";
 export default function ClientCsvImport({ clients, groups, images, imageRecords, targetPrefix, onClose, refresh }) {
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [acknowledged, setAcknowledged] = useState("");
   const [error, setError] = useState("");
   const [report, setReport] = useState(null);
   const close = () => { if (!busy) onClose(); };
@@ -27,14 +25,11 @@ export default function ClientCsvImport({ clients, groups, images, imageRecords,
     }
   }
   const valid = preview.filter(({ errors }) => !errors.length);
-
   const atRisk = valid.filter(({ data, group }) => data.keep_writeback && group?.keep_writeback === false);
-  const warningKey = JSON.stringify(atRisk.map(({ number, data, group }) => [number, data.name, group.id]));
 
   const readFile = async (event) => {
     const selected = event.target.files[0];
     event.target.value = "";
-    setAcknowledged("");
     setError("");
     setFile(null);
     if (!selected) return;
@@ -110,14 +105,9 @@ export default function ClientCsvImport({ clients, groups, images, imageRecords,
             </>
           )}
           {atRisk.length > 0 && (
-            <div className="space-y-2 rounded-md border border-destructive p-3 text-sm text-destructive">
-              <p>These rows request persistence, but their group disables it. Any disk changes will be lost when their disks reset or are replaced.</p>
+            <div className="space-y-2 rounded-md border p-3 text-sm">
+              <p>These rows ask to keep disk changes, but their group does not. Once they join it, their disk changes are no longer kept.</p>
               <ul className="list-disc pl-5">{atRisk.map(({ number, data }) => <li key={number}>Row {number} · {data.name}</li>)}</ul>
-              <label className="flex items-center gap-2">
-                <Checkbox checked={acknowledged === warningKey} disabled={busy}
-                  onCheckedChange={(checked) => setAcknowledged(checked ? warningKey : "")} />
-                I understand that group policy disables persistence for these rows
-              </label>
             </div>
           )}
           {busy && <p role="status">Processing CSV…</p>}
@@ -125,7 +115,7 @@ export default function ClientCsvImport({ clients, groups, images, imageRecords,
       )}
       <div className="flex justify-end gap-2">
         <Button variant="outline" disabled={busy} onClick={close}>{report ? "Close" : "Cancel"}</Button>
-        {!report && <Button disabled={busy || !valid.length || (!!atRisk.length && acknowledged !== warningKey)} onClick={importClients}>Import {valid.length} clients</Button>}
+        {!report && <Button disabled={busy || !valid.length} onClick={importClients}>Import {valid.length} clients</Button>}
       </div>
     </Modal>
   );

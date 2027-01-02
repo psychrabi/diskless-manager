@@ -1,3 +1,5 @@
+use crate::domain::storage::CloneBaseline;
+use crate::persistence::repositories::client::{clear_idle_reset_on_policy_change, store_baseline};
 use chrono::{DateTime, Utc};
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -252,7 +254,10 @@ impl ClientManager {
 
     /// Upsert without deleting the existing row or its lifecycle/history records.
     /// Used by create(), update() methods and config.rs
-    pub async fn upsert_client(pool: &SqlitePool, client: &Client) -> anyhow::Result<()> {
+    pub async fn upsert_client(
+        executor: impl sqlx::SqliteExecutor<'_>,
+        client: &Client,
+    ) -> anyhow::Result<()> {
         sqlx::query(
             r#"
             INSERT INTO clients (
@@ -298,7 +303,7 @@ impl ClientManager {
         .bind(&client.last_modified)
         .bind(client.enabled)
         .bind(client.updated_at.to_rfc3339())
-        .execute(pool)
+        .execute(executor)
         .await?;
 
         Ok(())
@@ -365,6 +370,18 @@ impl ClientManager {
     }
 
     pub async fn update(&self, id: &str, req: UpdateClientRequest) -> anyhow::Result<Client> {
+        self.update_measured(id, req, None).await
+    }
+
+    /// Update a client together with the baseline of a disk just made for it.
+    /// A changed writeback policy discards the idle reset deadline in the same
+    /// transaction.
+    pub async fn update_measured(
+        &self,
+        id: &str,
+        req: UpdateClientRequest,
+        baseline: Option<&CloneBaseline>,
+    ) -> anyhow::Result<Client> {
         let mut client = self.get(id).await?;
         let full_form_update = req.master.is_some();
 
@@ -416,7 +433,15 @@ impl ClientManager {
         client.updated_at = Utc::now();
         client.last_modified = Some(client.updated_at.format("%Y-%m-%d %H:%M:%S").to_string());
 
-        Self::upsert_client(&self.pool, &client).await?;
+        let mut transaction = self.pool.begin().await?;
+        if let Some(keep_writeback) = client.keep_writeback {
+            clear_idle_reset_on_policy_change(&mut transaction, &client.id, keep_writeback).await?;
+        }
+        Self::upsert_client(&mut *transaction, &client).await?;
+        if baseline.is_some() {
+            store_baseline(&mut transaction, &client.id, baseline).await?;
+        }
+        transaction.commit().await?;
 
         info!("Client '{}' updated", client.name);
         Ok(client)

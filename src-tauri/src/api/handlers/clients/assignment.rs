@@ -261,16 +261,6 @@ pub(super) async fn update_client_assignment(
             .update(&id, request)
             .await
             .map_err(|error| client_internal_error(&id, "Failed to update client", error))?;
-        client::clear_idle_reset_on_policy_change(
-            &state.db_pool,
-            &id,
-            client.keep_writeback,
-            existing_client.keep_writeback,
-        )
-        .await
-        .map_err(|error| {
-            client_internal_error(&id, "Failed to update the idle reset policy", error)
-        })?;
         if let Err(error) = state.refresh_client_ips().await {
             tracing::warn!(%error, "failed to refresh client IP cache after client update");
         }
@@ -365,7 +355,8 @@ pub(super) async fn update_client_assignment(
     preserve_persisted_target_iqn(&mut storage_spec, &existing_client);
 
     let replacing = !is_unprovisioned_enrollment(&existing_client);
-    let storage = if replacing {
+    // The journal of a replacement carries the baseline of its new disk.
+    let (storage, baseline) = if replacing {
         let mut current_storage = storage_from_client(&state.config, &settings, &existing_client)
             .await
             .map_err(|error| {
@@ -440,19 +431,26 @@ pub(super) async fn update_client_assignment(
             chap: None,
             installer_iso: None,
         };
-        crate::application::client_lifecycle::stage_assignment(
+        let storage = crate::application::client_lifecycle::stage_assignment(
             &state,
             prior,
             storage_spec.clone(),
             effective_game_stored.clone(),
         )
         .await
-        .map_err(|error| client_internal_error(&id, "Failed to switch client storage", error))?
+        .map_err(|error| client_internal_error(&id, "Failed to switch client storage", error))?;
+        (storage, None)
     } else {
         state
             .application
             .storage
-            .create_client_storage(&storage_spec)
+            .create_measured_client_storage(
+                &storage_spec,
+                request
+                    .keep_writeback
+                    .or(existing_client.keep_writeback)
+                    .unwrap_or(true),
+            )
             .map_err(|error| {
                 client_internal_error(&id, "Failed to provision new client storage", error)
             })?
@@ -464,19 +462,24 @@ pub(super) async fn update_client_assignment(
     // Persist the new client configuration.
     // ------------------------------------------------------------------------
 
-    let client = manager.update(&id, request).await.map_err(|e| {
-        // A replacement has a journal and must keep both sides for recovery.
-        if !replacing {
-            if let Err(cleanup_error) = state.application.storage.destroy_client_storage(&storage) {
-                error!(
+    let client = manager
+        .update_measured(&id, request, baseline.as_ref())
+        .await
+        .map_err(|e| {
+            // A replacement has a journal and must keep both sides for recovery.
+            if !replacing {
+                if let Err(cleanup_error) =
+                    state.application.storage.destroy_client_storage(&storage)
+                {
+                    error!(
                     "Failed to rollback newly created storage after database update failure: {}",
                     cleanup_error
                 );
+                }
             }
-        }
 
-        client_internal_error(&id, "Failed to update client", e)
-    })?;
+            client_internal_error(&id, "Failed to update client", e)
+        })?;
 
     if replacing {
         crate::application::client_lifecycle::finish_assignment(&state, &id)

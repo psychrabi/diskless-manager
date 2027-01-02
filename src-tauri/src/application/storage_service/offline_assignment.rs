@@ -12,6 +12,8 @@ pub struct OfflineAssignment {
     pub game_selection: Vec<String>,
     pub prior_guid: Option<String>,
     pub desired_guid: Option<String>,
+    /// Written size of the staged clone before any client could reach it.
+    pub desired_written: Option<u64>,
 }
 
 impl OfflineAssignment {
@@ -31,6 +33,7 @@ impl OfflineAssignment {
             game_selection,
             prior_guid: None,
             desired_guid: None,
+            desired_written: None,
         }
     }
 
@@ -73,7 +76,13 @@ impl StorageService {
         Ok(())
     }
 
-    pub(crate) fn prepare_assignment(&self, operation: &mut OfflineAssignment) -> Result<()> {
+    /// Stage the new clone. `measure` records its untouched size, which only a
+    /// persistent client needs.
+    pub(crate) fn prepare_assignment(
+        &self,
+        operation: &mut OfflineAssignment,
+        measure: bool,
+    ) -> Result<()> {
         if operation.desired.owns_dataset() {
             self.image_backend
                 .clone_image(operation.desired.source.value(), &operation.staged)?;
@@ -81,7 +90,14 @@ impl StorageService {
                 self.image_backend.verify(&operation.staged)?,
                 "staged writeback is unavailable"
             );
-            operation.desired_guid = Some(self.image_backend.volume_guid(&operation.staged)?);
+            let guid = self.image_backend.volume_guid(&operation.staged)?;
+            if measure {
+                operation.desired_written = self
+                    .measure_fresh_clone(&operation.staged)
+                    .filter(|baseline| baseline.guid == guid)
+                    .map(|baseline| baseline.written);
+            }
+            operation.desired_guid = Some(guid);
         }
         Ok(())
     }

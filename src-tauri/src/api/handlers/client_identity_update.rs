@@ -96,6 +96,10 @@ pub async fn update_client(
         ));
     }
 
+    if request.keep_writeback == Some(false) && current.keep_writeback {
+        super::clients::refuse_saved_changes(&state, &id).await?;
+    }
+
     super::nvmeof::release_for_identity_change(
         &state,
         &id,

@@ -20,6 +20,11 @@ pub trait IscsiProvisioner: Send + Sync {
     ) -> Result<Vec<std::net::IpAddr>> {
         super::reconcile::active_session_peer_ips(target_iqn, client_name)
     }
+    /// Whether an initiator is connected to an existing target. State that
+    /// cannot be read is an error.
+    fn target_connected(&self, target_iqn: &str) -> Result<bool> {
+        super::reconcile::confirmed_target_connected(target_iqn)
+    }
     /// Create or reconcile the desired target configuration.
     fn create_target(&self, spec: &IscsiTargetSpec) -> Result<()>;
 

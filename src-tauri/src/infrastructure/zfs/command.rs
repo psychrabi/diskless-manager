@@ -147,16 +147,19 @@ impl ZfsCommand {
         Ok(output.lines().any(|line| line == name))
     }
 
+    /// Bytes `volume` holds beyond its newest snapshot or its origin.
+    pub(crate) fn written(&self, volume: &str) -> Result<u64> {
+        self.execute_output(["zfs", "get", "-Hp", "-o", "value", "written", volume])?
+            .trim()
+            .parse()
+            .context("invalid ZFS written size")
+    }
+
     /// Refuse to replace an image whose live data no snapshot holds. An untouched
     /// volume can still report a few KiB of metadata as written.
     fn ensure_unwritten(&self, image: &str) -> Result<()> {
-        let written: u64 = self
-            .execute_output(["zfs", "get", "-Hp", "-o", "value", "written", image])?
-            .trim()
-            .parse()
-            .context("invalid ZFS written size")?;
         anyhow::ensure!(
-            written <= MAX_UNTOUCHED_WRITTEN,
+            self.written(image)? <= MAX_UNTOUCHED_WRITTEN,
             "'{image}' has changes since its newest snapshot"
         );
         Ok(())
