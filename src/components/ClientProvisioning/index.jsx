@@ -675,7 +675,9 @@ export default function ClientProvisioning() {
                   </div>
                   {sessions.map(({ session, events, actions = [], console_available, capture_windows, raw_capture, verification_client_id, super_client_id }) => {
                     const verificationClient = clients.find((item) => item.id === verification_client_id) || client;
-                    const previousCheck = events?.find((event) => event.actor === "verification");
+                    // A retry (an administrator's saving event) makes an older check's message wrong.
+                    const latestCheck = events?.find((event) => event.actor === "verification" || (event.actor === "admin" && event.state === "saving"));
+                    const previousCheck = latestCheck?.actor === "verification" ? latestCheck : undefined;
                     // Until a verified first boot has shut down, its image is still private.
                     const phase = session.first_boot_state ? factoryPhaseIndex.verifying : factoryPhaseIndex[session.state];
                     const phases = super_client_id ? [...factoryPhases.slice(0, -1), "Ready to publish"] : factoryPhases;

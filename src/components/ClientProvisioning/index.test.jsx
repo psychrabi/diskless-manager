@@ -643,6 +643,24 @@ describe("Client provisioning page", () => {
     expect(within(article).queryByText(/Published image/)).not.toBeInTheDocument();
   });
 
+  it("drops the message of an earlier check once a retry has started", async () => {
+    const user = userEvent.setup();
+    const old = "PC001 finished the first Windows boot; do not power it on again.";
+    const retried = installation("saving", 88, { kind: "factory", attempt: 2 });
+    retried.events = [
+      { sequence: 3, state: "saving", actor: "admin", message: "Administrator started a new verification attempt" },
+      { sequence: 2, state: "verification_failed", actor: "server", message: "refused" },
+      { sequence: 1, state: "saving", actor: "verification", message: old },
+    ];
+    api.list.mockResolvedValue([retried]);
+    renderPage();
+    await selectClient(user);
+
+    const article = await screen.findByRole("article");
+    expect(within(article).getByText(/Preparing the verification disk. Do not power on PC001 yet./)).toBeInTheDocument();
+    expect(within(article).queryByText(old)).not.toBeInTheDocument();
+  });
+
   it("shows the factory phase and prompts for the verification boot", async () => {
     const user = userEvent.setup();
     api.list.mockResolvedValue([

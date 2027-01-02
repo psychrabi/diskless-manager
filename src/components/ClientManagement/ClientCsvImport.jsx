@@ -130,7 +130,7 @@ export default function ClientCsvImport({ clients, groups, images, imageRecords,
       )}
       <div className="flex justify-end gap-2">
         <Button variant="outline" disabled={busy} onClick={close}>{report ? "Close" : "Cancel"}</Button>
-        {!report && <Button disabled={busy || !valid.length} onClick={importClients}>Import {valid.length} clients</Button>}
+        {!report && <Button disabled={busy || !valid.length} onClick={importClients}>Import {valid.length} {valid.length === 1 ? "client" : "clients"}</Button>}
       </div>
     </Modal>
   );
