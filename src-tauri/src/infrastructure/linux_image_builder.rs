@@ -557,7 +557,7 @@ impl Workspace {
         }
         let mut cleanup_error = None;
         for mount in self.mounts.iter().rev() {
-            if let Err(error) = run("umount", [OsStr::new("-R"), mount.as_os_str()]) {
+            if let Err(error) = unmount(mount) {
                 cleanup_error.get_or_insert_with(|| {
                     anyhow::anyhow!("could not unmount {}: {error:#}", mount.display())
                 });
@@ -1475,6 +1475,28 @@ fn chroot_args(root: &Path, arguments: Vec<String>) -> Result<()> {
     run_command(command).context("run command in Linux image root")
 }
 
+/// The loop device of a mount inside this one is released a little later than
+/// that mount, and much later on a busy disk, which keeps this one busy.
+fn unmount(mount: &Path) -> Result<()> {
+    retry(60, std::time::Duration::from_millis(500), || {
+        run("umount", [OsStr::new("-R"), mount.as_os_str()])
+    })
+}
+
+fn retry(
+    attempts: u32,
+    pause: std::time::Duration,
+    mut action: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    for _ in 1..attempts {
+        if action().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(pause);
+    }
+    action()
+}
+
 /// Wait for these devices only: unrelated device events can keep the server's
 /// event queue busy for minutes.
 fn wait_for_block_devices(paths: &[&Path]) -> bool {
@@ -1536,10 +1558,26 @@ fn ensure_command_success(program: &str, output: &Output) -> Result<()> {
 mod tests {
     use super::{
         detect_payload, disable_cdrom_deb822, disable_cdrom_legacy, natural_version_cmp,
-        parse_request, payload_matches, validate_account, write_file_under, Distro,
+        parse_request, payload_matches, retry, validate_account, write_file_under, Distro,
         LinuxImageAccount, Request,
     };
     use std::{cmp::Ordering, fs, path::Path};
+
+    #[test]
+    fn a_busy_mount_is_retried_and_a_lasting_error_is_reported() {
+        let attempt = |succeeds_at: u32| {
+            let mut calls = 0;
+            let result = retry(3, std::time::Duration::ZERO, || {
+                calls += 1;
+                anyhow::ensure!(calls >= succeeds_at, "target is busy");
+                Ok(())
+            });
+            (calls, result.is_ok())
+        };
+        assert_eq!(attempt(1), (1, true));
+        assert_eq!(attempt(3), (3, true));
+        assert_eq!(attempt(4), (3, false));
+    }
 
     #[test]
     fn preflight_only_accepts_supported_size_and_required_iso() {
