@@ -4,6 +4,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { formatUptime } from "@/utils/formatUptime";
 import { Activity, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
+import BootHistory from "./BootHistory";
 
 function Row({ label, children, mono = false }) {
   return (
@@ -259,6 +260,7 @@ export default function BootDiagnosticsSection({ clientId }) {
           </div>
         </div>
       ) : null}
+      <BootHistory clientId={clientId} reloadKey={reloadKey} />
     </div>
   );
 }

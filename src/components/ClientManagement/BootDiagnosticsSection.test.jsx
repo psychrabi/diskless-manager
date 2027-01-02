@@ -4,6 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { getClientBootDiagnostics, queueClientNetworkDiagnostics } from "@/api/modules/clients";
 import BootDiagnosticsSection from "./BootDiagnosticsSection";
 
+vi.mock("./BootHistory", () => ({ default: () => null }));
 vi.mock("@/api/modules/clients", () => ({
   getClientBootDiagnostics: vi.fn(),
   queueClientNetworkDiagnostics: vi.fn(),

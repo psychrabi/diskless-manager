@@ -192,7 +192,7 @@ pub async fn check_in(
     transaction.commit().await?;
     // The system is up, so its boot no longer needs protecting. An iSCSI
     // session cannot say this: iPXE opens one too.
-    crate::application::boot_handoff_service::clear(pool, client_id).await?;
+    crate::application::boot_handoff_service::confirm(pool, client_id, now()).await?;
     // An action left over from a server restart no longer reflects a wish.
     let fresh = requested_at.is_some_and(|at| now() - at <= ONLINE_FOR);
     Ok(Instructions {

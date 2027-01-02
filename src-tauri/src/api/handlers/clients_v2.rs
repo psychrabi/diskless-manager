@@ -192,7 +192,7 @@ pub async fn get_client_boot_history(
     Path(client_id): Path<String>,
     Query(params): Query<BootHistoryQuery>,
 ) -> ApiResult<Json<Vec<crate::domain::BootLogEntry>>> {
-    let limit = params.limit.unwrap_or(50);
+    let limit = params.limit.unwrap_or(50).clamp(1, 100);
 
     state
         .application

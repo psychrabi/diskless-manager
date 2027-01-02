@@ -103,6 +103,11 @@ export async function getClientBootDiagnostics(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/boot-diagnostics`);
 }
 
+/** Newest first. `success` is null when the system never confirmed that it started. */
+export function getClientBootHistory(id, limit = 20) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/boot-history?limit=${limit}`);
+}
+
 /** Resolves to `{ hardware, reported_at }`, both null before the first report. */
 export function getClientHardware(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/hardware`);
