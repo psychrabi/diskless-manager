@@ -55,7 +55,10 @@ use crate::api::handlers::{
         resize_image, rollback_snapshot, set_default_image, update_image, verify_image,
     },
     license::{activate_license_handler, get_license_info_handler},
-    linux_image_builder::{build as build_linux_image, preflight as preflight_linux_image},
+    linux_image_builder::{
+        build as build_linux_image, list_operations as list_linux_image_operations,
+        preflight as preflight_linux_image,
+    },
     logs::{clear_all_logs, clear_logs, get_logs, list_log_dates},
     network_drivers::{
         import as import_network_driver, import_common as import_common_network_drivers,
@@ -542,6 +545,10 @@ fn image_routes(media_body_limit: usize) -> Router<AppState> {
             post(preflight_linux_image),
         )
         .route("/api/images/linux-builder/build", post(build_linux_image))
+        .route(
+            "/api/images/linux-builder/operations",
+            get(list_linux_image_operations),
+        )
         .route("/api/masters", get(list_masters))
         .route(
             "/api/images/{id}",

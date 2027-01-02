@@ -543,6 +543,74 @@ async fn audit_sensitive_mutations_require_admin() {
 }
 
 #[tokio::test]
+async fn linux_image_operations_are_listed_for_admins_only() {
+    let (_, app, admin, user) = setup().await;
+    let path = "/api/images/linux-builder/operations";
+    for (token, expected) in [
+        ("", StatusCode::UNAUTHORIZED),
+        (&user, StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(&app, "GET", path, token, json!(null)).await,
+            expected
+        );
+    }
+
+    let id = uuid::Uuid::new_v4();
+    let build = json!({
+        "media_id": "missing",
+        "name": "linux-test",
+        "size_gb": 20,
+        "username": "operator",
+        "password": "test-password",
+        "sudo_user": true,
+        "confirm_create": true,
+        "progress_id": id
+    });
+    let build_path = "/api/images/linux-builder/build";
+    for expected in [StatusCode::BAD_REQUEST, StatusCode::CONFLICT] {
+        assert_eq!(
+            request(&app, "POST", build_path, &admin, build.clone()).await,
+            expected
+        );
+    }
+    // Callers that do not follow progress need not send an ID.
+    let check = json!({"media_id": "missing", "size_gb": 20});
+    let check_path = "/api/images/linux-builder/preflight";
+    assert_eq!(
+        request(&app, "POST", check_path, &admin, check).await,
+        StatusCode::BAD_REQUEST
+    );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let operations: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(operations.as_array().unwrap().len(), 2);
+    assert_eq!(operations[0]["kind"], "check");
+    assert_eq!(operations[1]["id"], id.to_string());
+    assert_eq!(operations[1]["state"], "failed");
+    assert_eq!(operations[1]["step"], "verifying_iso");
+    assert_eq!(
+        operations[1]["error"],
+        "Select a valid Linux ISO from Installer Media"
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("test-password"));
+}
+
+#[tokio::test]
 async fn installer_media_and_super_mutations_are_authenticated_and_admin_only() {
     let (_, app, _, user) = setup().await;
     let unauthorized = app

@@ -5,6 +5,7 @@ use super::image_copy_service::ImageCopyRegistry;
 use super::image_service::ImageService;
 use super::installation_service::WindowsProfiles;
 use super::linux_image_builder_service::LinuxImageBuilderService;
+use super::linux_image_operations::LinuxImageOperations;
 use super::BootHistoryService;
 use super::ClientService;
 use super::NvmeOfBootService;
@@ -37,6 +38,8 @@ pub struct ApplicationServices {
     pub client_repository: ClientRepository,
     pub images: ImageService,
     pub linux_image_builder: LinuxImageBuilderService,
+    /// Running and recently finished Linux ISO checks and image builds.
+    pub linux_image_operations: LinuxImageOperations,
     pub installer_media: InstallerMediaRepository,
     pub super_sessions: SuperSessionRepository,
     pub boot_history: BootHistoryService,
@@ -116,6 +119,7 @@ impl ApplicationServices {
             client_repository: clients,
             images,
             linux_image_builder,
+            linux_image_operations: LinuxImageOperations::default(),
             installer_media,
             super_sessions,
             boot_history,
