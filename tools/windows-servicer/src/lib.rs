@@ -54,6 +54,9 @@ mod winpe_boot_nic;
 #[cfg(any(windows, test))]
 mod winpe_inventory;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../../diskless-client/src/received.rs"]
+mod received;
 #[cfg(windows)]
 mod screen;
 mod windows_agent_service;

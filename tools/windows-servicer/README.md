@@ -159,6 +159,9 @@ path can shut the machine down. Keep verification on the one-shot
 On a diskless client, the boot reporter starts the `DisklessClientScreen`
 service, which shows the screen on the server's Remote page, including the
 sign-in screen. It works only from the installed location under Program Files.
+The service also reports the computer's details and processor use, and shows
+short messages from an administrator in a message box. Windows has no dependable
+way to read the temperature without a vendor's driver, so it is not reported.
 See [remote consoles](../../docs/architecture/REMOTE-CONSOLE.md#windows-client-console).
 
 ## Boot-stage program

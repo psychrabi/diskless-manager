@@ -6,6 +6,7 @@
 //! whose disk is reset at each start. A power action is handed over at most
 //! once: repeating it after a restart would restart the client for ever.
 
+use super::client_messages::{ClientMessages, Message};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -32,6 +33,9 @@ pub struct Details {
     pub processor: Option<String>,
     pub threads: Option<u32>,
     pub load: Option<f32>,
+    /// Processor use since the previous check-in.
+    pub cpu_percent: Option<f32>,
+    pub temperature_celsius: Option<f32>,
     pub memory_total: Option<u64>,
     pub memory_available: Option<u64>,
     pub disk_total: Option<u64>,
@@ -39,6 +43,8 @@ pub struct Details {
     pub users: Vec<String>,
     pub desktop: Option<String>,
     pub ssh: Option<SshState>,
+    /// Absent in versions that cannot show messages.
+    pub shows_messages: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +74,8 @@ pub struct Instructions {
     /// Whether the console password on file belongs to the client's address.
     pub screen_registered: bool,
     pub power: Option<PowerRequest>,
+    /// Plain text to show to the client's user.
+    pub message: Option<Message>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -132,6 +140,13 @@ impl CheckIn {
         {
             shorten(text);
         }
+        // JSON numbers can be too large for the type, which makes them infinite.
+        details.cpu_percent = details
+            .cpu_percent
+            .filter(|percent| (0.0..=100.0).contains(percent));
+        details.temperature_celsius = details
+            .temperature_celsius
+            .filter(|celsius| (0.0..=150.0).contains(celsius));
         for list in [&mut details.users, &mut self.problems] {
             list.truncate(MAX_ITEMS);
             list.iter_mut().for_each(shorten);
@@ -144,6 +159,7 @@ impl CheckIn {
 /// that it comes from the client itself, at `address`.
 pub async fn check_in(
     pool: &SqlitePool,
+    messages: &ClientMessages,
     client_id: &str,
     address: &str,
     report: CheckIn,
@@ -203,6 +219,13 @@ pub async fn check_in(
         power: action
             .filter(|_| fresh)
             .map(|action| PowerRequest { action, force }),
+        // Last, so that nothing above can fail once the message is taken. The
+        // client may have restarted from an image with an older version.
+        message: report
+            .details
+            .shows_messages
+            .then(|| messages.take(client_id))
+            .flatten(),
     })
 }
 
@@ -334,6 +357,7 @@ async fn request_power_within(
 
 #[cfg(test)]
 mod tests {
+    use super::super::client_messages::Receipt;
     use super::*;
 
     const ADDRESS: &str = "192.0.2.10";
@@ -357,7 +381,15 @@ mod tests {
     }
 
     async fn poll(pool: &SqlitePool) -> Instructions {
-        check_in(pool, "client", ADDRESS, report()).await.unwrap()
+        check_in(
+            pool,
+            &ClientMessages::default(),
+            "client",
+            ADDRESS,
+            report(),
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -411,9 +443,15 @@ mod tests {
             .await
             .unwrap();
         assert!(poll(&pool).await.screen_registered);
-        let elsewhere = check_in(&pool, "client", "192.0.2.99", report())
-            .await
-            .unwrap();
+        let elsewhere = check_in(
+            &pool,
+            &ClientMessages::default(),
+            "client",
+            "192.0.2.99",
+            report(),
+        )
+        .await
+        .unwrap();
         assert!(!elsewhere.screen_registered);
 
         let change = SettingsChange {
@@ -478,6 +516,43 @@ mod tests {
             .unwrap();
         assert_eq!(poll(&pool).await.power, None);
         assert_eq!(poll(&pool).await.power, None);
+    }
+
+    #[tokio::test]
+    async fn only_an_agent_that_shows_messages_gets_one() {
+        let pool = pool().await;
+        let messages = ClientMessages::default();
+        let check_in = |shows_messages| {
+            let mut report = report();
+            report.details.shows_messages = shows_messages;
+            check_in(&pool, &messages, "client", ADDRESS, report)
+        };
+        let (_, (old, new, again)) = tokio::join!(messages.send("client", "hello"), async {
+            let old = check_in(false).await.unwrap().message;
+            let new = check_in(true).await.unwrap().message.unwrap();
+            let again = check_in(true).await.unwrap().message;
+            messages.confirm("client", &new.id, Receipt::Shown);
+            (old, new, again)
+        });
+        // The older version left it for the newer one.
+        assert_eq!((old, new.text.as_str(), again), (None, "hello", None));
+    }
+
+    #[test]
+    fn impossible_health_values_are_left_out() {
+        let health = |cpu: &str, temperature: &str| {
+            let text = format!(
+                r#"{{"target_iqn":"iqn","version":"1","details":{{"cpu_percent":{cpu},"temperature_celsius":{temperature}}}}}"#
+            );
+            let report: CheckIn = serde_json::from_str(&text).unwrap();
+            let details = report.bounded().details;
+            (details.cpu_percent, details.temperature_celsius)
+        };
+        assert_eq!(health("12.5", "61"), (Some(12.5), Some(61.0)));
+        assert_eq!(health("0", "150"), (Some(0.0), Some(150.0)));
+        assert_eq!(health("100.1", "-273"), (None, None));
+        assert_eq!(health("1e300", "1e300"), (None, None));
+        assert_eq!(health("null", "null"), (None, None));
     }
 
     #[test]

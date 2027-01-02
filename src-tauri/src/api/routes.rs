@@ -167,7 +167,12 @@ async fn await_request(timeout: Duration, task: tokio::task::JoinHandle<Response
 /// occupy two blocking threads per image operation, the nesting
 /// `run_blocking` warns can starve the pool. The disk, service, and
 /// reconciliation handlers use Tokio processes and async repositories.
+/// Sending a message waits for the client without touching storage, so it must
+/// not hold a blocking thread meanwhile.
 fn runs_on_blocking_pool(path: &str) -> bool {
+    if path.ends_with("/diskless-client/message") {
+        return false;
+    }
     ["/api/clients", "/api/zfs", "/api/system"]
         .iter()
         .any(|prefix| {
@@ -229,6 +234,11 @@ pub(crate) fn reporter_routes() -> Router<AppState> {
             "/api/pxe/diskless-client/check-in",
             post(crate::api::handlers::diskless_client::check_in)
                 .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/pxe/diskless-client/message-receipt",
+            post(crate::api::handlers::diskless_client::confirm_message)
+                .layer(DefaultBodyLimit::max(4 * 1024)),
         )
         .route(
             "/api/pxe/diskless-client/download",
@@ -473,6 +483,10 @@ fn client_routes() -> Router<AppState> {
             "/api/clients/{id}/diskless-client",
             get(crate::api::handlers::diskless_client::get)
                 .put(crate::api::handlers::diskless_client::configure),
+        )
+        .route(
+            "/api/clients/{id}/diskless-client/message",
+            post(crate::api::handlers::diskless_client::send_message),
         )
         .route(
             "/api/clients/{id}/network-diagnostics-boot",
@@ -853,6 +867,7 @@ mod tests {
         // ImageService schedules its own blocking work; see runs_on_blocking_pool.
         for path in [
             "/api/clientsx",
+            "/api/clients/pc/diskless-client/message",
             "/api/images",
             "/api/images/img/rename",
             "/api/masters",

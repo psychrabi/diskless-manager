@@ -2,9 +2,11 @@
 //!
 //! Each one reports the computer's details, which also tells the server that
 //! Windows is up, and brings back what the server wants: SSH on or off, the
-//! screen shared or not, and at most one power action. Every change is a fixed
-//! command; nothing the server sends is run or interpreted.
+//! screen shared or not, at most one power action, and at most one message for
+//! the user. Every change is a fixed command; nothing the server sends is run or
+//! interpreted.
 
+use crate::received::Message;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_INTERVAL: u64 = 5;
@@ -27,12 +29,17 @@ pub struct Details {
     pub uptime_seconds: Option<u64>,
     pub processor: Option<String>,
     pub threads: Option<usize>,
+    /// Processor use since the previous report. Windows has no dependable way
+    /// to read the temperature without a vendor's driver, so that is not sent.
+    pub cpu_percent: Option<f32>,
     pub memory_total: Option<u64>,
     pub memory_available: Option<u64>,
     pub disk_total: Option<u64>,
     pub disk_available: Option<u64>,
     pub users: Vec<String>,
     pub ssh: Option<SshState>,
+    /// Tells the server that this version can show messages.
+    pub shows_messages: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -62,6 +69,36 @@ pub struct Instructions {
     pub screen_registered: bool,
     #[serde(default)]
     pub power: Option<PowerRequest>,
+    /// Plain text for the user of this computer.
+    #[serde(default)]
+    pub message: Option<Message>,
+}
+
+/// Processor time since the start, in units of 100 ns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTimes {
+    pub idle: u64,
+    /// Windows counts idle time as kernel time.
+    pub kernel: u64,
+    pub user: u64,
+}
+
+/// The previous reading, which the next report is compared with.
+#[derive(Default)]
+pub struct CpuUse(Option<CpuTimes>);
+
+impl CpuUse {
+    /// Percentage since the previous call; the first one has nothing to compare.
+    pub fn update(&mut self, current: Option<CpuTimes>) -> Option<f32> {
+        let previous = std::mem::replace(&mut self.0, current)?;
+        let current = current?;
+        let kernel = current.kernel.checked_sub(previous.kernel)?;
+        let user = current.user.checked_sub(previous.user)?;
+        let idle = current.idle.checked_sub(previous.idle)?;
+        let total = kernel + user;
+        let busy = total.saturating_sub(idle);
+        (total > 0).then_some((busy as f64 * 100.0 / total as f64) as f32)
+    }
 }
 
 pub fn shutdown_arguments(request: PowerRequest) -> Vec<&'static str> {
@@ -89,23 +126,29 @@ pub fn os_name(product: &str, release: Option<&str>, build: Option<u32>) -> Stri
 }
 
 #[cfg(windows)]
-pub use windows::{apply_ssh, collect, power};
+pub use windows::{apply_ssh, collect, power, show_message};
 
 #[cfg(windows)]
 mod windows {
-    use super::{os_name, shutdown_arguments, Details, PowerRequest, SshState};
+    use super::{os_name, shutdown_arguments, CpuTimes, CpuUse, Details, PowerRequest, SshState};
+    use crate::received::{deliver, Outcome, TITLE};
     use crate::windows_client_report::{run_accepting, run_bounded};
     use anyhow::{bail, Result};
     use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     use windows_sys::Win32::System::RemoteDesktop::{
-        WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
-        WTS_SESSION_INFOW,
+        WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW,
+        WTSSendMessageW, WTSUserName, WTS_SESSION_INFOW,
     };
     use windows_sys::Win32::System::SystemInformation::{
         ComputerNamePhysicalDnsHostname, GetComputerNameExW, GetTickCount64, GlobalMemoryStatusEx,
         MEMORYSTATUSEX,
+    };
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
     };
 
     fn wide(value: &str) -> Vec<u16> {
@@ -171,8 +214,32 @@ mod windows {
         (read != 0).then_some((total, available))
     }
 
-    fn users() -> Vec<String> {
-        let mut users = std::collections::BTreeSet::new();
+    fn cpu_times() -> Option<CpuTimes> {
+        let (mut idle, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        // SAFETY: all three outputs are valid.
+        let read = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        let value =
+            |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+        (read != 0).then(|| CpuTimes {
+            idle: value(idle),
+            kernel: value(kernel),
+            user: value(user),
+        })
+    }
+
+    /// A session somebody is signed in to.
+    struct Session {
+        id: u32,
+        user: String,
+        active: bool,
+    }
+
+    fn sessions() -> Vec<Session> {
+        let mut found = Vec::new();
         let mut sessions: *mut WTS_SESSION_INFOW = null_mut();
         let mut count = 0;
         // SAFETY: Windows fills in an array of `count` entries, freed below.
@@ -192,13 +259,62 @@ mod windows {
                 ) != 0
                 {
                     let units = std::slice::from_raw_parts(name, bytes as usize / 2);
-                    users.extend(text(units));
+                    found.extend(text(units).map(|user| Session {
+                        id: session.SessionId,
+                        user,
+                        active: session.State == WTSActive,
+                    }));
                     WTSFreeMemory(name.cast());
                 }
             }
             WTSFreeMemory(sessions.cast());
         }
+        found
+    }
+
+    fn users() -> Vec<String> {
+        let users: std::collections::BTreeSet<String> =
+            sessions().into_iter().map(|session| session.user).collect();
         users.into_iter().collect()
+    }
+
+    /// Show a message to everybody who is using this computer now. Windows
+    /// shows the text as it is. Does not wait for anybody to close it.
+    pub fn show_message(text: &str) -> Outcome {
+        let active: Vec<u32> = sessions()
+            .into_iter()
+            .filter(|session| session.active)
+            .map(|session| session.id)
+            .collect();
+        deliver(text, &active, message_box)
+    }
+
+    fn message_box(session: u32, text: &str) -> Outcome {
+        let (title, text) = (wide(TITLE), wide(text));
+        // Both lengths are in bytes and leave out the terminating null.
+        let bytes = |text: &[u16]| ((text.len() - 1) * 2) as u32;
+        let mut response = 0;
+        // SAFETY: both texts are null-terminated and outlive the call, and
+        // without waiting Windows does not use `response` afterwards.
+        let sent = unsafe {
+            WTSSendMessageW(
+                null_mut(),
+                session,
+                title.as_ptr(),
+                bytes(&title),
+                text.as_ptr(),
+                bytes(&text),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
+                0,
+                &mut response,
+                0,
+            )
+        };
+        if sent == 0 {
+            Outcome::Refused
+        } else {
+            Outcome::Shown
+        }
     }
 
     fn ssh_state() -> SshState {
@@ -234,7 +350,7 @@ mod windows {
         run_bounded("shutdown.exe", &shutdown_arguments(request)).map(drop)
     }
 
-    pub fn collect() -> Details {
+    pub fn collect(cpu: &mut CpuUse) -> Details {
         const VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
         let build = registry(VERSION, "CurrentBuildNumber").and_then(|value| value.parse().ok());
         let release = registry(VERSION, "DisplayVersion");
@@ -253,12 +369,14 @@ mod windows {
                 "ProcessorNameString",
             ),
             threads: std::thread::available_parallelism().ok().map(Into::into),
+            cpu_percent: cpu.update(cpu_times()),
             memory_total: memory.map(|memory| memory.0),
             memory_available: memory.map(|memory| memory.1),
             disk_total: disk.map(|disk| disk.0),
             disk_available: disk.map(|disk| disk.1),
             users: users(),
             ssh: Some(ssh_state()),
+            shows_messages: true,
         }
     }
 }
@@ -275,6 +393,28 @@ mod tests {
         let request = parse(r#"{"action":"shutdown"}"#).unwrap();
         assert_eq!(shutdown_arguments(request), ["/s", "/t", "0"]);
         assert!(parse(r#"{"action":"something-else"}"#).is_err());
+    }
+
+    #[test]
+    fn idle_time_is_not_counted_as_kernel_work() {
+        let times = |idle, kernel, user| Some(CpuTimes { idle, kernel, user });
+        let mut cpu = CpuUse::default();
+        assert_eq!(cpu.update(times(100, 150, 50)), None);
+        // 80 of the 100 units of kernel time were idle.
+        assert_eq!(cpu.update(times(180, 250, 110)), Some(50.0));
+        assert_eq!(cpu.update(times(180, 250, 110)), None);
+        assert_eq!(cpu.update(times(0, 0, 0)), None);
+        assert_eq!(cpu.update(None), None);
+        assert_eq!(cpu.update(times(1, 1, 1)), None);
+    }
+
+    #[test]
+    fn a_message_is_optional_in_the_servers_answer() {
+        let parse = |text| serde_json::from_str::<Instructions>(text).unwrap().message;
+        let old = r#"{"remote_access":true,"screen_registered":true}"#;
+        assert!(parse(old).is_none());
+        let new = r#"{"remote_access":true,"screen_registered":true,"message":{"id":"a","text":"<b>\n%PATH%"}}"#;
+        assert_eq!(parse(new).unwrap().text, "<b>\n%PATH%");
     }
 
     #[test]

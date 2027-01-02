@@ -126,6 +126,14 @@ export function configureDisklessClient(id, settings) {
   });
 }
 
+/** Show plain text to the client's user. Resolves once the client's desktop accepted it. */
+export function sendDisklessClientMessage(id, text) {
+  return apiRequest(`/api/clients/${encodeURIComponent(id)}/diskless-client/message`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  });
+}
+
 export function queueClientNetworkDiagnostics(id) {
   return apiRequest(`/api/clients/${encodeURIComponent(id)}/network-diagnostics-boot`, { method: "POST" });
 }

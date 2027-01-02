@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::client_messages::ClientMessages;
 use super::image_copy_service::ImageCopyRegistry;
 use super::image_service::ImageService;
 use super::linux_image_builder_service::LinuxImageBuilderService;
@@ -43,6 +44,8 @@ pub struct ApplicationServices {
     pub nvmeof_boot: NvmeOfBootService,
     /// Running and recently finished image copies.
     pub image_copies: ImageCopyRegistry,
+    /// Messages on their way to the users of clients.
+    pub client_messages: ClientMessages,
 }
 
 impl ApplicationServices {
@@ -117,6 +120,7 @@ impl ApplicationServices {
             provisioning,
             nvmeof_boot,
             image_copies: ImageCopyRegistry::default(),
+            client_messages: ClientMessages::default(),
             pxe_download: tokio::sync::Mutex::new(()),
         }
     }

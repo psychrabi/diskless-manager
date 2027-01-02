@@ -2,11 +2,14 @@
 //!
 //! A service on a computer that runs from a Diskless Manager network disk. It
 //! reports the computer's details, shuts down or restarts on request, turns SSH
-//! on or off, and shows the screen on the server's Remote page.
+//! on or off, shows messages from the administrator, and shows the screen on the
+//! server's Remote page.
 
 mod control;
 mod details;
 mod install;
+mod message;
+mod received;
 mod screen;
 mod service;
 
@@ -34,7 +37,11 @@ fn main() -> Result<()> {
         ["install", "--server", url, "--no-start"] => install::install(url, false),
         ["uninstall"] => install::uninstall(),
         ["status"] => {
-            println!("{}", serde_json::to_string_pretty(&details::collect())?);
+            let mut cpu = details::CpuUse::default();
+            cpu.sample();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let details = details::collect(&mut cpu);
+            println!("{}", serde_json::to_string_pretty(&details)?);
             Ok(())
         }
         ["version"] => {

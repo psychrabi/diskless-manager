@@ -6,6 +6,7 @@ pub mod client_boot_loader;
 pub mod client_groups;
 pub mod client_hardware;
 pub mod client_lifecycle;
+pub mod client_messages;
 pub mod client_personalization;
 pub mod client_service;
 pub mod client_storage_mapping;
