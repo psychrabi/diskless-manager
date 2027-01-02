@@ -1,5 +1,6 @@
 import { memo } from "react";
 import { TableCell } from "@/components/ui/table";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { formatUptime } from "@/utils/formatUptime";
@@ -116,14 +117,18 @@ const Detail = ({ label, children, className = "" }) => (
   </div>
 );
 
-const ClientTableRow = ({ client, clientMetrics, onMoreActions }) => {
+const ClientTableRow = ({ client, clientMetrics, onMoreActions, selected, onSelectedChange }) => {
   const snapshotName = client.snapshot?.split("@").at(-1);
+  const selection = onSelectedChange && (
+    <Checkbox aria-label={`Select ${client.name}`} checked={selected} onCheckedChange={onSelectedChange} />
+  );
   return (
     <>
-      <TableCell colSpan={8} className="p-3 xl:hidden">
+      <TableCell colSpan={onSelectedChange ? 9 : 8} className="p-3 xl:hidden">
         <article data-testid="client-mobile-card" className="rounded-xl border border-border/80 bg-card p-4 text-left shadow-xs">
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2">
+              {selection}
               <ClientStatusIcon status={client.status} />
               <div className="min-w-0">
                 <span className="block wrap-anywhere font-semibold">{client.name}</span>
@@ -167,6 +172,7 @@ const ClientTableRow = ({ client, clientMetrics, onMoreActions }) => {
           </div>
         </article>
       </TableCell>
+      {selection && <TableCell className="hidden w-10 xl:table-cell">{selection}</TableCell>}
       <TableCell className="hidden min-w-0 max-w-56 xl:table-cell">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-xs font-semibold text-muted-foreground">
