@@ -86,6 +86,9 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).into_owned()
         };
         icacls(&["/inheritance:r", "/grant:r", "*S-1-1-0:(DE)"]);
+        // Some machines also give a new file its own entries for these accounts.
+        let user = std::env::var("USERNAME").unwrap();
+        icacls(&["/remove:g", "*S-1-5-18", "*S-1-5-32-544", &user]);
         // Checked before the privilege is on: it may open the file by itself.
         assert!(std::fs::read(&file).is_err(), "{}", icacls(&[]));
         root
