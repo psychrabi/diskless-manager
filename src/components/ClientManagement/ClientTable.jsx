@@ -68,9 +68,15 @@ const FILTERS = [
 ];
 
 const ClientTable = ({ handleClientContextMenu, focusClient, groups, refresh }) => {
-  const clients = useAppStore((state) => state.clients);
+  const storedClients = useAppStore((state) => state.clients);
   const setClients = useAppStore((state) => state.setClients);
   const metricsMap = useClientMetrics();
+  // A reloaded list carries stored statuses. Showing those even once would
+  // drop a running client from the Online filter and close its open dialog.
+  const clients = useMemo(
+    () => (metricsMap ? syncClientStatuses(storedClients, metricsMap) : storedClients),
+    [storedClients, metricsMap],
+  );
   // The deep-linked client seeds the search box. The caller keys this
   // component on the focused client so a new link restarts from a clean view.
   const [query, setQuery] = useState(focusClient?.name ?? "");
@@ -89,13 +95,8 @@ const ClientTable = ({ handleClientContextMenu, focusClient, groups, refresh }) 
   const scrollParent = document.getElementById("main-content");
 
   useEffect(() => {
-    if (!metricsMap) return;
-
-    const updatedClients = syncClientStatuses(clients, metricsMap);
-    if (updatedClients !== clients) {
-      setClients(updatedClients);
-    }
-  }, [clients, metricsMap, setClients]);
+    if (clients !== storedClients) setClients(clients);
+  }, [clients, storedClients, setClients]);
 
   const shownClients = useMemo(() => {
     const needle = query.trim().toLowerCase();
