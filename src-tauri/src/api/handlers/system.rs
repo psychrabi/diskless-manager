@@ -285,7 +285,7 @@ pub async fn save_settings(
     {
         let current = state.settings.read().await;
         settings.enrollment.open_until = current.enrollment.open_until;
-        settings.follow_server_address(&current.server.ip_address);
+        settings.follow_server_address(&current);
     }
     settings.validate().map_err(|error| {
         tracing::warn!(error = %error, "rejected unsafe settings");

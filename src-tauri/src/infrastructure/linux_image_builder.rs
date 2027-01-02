@@ -1479,20 +1479,31 @@ fn chroot_args(root: &Path, arguments: Vec<String>) -> Result<()> {
 /// that mount, and much later on a busy disk, which keeps this one busy.
 fn unmount(mount: &Path) -> Result<()> {
     retry(60, std::time::Duration::from_millis(500), || {
-        run("umount", [OsStr::new("-R"), mount.as_os_str()])
+        let output = Command::new("umount")
+            .env("LC_ALL", "C")
+            .arg("-R")
+            .arg(mount)
+            .output()
+            .context("start umount")?;
+        ensure_command_success("umount", &output)
+            .with_context(|| format!("unmount {}", mount.display()))
     })
 }
 
+/// Repeat an action that fails because its target is busy. Any other error
+/// will not pass by waiting, so it is returned at once.
 fn retry(
     attempts: u32,
     pause: std::time::Duration,
     mut action: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     for _ in 1..attempts {
-        if action().is_ok() {
-            return Ok(());
+        match action() {
+            Err(error) if format!("{error:#}").contains("target is busy") => {
+                std::thread::sleep(pause);
+            }
+            result => return result,
         }
-        std::thread::sleep(pause);
     }
     action()
 }
@@ -1577,6 +1588,14 @@ mod tests {
         assert_eq!(attempt(1), (1, true));
         assert_eq!(attempt(3), (3, true));
         assert_eq!(attempt(4), (3, false));
+
+        let mut calls = 0;
+        let denied = retry(3, std::time::Duration::ZERO, || {
+            calls += 1;
+            anyhow::bail!("must be superuser to unmount")
+        });
+        assert!(denied.is_err());
+        assert_eq!(calls, 1);
     }
 
     #[test]

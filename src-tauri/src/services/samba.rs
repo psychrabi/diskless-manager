@@ -15,7 +15,14 @@ pub struct SambaService {
 impl SambaService {
     async fn create_share(&self) -> anyhow::Result<()> {
         let path = self.settings.samba.share_path.to_string_lossy();
-        run_sudo_command(["mkdir", "-p", &path]).await?;
+        // The mode applies only to a folder made here, never an existing one.
+        // Clients act as `nobody`, which must be able to add files.
+        let mode = if self.settings.samba.read_only {
+            "0755"
+        } else {
+            "1777"
+        };
+        run_sudo_command(["mkdir", "-p", "-m", mode, "--", &path]).await?;
         Ok(())
     }
 

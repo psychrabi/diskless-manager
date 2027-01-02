@@ -690,10 +690,14 @@ impl Default for StorageConfig {
 
 impl Settings {
     /// Move TFTP and HTTP along when the server gets a new address, if they
-    /// used the `previous` one. An address chosen just for them is kept.
-    pub fn follow_server_address(&mut self, previous: &str) {
-        for address in [&mut self.tftp.server_ip, &mut self.http.server_ip] {
-            if address == previous {
+    /// used its `previous` one. An address chosen just for them is kept.
+    pub fn follow_server_address(&mut self, previous: &Self) {
+        let server = &previous.server.ip_address;
+        for (address, before) in [
+            (&mut self.tftp.server_ip, &previous.tftp.server_ip),
+            (&mut self.http.server_ip, &previous.http.server_ip),
+        ] {
+            if before == server && address == before {
                 address.clone_from(&self.server.ip_address);
             }
         }
@@ -902,13 +906,18 @@ mod compatibility_tests {
 
     #[test]
     fn boot_file_servers_follow_the_server_address_unless_set_apart() {
-        let mut settings = Settings::default();
-        let previous = settings.server.ip_address.clone();
+        let mut previous = Settings::default();
+        previous.http.server_ip = "192.0.2.60".into();
+        let mut settings = previous.clone();
         settings.server.ip_address = "192.0.2.50".into();
-        settings.http.server_ip = "192.0.2.60".into();
         settings.follow_server_address(&previous);
         assert_eq!(settings.tftp.server_ip, "192.0.2.50");
         assert_eq!(settings.http.server_ip, "192.0.2.60");
+
+        // Chosen in the same save, even though it is the old server address.
+        settings.http.server_ip = previous.server.ip_address.clone();
+        settings.follow_server_address(&previous);
+        assert_eq!(settings.http.server_ip, previous.server.ip_address);
     }
 
     #[test]
