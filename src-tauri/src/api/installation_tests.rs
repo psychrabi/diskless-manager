@@ -1784,6 +1784,7 @@ async fn winpe_adaptation_selects_a_checksummed_catalog_driver_bundle() {
     // driver binding in the resulting image.
     assert_eq!(manifest["boot_arm"]["require_boot_nic_identity"], false);
     assert_eq!(manifest["boot_arm"]["require_boot_nic_binding"], true);
+    assert_eq!(manifest["boot_arm"]["clear_paging_files"], true);
     assert_eq!(manifest["driver_packages"], json!([package_id]));
     assert_eq!(manifest["saved_cards"], json!([]));
     assert_eq!(manifest["reporter"]["installation_verification"], true);

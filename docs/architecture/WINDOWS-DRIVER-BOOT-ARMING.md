@@ -109,6 +109,11 @@ These changes are disabled by default and must be explicitly enabled:
 
 They are modeled as compatibility settings rather than universal diskless-boot requirements.
 
+Image Factory clears the page file settings of every Windows image it installs,
+captures or adapts: Windows cannot read back paged-out memory while the network
+disk is not reachable, and stops with a blue screen. Such an image runs without
+a page file, so programs cannot use more memory than the PC has.
+
 Assignments enable `DisableTaskOffload`. The NIC stability profile is applied
 only to a Realtek 8125 service explicitly mapped from its PCI hardware ID. A
 CDDB-started NIC has no adapter instance, so Realtek 8125 parameters fall back to the NIC service's

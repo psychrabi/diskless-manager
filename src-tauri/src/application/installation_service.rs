@@ -2461,13 +2461,16 @@ impl InstallationService {
                     .map(|selected| selected.driver_id)
                     .collect::<Vec<_>>()
             };
-            let boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
+            let mut boot_arm = crate::infrastructure::pxe::boot_arm_config_for_client(
                 &catalog,
                 &package_ids,
                 &boot_nic_groups,
                 &boot_nic_instances,
                 crate::infrastructure::pxe::BootNicIdentitySource::LiveWinPe,
             )?;
+            // Windows cannot read back paged-out memory while the network disk
+            // is not reachable, and stops with a blue screen.
+            boot_arm.clear_paging_files = true;
             let bundle = if package_ids.is_empty() {
                 None
             } else {

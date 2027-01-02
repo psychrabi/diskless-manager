@@ -1,0 +1,99 @@
+//! Lets this process read files whose permissions shut out even SYSTEM.
+//!
+//! Windows creates `hiberfil.sys` with an access list that grants nobody read
+//! access, so the offline hibernation check cannot open it otherwise.
+
+use anyhow::{bail, Context, Result};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LUID};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_BACKUP_NAME,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// Enable `SeBackupPrivilege` for this process until it exits.
+///
+/// It only takes effect on files opened with `FILE_FLAG_BACKUP_SEMANTICS`.
+/// Fails if the account does not hold the privilege; SYSTEM and elevated
+/// administrators do.
+pub fn enable() -> Result<()> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the pseudo handle is always valid and `token` outlives the call.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("cannot open the process token");
+    }
+    // SAFETY: the call above succeeded, so this is an open handle only we own.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut luid = LUID::default();
+    // SAFETY: a null system name means this computer; the name is a constant.
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_BACKUP_NAME, &mut luid) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot look up the backup privilege");
+    }
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: the token is open and `privileges` holds the one entry it counts.
+    let adjusted = unsafe {
+        AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            0,
+            &privileges,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    // Success with ERROR_NOT_ALL_ASSIGNED means the account lacks the privilege.
+    let result = std::io::Error::last_os_error();
+    if adjusted == 0 {
+        return Err(result).context("cannot enable the backup privilege");
+    }
+    if result.raw_os_error() != Some(ERROR_SUCCESS as i32) {
+        bail!("this account does not hold the backup privilege");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::windows_volume_safety::ensure_not_hibernated;
+
+    /// The access list Windows gives `hiberfil.sys`: Everyone may delete it.
+    fn shut_out_everyone(path: &std::path::Path) {
+        let output = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r", "*S-1-1-0:(DE)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(std::fs::read(path).is_err());
+    }
+
+    #[test]
+    fn hibernation_state_is_read_from_a_file_that_grants_no_access() {
+        super::enable().unwrap();
+        for (header, accepted) in [([0; 4], true), (*b"HIBR", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join("hiberfil.sys");
+            std::fs::write(&file, header).unwrap();
+            shut_out_everyone(&file);
+            let result = ensure_not_hibernated(root.path());
+            assert_eq!(result.is_ok(), accepted, "{result:?}");
+            if let Err(error) = result {
+                assert!(error.to_string().contains("hibernated"), "{error:#}");
+            }
+        }
+    }
+}

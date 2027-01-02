@@ -173,5 +173,6 @@ After a server restart, interrupted preparation/installer sessions require admin
 
 - Unattended recipes require UEFI amd64 and the documented supported Windows, Ubuntu, RHEL, Fedora, or Debian media.
 - Debian installs from the public `deb.debian.org` mirror by default and needs an installer environment that provides `open-iscsi`; the preseed attempts `anna-install open-iscsi-udeb` and powers off rather than partitioning if the disk gate fails. Validate it with your Debian media before production use. Fedora uses the same dracut/iBFT finalize path as RHEL.
+- Windows images prepared by Image Factory have no page file, because Windows stops with a blue screen if it cannot read paged-out memory over the network. Programs are limited to the PC's own memory, and Windows saves no memory dump after a crash.
 - Windows adaptation injects only boot NIC drivers that exist in the imported catalog. When nothing matches, adaptation continues with in-box drivers and verification is the gate.
 - Live WinPE, ZFS, LIO, and firmware behavior requires an explicitly opted-in hardware test; automated checks use fakes.

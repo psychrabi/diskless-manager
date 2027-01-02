@@ -140,6 +140,8 @@ pub fn run() -> i32 {
                         cfg!(windows) && is_elevated(),
                         "volume safety requires an elevated Windows worker"
                     );
+                    #[cfg(windows)]
+                    crate::windows_backup_privilege::enable()?;
                     let payload = read_request()?;
                     if command == "check-volume" {
                         let connection: crate::windows_iscsi_servicing::WindowsIscsiConnection =
@@ -610,6 +612,8 @@ fn run_prepare(
         (command == "prepare-updated-wim") == request.updates.is_some(),
         "use the dedicated WIM update command with an update plan"
     );
+    #[cfg(windows)]
+    crate::windows_backup_privilege::enable()?;
     let preparer = WindowsImagePreparer::new()?;
     if manifest.is_some() {
         anyhow::ensure!(

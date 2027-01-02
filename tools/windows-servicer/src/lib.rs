@@ -27,6 +27,8 @@ mod ibft;
 #[cfg(windows)]
 #[path = "../../../src-tauri/src/domain/network_diagnostics.rs"]
 mod network_diagnostics;
+#[cfg(windows)]
+mod windows_backup_privilege;
 #[path = "../../../src-tauri/src/infrastructure/pxe/windows_boot_arming.rs"]
 mod windows_boot_arming;
 #[cfg(any(windows, test))]

@@ -36,15 +36,30 @@ pub(crate) fn hive_dirty(path: &Path) -> Result<bool> {
 }
 
 /// Refuse a volume whose `hiberfil.sys` holds a hibernated session.
+///
+/// Windows creates that file without read access for anyone. The Windows helper
+/// enables the backup privilege first; `ntfs-3g` ignores the permissions.
 pub(crate) fn ensure_not_hibernated(root: &Path) -> Result<()> {
     let path = root.join("hiberfil.sys");
     if path.exists() {
         anyhow::ensure!(
-            path.canonicalize()?.starts_with(root.canonicalize()?),
+            path.canonicalize()
+                .context("cannot inspect Windows hibernation state")?
+                .starts_with(root.canonicalize()?),
             "hibernation file escapes candidate volume"
         );
     }
-    let mut file = match std::fs::File::open(path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        );
+    }
+    let mut file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).context("cannot inspect Windows hibernation state"),
