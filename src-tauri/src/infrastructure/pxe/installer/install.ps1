@@ -61,7 +61,9 @@ function Report([string]$State, [int]$Progress, [string]$Message) {
 # percent is sent once. A lost report never stops the installation.
 $LastProgress = 0
 function Update-InstallProgress([int]$From, [int]$To, [double]$Fraction, [string]$Message) {
-    $Percent = $From + [int][Math]::Floor(($To - $From) * [Math]::Max(0, [Math]::Min(1, $Fraction)))
+    # Doubles only: PowerShell 5.1 picks [Math] overloads from the first argument,
+    # so an integer there fails on sizes above 2 GiB.
+    $Percent = $From + [int][Math]::Floor([double]($To - $From) * [Math]::Min([double]1, $Fraction))
     if ($Percent -le $script:LastProgress) { return }
     $script:LastProgress = $Percent
     try { Report 'installing' $Percent $Message } catch { Write-Warning "Could not report progress: $($_.Exception.Message)" }
@@ -75,11 +77,11 @@ function Receive-WindowsImage([string]$Uri, [string]$Destination, [UInt64]$Expec
         $Source = $Client.OpenRead($Uri)
         $Target = [IO.File]::Create($Destination)
         $Buffer = New-Object byte[] 1048576
-        $Copied = [UInt64]0
+        [UInt64]$Copied = 0
         while (($Count = $Source.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
             $Target.Write($Buffer, 0, $Count)
             $Copied += $Count
-            Update-InstallProgress 35 55 ($Copied / [Math]::Max(1, $ExpectedLength)) 'Downloading the Windows image'
+            Update-InstallProgress 35 55 ([double]$Copied / [double]$ExpectedLength) 'Downloading the Windows image'
         }
     } finally {
         if ($Target) { $Target.Dispose() }

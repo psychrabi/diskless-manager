@@ -1219,6 +1219,10 @@ mod tests {
         assert!(update.contains("try { Report 'installing' $Percent $Message } catch"));
         // Progress must never fall: the server refuses a lower percentage.
         assert!(update.contains("if ($Percent -le $script:LastProgress) { return }"));
+        // An integer first argument made PowerShell 5.1 convert a 4.6 GB size to
+        // Int32, which stopped a real installation at 35%.
+        assert!(update.contains("[Math]::Min([double]1, $Fraction)"));
+        assert!(script.contains("([double]$Copied / [double]$ExpectedLength)"));
         let dism = script
             .split_once("function Invoke-DismWithProgress")
             .unwrap()
